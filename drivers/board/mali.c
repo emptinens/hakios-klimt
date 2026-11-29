@@ -498,6 +498,125 @@ mali_mmu_map_page(uint64_t *pgd, uint64_t va, uint64_t pa, uint64_t leaf_flags)
 	return true;
 }
 
+/* Clean + invalidate: for cacheable memory the GPU writes and the CPU then reads */
+static void
+mali_inval_range(const void *va, size_t len)
+{
+	uintptr_t p = (uintptr_t)va & ~(uintptr_t)63U;
+	uintptr_t end = (uintptr_t)va + len;
+	for (; p < end; p += 64U) {
+		__asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
+	}
+	__asm__ volatile("dsb sy; isb" ::: "memory");
+}
+
+/*
+ * A user address space (AS n >= 1): its own page tables in wired kernel memory (not the pool),
+ * one kernel page per table. The GPU is not coherent here (COHERENCY_ENABLE = 0), so every
+ * table write is cleaned to memory.
+ */
+#define MALI_AS_REG(as, off)    (MALI_AS0_BASE + 0x40U * (uint32_t)(as) + (off))
+#define MALI_VM_TABLES_MAX      32U
+
+struct mali_vm {
+	unsigned as;
+	uint64_t *pgd;
+	uint64_t pgd_pa;
+	vm_offset_t tables[MALI_VM_TABLES_MAX];
+	unsigned ntables;
+};
+
+/* Wired, zeroed, page-aligned kernel memory; size rounded to the kernel's page */
+static void *
+mali_kmem_alloc(size_t size)
+{
+	vm_offset_t va = 0;
+	if (kmem_alloc(kernel_map, &va, round_page(size), KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		return NULL;
+	}
+	mali_flush_range((const void *)va, round_page(size));
+	return (void *)va;
+}
+
+static uint64_t *
+mali_vm_table_new(struct mali_vm *vm, uint64_t *pa_out)
+{
+	if (vm->ntables >= MALI_VM_TABLES_MAX) {
+		return NULL;
+	}
+	uint64_t *t = (uint64_t *)mali_kmem_alloc(MALI_PAGE_SIZE);
+	if (t == NULL) {
+		return NULL;
+	}
+	vm->tables[vm->ntables++] = (vm_offset_t)t;
+	*pa_out = (uint64_t)kvtophys((vm_offset_t)t);
+	return t;
+}
+
+static bool
+mali_vm_init(struct mali_vm *vm, unsigned as)
+{
+	memset(vm, 0, sizeof(*vm));
+	vm->as = as;
+	vm->pgd = mali_vm_table_new(vm, &vm->pgd_pa);
+	return vm->pgd != NULL;
+}
+
+static bool
+mali_vm_map_page(struct mali_vm *vm, uint64_t va, uint64_t pa, uint64_t leaf_flags)
+{
+	uint64_t *tbl = vm->pgd;
+	for (int lvl = 0; lvl < 3; lvl++) {
+		unsigned idx = (unsigned)((va >> (39 - lvl * 9)) & 0x1ffU);
+		uint64_t pte = tbl[idx];
+		if ((pte & 3ULL) == 0ULL) {
+			uint64_t next_pa = 0;
+			uint64_t *next = mali_vm_table_new(vm, &next_pa);
+			if (next == NULL) {
+				return false;
+			}
+			tbl[idx] = (next_pa & ~0xfffULL) | 0x403ULL;
+			mali_flush_range(&tbl[idx], sizeof(uint64_t));
+			tbl = next;
+		} else {
+			tbl = (uint64_t *)phystokv((addr64_t)(pte & 0x0000fffffffff000ULL));
+		}
+	}
+	unsigned idx3 = (unsigned)((va >> 12) & 0x1ffU);
+	tbl[idx3] = (pa & 0x0000fffffffff000ULL) | leaf_flags;
+	mali_flush_range(&tbl[idx3], sizeof(uint64_t));
+	return true;
+}
+
+/* Map wired kernel memory [kva, kva + size) at GPU va, 4 KiB at a time */
+static bool
+mali_vm_map_kmem(struct mali_vm *vm, uint64_t va, const void *kva, size_t size, uint64_t leaf_flags)
+{
+	for (size_t off = 0; off < size; off += MALI_PAGE_SIZE) {
+		uint64_t pa = (uint64_t)kvtophys((vm_offset_t)kva + off);
+		if (pa == 0 || !mali_vm_map_page(vm, va + off, pa, leaf_flags)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/* Point AS vm->as at the tables (as AS0 is: TRANSCFG, TRANSTAB, MEMATTR, UPDATE) */
+static bool
+mali_vm_enable(struct mali_vm *vm)
+{
+	if (!wait_mask_clear(mali_base + MALI_AS_REG(vm->as, 0x28U), 1U, 1000)) {
+		return false;
+	}
+	wr64(mali_base + MALI_AS_REG(vm->as, 0x30U), 0x62000006ULL);          /* TRANSCFG */
+	wr64(mali_base + MALI_AS_REG(vm->as, 0x00U), vm->pgd_pa);             /* TRANSTAB */
+	wr64(mali_base + MALI_AS_REG(vm->as, 0x08U), 0x00084c8d888d8f88ULL);  /* MEMATTR */
+	__asm__ volatile("dsb sy; isb" ::: "memory");
+	wr(mali_base + MALI_AS_REG(vm->as, 0x18U), 1U);                       /* UPDATE */
+	return wait_mask_clear(mali_base + MALI_AS_REG(vm->as, 0x28U), 1U, 10000);
+}
+
 static bool
 csf_seg_layout(uint32_t va_start, uint64_t *sec_off_out, uint64_t *flags_out)
 {
@@ -1235,6 +1354,127 @@ csf_poll_extract(uint64_t *pgd, uint64_t uout_va, uint32_t insert, uint64_t budg
 	return ext;
 }
 
+/*
+ * C6: a group whose memory is a user address space. After C5 has left slot 0 suspended, slot 0
+ * is programmed afresh (START) with CSG_CONFIG = AS1; ring, descriptors and outputs are wired
+ * kernel memory mapped only in AS1 (user VAs at 0x10000000). User I/O stays at csg_reg[0] in the
+ * MCU's AS0, as kbase keeps it. One compute job + SYNC_ADD32.
+ */
+static void
+csf_c6_user_vm(uint64_t *pgd, volatile uint32_t *glb_in, const volatile uint32_t *glb_out,
+    uint64_t uin_gpu_va, uint64_t uout_gpu_va, volatile uint8_t *uin_cpu, volatile uint8_t *uout_cpu,
+    uint64_t susp_gpu_va, uint64_t protm_gpu_va)
+{
+	const uint64_t csg_in_va = 0x4003000ULL, csg_out_va = 0x4007000ULL;
+	const uint64_t cs_in_va = CSF_G0_CS_IN(0), cs_out_va = CSF_G0_CS_OUT(0);
+	const uint64_t ring_va = 0x10000000ULL, desc_va = 0x10010000ULL, data_va = 0x10020000ULL;
+	const uint64_t leaf_rw = 0x65bULL | (1ULL << 54), leaf_rwx = 0x65bULL;
+	const uint64_t magic = 0xc6c6c6c6a51a51a1ULL;
+	bool ok = true;
+
+	static struct mali_vm vm;
+	volatile uint64_t *ring = (volatile uint64_t *)mali_kmem_alloc(0x4000U);
+	volatile uint8_t *desc = (volatile uint8_t *)mali_kmem_alloc(MALI_PAGE_SIZE);
+	volatile uint64_t *data = (volatile uint64_t *)mali_kmem_alloc(MALI_PAGE_SIZE);
+	if (ring == NULL || desc == NULL || data == NULL || !mali_vm_init(&vm, 1U) ||
+	    !mali_vm_map_kmem(&vm, ring_va, (const void *)ring, 0x4000U, leaf_rw) ||
+	    !mali_vm_map_kmem(&vm, desc_va, (const void *)desc, MALI_PAGE_SIZE, leaf_rwx) ||
+	    !mali_vm_map_kmem(&vm, data_va, (const void *)data, MALI_PAGE_SIZE, leaf_rw) ||
+	    !mali_vm_enable(&vm)) {
+		hakios_say("mali: c6 ok=0 setup failed (tables=%u)\n", vm.ntables);
+		return;
+	}
+
+	csf_setup_shader_page(desc, desc_va, data_va + 0x00ULL, magic);
+	mali_flush_range((const void *)desc, MALI_PAGE_SIZE);
+	unsigned n = csf_emit_compute_job(ring, 0U, desc_va, 0x180U);
+	n = csf_emit_h2c_tail(ring, n, data_va + 0x08ULL);
+	const uint32_t insert = n * 8U;
+	mali_flush_range((const void *)ring, 0x4000U);
+
+	/* fresh user I/O for the new queue */
+	mali_io_zero((void *)uin_cpu, MALI_PAGE_SIZE);
+	mali_io_zero((void *)uout_cpu, MALI_PAGE_SIZE);
+	csf_write_gpu_u32(pgd, uin_gpu_va + 0x00U, insert);
+	__asm__ volatile("dsb sy; isb" ::: "memory");
+
+	/* CS0 (r49 program_cs) */
+	csf_write_gpu_u32(pgd, cs_in_va + 0x10U, (uint32_t)ring_va);
+	csf_write_gpu_u32(pgd, cs_in_va + 0x14U, (uint32_t)(ring_va >> 32));
+	csf_write_gpu_u32(pgd, cs_in_va + 0x18U, 0x4000U);
+	csf_write_gpu_u32(pgd, cs_in_va + 0x30U, (uint32_t)uin_gpu_va);
+	csf_write_gpu_u32(pgd, cs_in_va + 0x34U, (uint32_t)(uin_gpu_va >> 32));
+	csf_write_gpu_u32(pgd, cs_in_va + 0x38U, (uint32_t)uout_gpu_va);
+	csf_write_gpu_u32(pgd, cs_in_va + 0x3cU, (uint32_t)(uout_gpu_va >> 32));
+	csf_write_gpu_u32(pgd, cs_in_va + 0x04U, (1U << 8) | 0U);
+	for (uint32_t off = 0x40U; off <= 0x54U; off += 4U) {
+		csf_write_gpu_u32(pgd, cs_in_va + off, 0U);
+	}
+	csf_write_gpu_u32(pgd, cs_in_va + 0x0cU, 0xffffffffU);
+	uint32_t cs_ack0 = csf_read_gpu_u32(pgd, cs_out_va + 0x00U, &ok);
+	csf_write_gpu_u32(pgd, cs_in_va + 0x00U, (cs_ack0 & 0x80000000U) | 0x1500U | 1U);
+
+	/* CS1/CS2 belonged to C5's group: STOP, so the new group starts CS0 only */
+	for (unsigned csi = 1U; csi <= 2U; csi++) {
+		uint32_t a = csf_read_gpu_u32(pgd, CSF_G0_CS_OUT(csi) + 0x00U, &ok);
+		csf_write_gpu_u32(pgd, CSF_G0_CS_IN(csi) + 0x00U, a & 0x80000000U);
+	}
+
+	/* CSG slot 0 (r49 program_csg_slot) with AS1 */
+	uint32_t core_mask = rd(mali_base + MALI_SHADER_PRESENT_LO);
+	csf_write_gpu_u32(pgd, csg_in_va + 0x20U, core_mask);
+	csf_write_gpu_u32(pgd, csg_in_va + 0x24U, 0U);
+	csf_write_gpu_u32(pgd, csg_in_va + 0x28U, core_mask);
+	csf_write_gpu_u32(pgd, csg_in_va + 0x2cU, 0U);
+	csf_write_gpu_u32(pgd, csg_in_va + 0x30U, 1U);
+	csf_write_gpu_u32(pgd, csg_in_va + 0x34U, 0x00010101U);
+	csf_write_gpu_u32(pgd, csg_in_va + 0x54U, 2U);                         /* CSG_UID: a new group */
+	csf_write_gpu_u32(pgd, csg_in_va + 0x50U, 1U);                         /* CSG_CONFIG: AS1 */
+	csf_write_gpu_u32(pgd, csg_in_va + 0x40U, (uint32_t)susp_gpu_va);
+	csf_write_gpu_u32(pgd, csg_in_va + 0x44U, (uint32_t)(susp_gpu_va >> 32));
+	csf_write_gpu_u32(pgd, csg_in_va + 0x48U, (uint32_t)protm_gpu_va);
+	csf_write_gpu_u32(pgd, csg_in_va + 0x4cU, (uint32_t)(protm_gpu_va >> 32));
+	csf_write_gpu_u32(pgd, csg_in_va + 0x04U, 0xffffffffU);
+	uint32_t csg_ack0 = csf_read_gpu_u32(pgd, csg_out_va + 0x00U, &ok);
+	uint32_t csg_req = (csg_ack0 & ~0x17U) | ((csg_ack0 & 0x10U) ^ 0x10U) | 1U; /* EP_CFG toggle + START */
+	csf_write_gpu_u32(pgd, csg_in_va + 0x00U, csg_req);
+	csf_g0_ring_cs(pgd, csg_in_va, csg_out_va, glb_in, glb_out, 0U);
+
+	uint32_t csg_ack = 0, cs_ack = 0;
+	bool started = false;
+	uint64_t deadline = now_us() + 100000ULL;
+	for (unsigned i = 0; i < 1000U && now_us() < deadline; i++) {
+		csg_ack = csf_read_gpu_u32(pgd, csg_out_va + 0x00U, &ok);
+		cs_ack = csf_read_gpu_u32(pgd, cs_out_va + 0x00U, &ok);
+		if ((csg_ack & 0x17U) == (csg_req & 0x17U) && (cs_ack & 0x7U) == 1U) {
+			started = true;
+			break;
+		}
+		sleep_us(100);
+	}
+	uint64_t extract = started ? csf_poll_extract(pgd, uout_gpu_va, insert, 2000000ULL) : 0ULL;
+	uint64_t out = 0, sync = 0;
+	deadline = now_us() + 20000ULL;
+	for (unsigned i = 0; i < 100U && now_us() < deadline; i++) {
+		mali_inval_range((const void *)data, 64U);
+		out = data[0];
+		sync = data[1];
+		if (sync != 0ULL) {
+			break;
+		}
+		sleep_us(200);
+	}
+	uint32_t fault = csf_read_gpu_u32(pgd, cs_out_va + 0x80U, &ok);
+	uint32_t fatal = csf_read_gpu_u32(pgd, cs_out_va + 0x84U, &ok);
+	uint32_t as1_fault = rd(mali_base + MALI_AS_REG(1, 0x1cU));
+	uint64_t as1_faddr = ((uint64_t)rd(mali_base + MALI_AS_REG(1, 0x24U)) << 32) | rd(mali_base + MALI_AS_REG(1, 0x20U));
+	hakios_say("mali: c6 ok=%u started=%u CSG_ACK=%#x CS_ACK=%#x insert=%#x extract=%#llx out=%#llx sync=%#llx fault=%#x fatal=%#x as1_fault=%#x faddr=%#llx mmu_bits=%#x tables=%u\n",
+	    (started && extract == (uint64_t)insert && out == magic && sync == 1ULL && fault == 0U && fatal == 0U &&
+	    as1_fault == 0U && (mali_irq_mmu_bits & 0xffffU) == 0U) ? 1U : 0U,
+	    started ? 1U : 0U, csg_ack, cs_ack, insert, extract, out, sync, fault, fatal, as1_fault, as1_faddr,
+	    mali_irq_mmu_bits, vm.ntables);
+}
+
 static void
 csf_c2_bind_queue(uint64_t *pgd, uint64_t pgd_pa, vm_offset_t glb_in_va, vm_offset_t glb_out_va)
 {
@@ -1916,6 +2156,10 @@ csf_c2_bind_queue(uint64_t *pgd, uint64_t pgd_pa, vm_offset_t glb_in_va, vm_offs
 	    mali_irq_mmu_count, mali_irq_mmu_bits, mali_irq_gpu_count, mali_irq_gpu_bits);
 
 	(void)v11_phase2_suspend(pgd, csg_in_va, csg_out_va, cs_out_va, glb_in, glb_out);
+
+	csf_c6_user_vm(pgd, glb_in, glb_out, uin_gpu_va, uout_gpu_va,
+	    (volatile uint8_t *)(mali_pool_va + (uin_pa - mali_pool_pa)),
+	    (volatile uint8_t *)(mali_pool_va + (uout_pa - mali_pool_pa)), susp_gpu_va, protm_gpu_va);
 }
 
 static void

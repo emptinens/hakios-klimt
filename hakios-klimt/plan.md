@@ -9,6 +9,7 @@
 - [x] Чистка harness `mali.c` (регрессия C4/H2c/H1d зелёная)
 - [x] H3 второй CS в группе, H4 suspend/resume посреди стрима (один бут, оба ok=1)
 - [x] IRQ вместо поллинга (JOB 638 / MMU 637 / GPU 636; MMU бит 16 = завершение команды AS0)
+- [x] C6: группа на пользовательской VM (AS1, таблицы и BO в wired-памяти) исполняет задание
 - [ ] Минимальный HakiosGPU-Mali: BO, VM bind, группа, submit, syncobj (panthor UAPI)
 - [ ] Mesa panfrost под iOS 16.5 через darwin-drm, compute-тест из userland
 - [ ] GLES через `eagl.c`
