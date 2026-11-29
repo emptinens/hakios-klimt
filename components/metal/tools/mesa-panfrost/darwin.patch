@@ -49,6 +49,21 @@ index 9f32064..e1b85db 100644
 +    build_by_default : false,
 +  )
 +endif
+diff --git a/src/gallium/meson.build b/src/gallium/meson.build
+index 0a89af7..33bc85a 100644
+--- a/src/gallium/meson.build
++++ b/src/gallium/meson.build
+@@ -240,6 +240,10 @@ if with_dri
+   subdir('frontends/dri')
+   subdir('targets/dri')
+ endif
++if host_machine.system() == 'darwin' and with_gallium_panfrost and with_any_opengl
++  # HakiOS: libOSMesa over panfrost (src/gallium/frontends/hakios_osmesa)
++  subdir('frontends/hakios_osmesa')
++endif
+ if with_platform_haiku
+   subdir('frontends/hgl')
+ endif
 diff --git a/src/panfrost/lib/kmod/meson.build b/src/panfrost/lib/kmod/meson.build
 index 20ee6db..6663921 100644
 --- a/src/panfrost/lib/kmod/meson.build
