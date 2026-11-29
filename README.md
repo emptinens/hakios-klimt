@@ -13,20 +13,20 @@ XNU + iOS 16.5 on the Xiaomi 15T Pro, with its Mali-G925 GPU driven from scratch
 
 ## Status
 
-Each tick is an `ok=1` line in a real boot's log.
+| | Part | State |
+| :---: | --- | --- |
+| ✅ | Boot | LK → shim → XNU → iOS 16.5 → SpringBoard |
+| ✅ | CPU | all 8 cores, GICv3 interrupts |
+| ✅ | Storage | system image read from UFS |
+| 🟡 | Display | works, drawn by the CPU |
+| ✅ | Touch | Goodix, polled |
+| 🟡 | GPU | driver + panthor UAPI done; Mesa, OpenGL ES, Metal next |
+| 🟡 | Battery | level only |
+| ❌ | Audio | no sound |
+| ❌ | Wi-Fi | no radio |
+| ❌ | Backlight | not controlled |
 
-- [x] Darwin boots to SpringBoard (screen drawn by the CPU)
-- [x] GPU firmware (CSF MCU) boots
-- [x] Command streams, compute shaders, signals, suspend/resume, interrupts
-- [x] User address spaces (AS1)
-- [x] `HakiosMali` IOKit service speaking panthor's UAPI, with syncobjs and a tiler heap
-- [ ] Several clients and groups (scheduling)
-- [ ] Tiler heap growth (out-of-memory events)
-- [ ] Mesa panfrost on Darwin
-- [ ] OpenGL ES for CoreAnimation
-- [ ] Metal
-
-Details: [`hakios-klimt/plan.md`](hakios-klimt/plan.md).
+GPU steps: [`hakios-klimt/plan.md`](hakios-klimt/plan.md).
 
 ## Stack
 
