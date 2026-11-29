@@ -19,12 +19,14 @@
 #include "pipe/p_state.h"
 #include "state_tracker/st_context.h"
 #include "frontend/api.h"
+#include "frontend/winsys_handle.h"
 #include "util/driconf.h"
 #include "util/u_atomic.h"
 #include "util/u_inlines.h"
 #include "util/u_memory.h"
 #include "util/xmlconfig.h"
 #include "xf86drm.h"
+#include "drm-uapi/drm_fourcc.h"
 
 #define OSMESA_FORMAT                0x22
 #define OSMESA_DEPTH_BITS            0x30
@@ -67,6 +69,50 @@ static const driOptionDescription pan_driconf[] = {
 static struct pipe_frontend_screen *fscreen;
 static driOptionCache option_info, options;
 static uint32_t drawable_id;
+static int gpu_fd = -1;
+
+/* OES_EGL_image with the IOSurface's ID as the image (as the Adreno's OSMesa did): a texture made of the surface's pages */
+static bool
+osmesa_get_egl_image(struct pipe_frontend_screen *fs, void *image, struct st_egl_image *out)
+{
+	uint32_t surface = (uint32_t)(uintptr_t)image;
+	struct hakios_drm_surface s = { .surface = surface };
+	if (hakios_drm_surface(gpu_fd, &s) != 0 || s.pixel_format != 0x42475241u /* 'BGRA' */ || s.planes > 1)
+		return false;
+	struct pipe_resource templ;
+	memset(&templ, 0, sizeof(templ));
+	templ.target = PIPE_TEXTURE_2D;
+	templ.format = PIPE_FORMAT_B8G8R8A8_UNORM;
+	templ.width0 = s.width;
+	templ.height0 = s.height;
+	templ.depth0 = 1;
+	templ.array_size = 1;
+	templ.bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET;
+	struct winsys_handle h;
+	memset(&h, 0, sizeof(h));
+	h.type = WINSYS_HANDLE_TYPE_FD;
+	h.handle = surface;
+	h.stride = s.row_bytes;
+	h.offset = s.offset;
+	h.size = s.size;
+	h.modifier = DRM_FORMAT_MOD_LINEAR;
+	h.format = templ.format;
+	memset(out, 0, sizeof(*out));
+	out->texture = fs->screen->resource_from_handle(fs->screen, &templ, &h, 0);
+	if (out->texture == NULL) {
+		printf("hakios-osmesa: IOSurface %u (%ux%u, %u bytes a row) refused by the driver\n", surface, s.width, s.height, s.row_bytes);
+		return false;
+	}
+	out->format = templ.format;
+	return true;
+}
+
+static bool
+osmesa_validate_egl_image(struct pipe_frontend_screen *fs, void *image)
+{
+	(void)fs;
+	return image != NULL;
+}
 
 static struct pipe_frontend_screen *
 osmesa_screen(void)
@@ -78,11 +124,14 @@ osmesa_screen(void)
 	setenv("MESA_DEBUG", "1", 0);
 	setenv("MESA_LOG_LEVEL", "debug", 0);
 	setenv("MESA_LOG", "stderr", 0);
+	/* diagnostics: no transaction elimination (CRC), no AFBC, synchronous submits */
+	setenv("PAN_MESA_DEBUG", "nocrc,noafbc,sync", 0);
 	int fd = hakios_drm_open();
 	if (fd < 0) {
 		fprintf(stderr, "hakios-osmesa: no GPU device (HakiosMali)\n");
 		return NULL;
 	}
+	gpu_fd = fd;
 	driParseOptionInfo(&option_info, pan_driconf, ARRAY_SIZE(pan_driconf));
 	driConfigFileParseParams params = { .driverName = "panfrost", .kernelDriverName = "panthor" };
 	driParseConfigFiles(&options, &option_info, &params);
@@ -95,6 +144,8 @@ osmesa_screen(void)
 	fscreen = CALLOC_STRUCT(pipe_frontend_screen);
 	fscreen->screen = screen;
 	fscreen->broken_invalidate = true;
+	fscreen->get_egl_image = osmesa_get_egl_image;
+	fscreen->validate_egl_image = osmesa_validate_egl_image;
 	return fscreen;
 }
 

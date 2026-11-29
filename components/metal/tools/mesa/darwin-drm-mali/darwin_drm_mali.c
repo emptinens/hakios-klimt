@@ -242,13 +242,25 @@ drmPrimeHandleToFD(int fd, uint32_t handle, uint32_t flags, int *prime_fd)
 }
 
 int
-drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle)
+hakios_drm_surface(int fd, struct hakios_drm_surface *surface)
 {
 	(void)fd;
-	(void)prime_fd;
-	*handle = 0;
-	errno = ENOTSUP;
-	return -1;
+	surface->handle = 0xffffffffu;
+	return call(0x7e, surface, sizeof(*surface));
+}
+
+int
+drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle)
+{
+	/* On Darwin the "dma-buf fd" Mesa imports is an IOSurface's ID: the kernel makes a BO of that surface */
+	(void)fd;
+	struct hakios_drm_surface r = { .surface = (uint32_t)prime_fd, .handle = 0 };
+	int ret = call(0x7e, &r, sizeof(r));
+	if (ret == 0)
+		*handle = r.handle;
+	else
+		*handle = 0;
+	return ret;
 }
 
 int

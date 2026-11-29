@@ -24,11 +24,13 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOSubMemoryDescriptor.h>
 #include <kern/clock.h>
 #include <sys/errno.h>
 #include <sys/systm.h>
 
 #include "HakiosMaliUAPI.h"
+#include "MiniIOSurface.h"
 
 extern "C" {
 int hakios_mali_ready(void);
@@ -49,6 +51,7 @@ int hakios_mali_heap_create(uint32_t chunk_size, uint32_t chunks, uint64_t *ctx_
 void hakios_mali_heap_destroy(void);
 void HakiosMaliStart(void);
 }
+extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 
 #define MALI_BOS                1024u
 #define MALI_BO_MAX             (512ull << 20)
@@ -112,8 +115,11 @@ HakiosMaliStart(void)
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 
 struct mali_bo {
-	IOBufferMemoryDescriptor * memory;
+	IOMemoryDescriptor * memory;            /* an IOBufferMemoryDescriptor, or (surface != NULL) a sub-range of a surface's */
 	uint64_t size;
+	MiniIOSurface * surface;                /* the IOSurface this buffer is (held), or NULL */
+	IOMemoryDescriptor * phys;              /* descriptor whose getPhysicalSegment the GPU mapping uses; NULL means memory */
+	uint64_t physOffset;                    /* added to every offset passed to phys (0 for ordinary BOs) */
 };
 
 enum { FENCE_NONE = 0, FENCE_PENDING, FENCE_SIGNALED };
@@ -148,6 +154,7 @@ class HakiosMaliUserClient : public IOUserClient
 
 	void releaseAll(void);
 	bool fenceDone(struct mali_fence * f);
+	void flushSurfaces(void);
 	struct mali_syncobj * syncobj(uint32_t handle);
 	void timelineFold(struct mali_syncobj * s);
 	bool pointFence(struct mali_syncobj * s, uint64_t point, struct mali_fence * out, bool * available);
@@ -158,6 +165,7 @@ class HakiosMaliUserClient : public IOUserClient
 
 	IOReturn devQuery(struct drm_panthor_dev_query * r);
 	IOReturn boCreate(struct drm_panthor_bo_create * r);
+	IOReturn surfaceBuffer(struct hakios_mali_surface * r);
 	IOReturn vmBind(struct drm_panthor_vm_bind * r);
 	IOReturn groupCreate(struct drm_panthor_group_create * r);
 	IOReturn groupSubmit(struct drm_panthor_group_submit * r);
@@ -240,6 +248,10 @@ HakiosMaliUserClient::releaseAll(void)
 			fBos[i].memory->complete();
 			fBos[i].memory->release();
 			fBos[i].memory = NULL;
+			if (fBos[i].surface != NULL) {
+				MiniIOSurfaceDrop(fBos[i].surface);
+				fBos[i].surface = NULL;
+			}
 		}
 	}
 }
@@ -306,6 +318,42 @@ HakiosMaliUserClient::fenceDone(struct mali_fence * f)
 		f->state = FENCE_SIGNALED;              /* (a fence of a group that is gone is over too) */
 	}
 	return f->state == FENCE_SIGNALED;
+}
+
+/* (under gMaliLock) every IOSurface buffer's cache lines cleaned and invalidated (DC CIVAC by physical address): the
+ * GPU is not coherent, and the CPU reads and writes surfaces through cached mappings */
+void
+HakiosMaliUserClient::flushSurfaces(void)
+{
+	for (uint32_t i = 0; i < MALI_BOS; i++) {
+		struct mali_bo * bo = &fBos[i];
+		if (bo->memory == NULL || bo->surface == NULL) {
+			continue;
+		}
+		IOMemoryDescriptor * pmem = bo->phys != NULL ? bo->phys : bo->memory;
+		for (uint64_t off = 0; off < bo->size;) {
+			IOByteCount len = 0;
+			addr64_t pa = pmem->getPhysicalSegment(bo->physOffset + off, &len, kIOMemoryMapperNone);
+			if (pa == 0 || len == 0) {
+				break;
+			}
+			if (len > bo->size - off) {
+				len = (IOByteCount) (bo->size - off);
+			}
+			flush_dcache64(pa, (unsigned) len, true);
+			off += len;
+		}
+		{
+			IOMemoryMap * m = bo->memory->map(kIOMapAnywhere | kIOMapDefaultCache);
+			if (m != NULL) {
+				const volatile uint32_t * p = (const volatile uint32_t *) m->getVirtualAddress();
+				uint64_t mid = (bo->size / 2) / 4;
+				IOLog("mali-bo: SURFACE h=%u words %08x %08x %08x %08x mid %08x len=%llu\n", i + 1, p[0], p[1], p[2], p[3],
+				    p[mid], (unsigned long long) m->getLength());
+				m->release();
+			}
+		}
+	}
 }
 
 struct mali_syncobj *
@@ -419,6 +467,7 @@ HakiosMaliUserClient::waitFences(uint32_t n, const uint32_t * handles, const uin
 			if (first != NULL) {
 				*first = one < 0 ? 0 : (uint32_t) one;
 			}
+			flushSurfaces();
 			return kIOReturnSuccess;
 		}
 		if (timeout_ns <= 0 || mach_absolute_time() >= deadline) {
@@ -671,9 +720,90 @@ HakiosMaliUserClient::boCreate(struct drm_panthor_bo_create * r)
 	passing->release();
 	fBos[h].memory = memory;
 	fBos[h].size = size;
+	fBos[h].surface = NULL;
+	fBos[h].phys = NULL;
+	fBos[h].physOffset = 0;
 	IOLog("mali-bo: CREATE this=%p h=%u mem=%p len=%llu\n", this, h + 1, memory,
 	    (unsigned long long) memory->getLength());
 	r->size = size;
+	r->handle = h + 1;
+	return kIOReturnSuccess;
+}
+
+/*
+ * An IOSurface as a buffer of this client: its pixels, from the page after its shared state on (MiniIOSurface.h), the
+ * way BoardGPU.cpp's surfaceBuffer makes them. The surface is held for as long as the buffer is there. A surface that
+ * is a buffer of this client already is that buffer again. Asked only to describe (HAKIOS_MALI_DESCRIBE), no buffer is made.
+ */
+IOReturn
+HakiosMaliUserClient::surfaceBuffer(struct hakios_mali_surface * r)
+{
+	MiniIOSurface * s = MiniIOSurfaceCopy(r->surface);
+	IOMemoryDescriptor * memory;
+	uint64_t size;
+	uint32_t h;
+
+	if (s == NULL) {
+		return kIOReturnNotFound;
+	}
+	if (s->client != NULL) {
+		MiniIOSurfaceDrop(s);
+		return kIOReturnUnsupported;
+	}
+	size = round_page_64(s->info.allocSize);
+	if (size == 0 || size > MALI_BO_MAX) {
+		MiniIOSurfaceDrop(s);
+		return kIOReturnNoMemory;
+	}
+	r->size = size;
+	r->offset = s->info.offset;
+	r->rowBytes = s->info.bytesPerRow;
+	r->width = s->info.width;
+	r->height = s->info.height;
+	r->pixelFormat = s->info.pixelFormat;
+	r->planes = s->info.planeCount;
+	if (r->handle == HAKIOS_MALI_DESCRIBE) {
+		r->handle = 0;
+		MiniIOSurfaceDrop(s);
+		return kIOReturnSuccess;
+	}
+	for (h = 0; h < MALI_BOS; h++) {
+		if (fBos[h].memory != NULL && fBos[h].surface == s) {
+			r->handle = h + 1;
+			MiniIOSurfaceDrop(s);
+			return kIOReturnSuccess;
+		}
+	}
+	for (h = 0; h < MALI_BOS && fBos[h].memory != NULL; h++) {
+	}
+	if (h == MALI_BOS) {
+		MiniIOSurfaceDrop(s);
+		return kIOReturnNoResources;
+	}
+	memory = IOSubMemoryDescriptor::withSubRange(s->memory, PAGE_SIZE, size, kIODirectionInOut);
+	if (memory == NULL) {
+		MiniIOSurfaceDrop(s);
+		return kIOReturnNoMemory;
+	}
+	if (memory->prepare() != kIOReturnSuccess) {
+		memory->release();
+		MiniIOSurfaceDrop(s);
+		return kIOReturnNoMemory;
+	}
+	fBos[h].memory = memory;
+	fBos[h].size = size;
+	fBos[h].surface = s;                    /* (the hold is kept until the buffer goes) */
+	fBos[h].phys = s->memory;               /* the GPU maps from the parent, at the sub-range's offset */
+	fBos[h].physOffset = PAGE_SIZE;
+	IOLog("mali-bo: SURFACE this=%p h=%u sid=%u mem=%p len=%llu\n", this, h + 1, r->surface, memory,
+	    (unsigned long long) memory->getLength());
+	{
+		IOByteCount l1 = 0, l2 = 0;
+		addr64_t viaSub = memory->getPhysicalSegment(0, &l1, kIOMemoryMapperNone);
+		addr64_t viaParent = s->memory->getPhysicalSegment(PAGE_SIZE, &l2, kIOMemoryMapperNone);
+		IOLog("mali-bo: SURFACE pa sub=%#llx parent+PAGE=%#llx parent0=%#llx\n", (unsigned long long) viaSub,
+		    (unsigned long long) viaParent, (unsigned long long) s->memory->getPhysicalSegment(0, &l2, kIOMemoryMapperNone));
+	}
 	r->handle = h + 1;
 	return kIOReturnSuccess;
 }
@@ -717,9 +847,16 @@ HakiosMaliUserClient::vmBind(struct drm_panthor_vm_bind * r)
 			if (op->bo_offset + op->size > bo->size) {
 				return kIOReturnBadArgument;
 			}
+			IOMemoryDescriptor * pmem = bo->phys != NULL ? bo->phys : bo->memory;
+			if (bo->surface != NULL) {
+				IOByteCount l0 = 0;
+				addr64_t first_pa = pmem->getPhysicalSegment(bo->physOffset + op->bo_offset, &l0, kIOMemoryMapperNone);
+				IOLog("mali-bo: BIND surface h=%u va=%#llx size=%#llx first_pa=%#llx\n", op->bo_handle,
+				    (unsigned long long) op->va, (unsigned long long) op->size, (unsigned long long) first_pa);
+			}
 			for (uint64_t off = 0; off < op->size; off += MALI_PAGE) {
 				IOByteCount len = 0;
-				addr64_t pa = bo->memory->getPhysicalSegment(op->bo_offset + off, &len, kIOMemoryMapperNone);
+				addr64_t pa = pmem->getPhysicalSegment(bo->physOffset + op->bo_offset + off, &len, kIOMemoryMapperNone);
 				uint32_t f = (op->flags & DRM_PANTHOR_VM_BIND_OP_MAP_READONLY ? 1u : 0u) |
 				    (op->flags & DRM_PANTHOR_VM_BIND_OP_MAP_NOEXEC ? 2u : 0u) |
 				    (op->flags & DRM_PANTHOR_VM_BIND_OP_MAP_UNCACHED ? 4u : 0u);
@@ -772,6 +909,7 @@ HakiosMaliUserClient::groupSubmit(struct drm_panthor_group_submit * r)
 	if (ret != kIOReturnSuccess) {
 		return ret;
 	}
+	flushSurfaces();
 	for (uint32_t i = 0; i < r->queue_submits.count; i++) {
 		struct mali_fence none = { FENCE_NONE, 0, 0 };
 		if (qs[i].queue_index >= fGroupQueues) {
@@ -840,6 +978,7 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 		struct drm_syncobj_timeline_array syncTimelineArray;
 		struct drm_syncobj_transfer syncTransfer;
 		struct drm_syncobj_handle syncHandle;
+		struct hakios_mali_surface surface;
 	} r;
 	size_t size = args->structureInputSize;
 	IOReturn ret = kIOReturnSuccess;
@@ -948,7 +1087,14 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 			fBos[r.close.handle - 1].memory->complete();
 			fBos[r.close.handle - 1].memory->release();
 			fBos[r.close.handle - 1].memory = NULL;
+			if (fBos[r.close.handle - 1].surface != NULL) {
+				MiniIOSurfaceDrop(fBos[r.close.handle - 1].surface);
+				fBos[r.close.handle - 1].surface = NULL;
+			}
 		}
+		break;
+	case HAKIOS_MALI_SURFACE:
+		ret = surfaceBuffer(&r.surface);
 		break;
 	case kDrmSyncobjCreate:
 	case kDrmSyncobjDestroy:

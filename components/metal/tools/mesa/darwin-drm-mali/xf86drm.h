@@ -79,6 +79,8 @@ int drmGetCap(int fd, uint64_t capability, uint64_t *value);
 int drmCloseBufferHandle(int fd, uint32_t handle);
 int drmPrimeHandleToFD(int fd, uint32_t handle, uint32_t flags, int *prime_fd);
 int drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle);
+struct hakios_drm_surface { uint32_t surface; uint32_t handle; uint64_t size; uint32_t offset, row_bytes; uint32_t width, height, pixel_format, planes; };
+int hakios_drm_surface(int fd, struct hakios_drm_surface *surface);   /* describe an IOSurface (by ID) */
 int drmGetDevice2(int fd, uint32_t flags, drmDevicePtr *device);
 void drmFreeDevice(drmDevicePtr *device);
 

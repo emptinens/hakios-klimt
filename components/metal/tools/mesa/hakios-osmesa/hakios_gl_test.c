@@ -7,6 +7,9 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <IOSurface/IOSurfaceRef.h>
+#include <CoreFoundation/CoreFoundation.h>
+
 typedef unsigned int GLenum, GLuint, GLbitfield;
 typedef int GLint, GLsizei;
 typedef float GLfloat;
@@ -26,6 +29,10 @@ typedef unsigned char GLubyte, GLboolean;
 #define GL_STATIC_DRAW          0x88E4
 #define GL_RENDERER             0x1F01
 #define GL_VERSION              0x1F02
+#define GL_TEXTURE_2D           0x0DE1
+#define GL_FRAMEBUFFER          0x8D40
+#define GL_COLOR_ATTACHMENT0    0x8CE0
+#define GL_FRAMEBUFFER_COMPLETE 0x8CD5
 
 typedef struct osmesa_context *OSMesaContext;
 extern OSMesaContext OSMesaCreateContextAttribs(const int *attributes, OSMesaContext share);
@@ -59,6 +66,15 @@ GL(void, glFinish, void);
 GL(void, glReadPixels, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *);
 GL(const GLubyte *, glGetString, GLenum);
 GL(GLenum, glGetError, void);
+GL(void, glGenTextures, GLsizei, GLuint *);
+GL(void, glBindTexture, GLenum, GLuint);
+GL(void, glGenFramebuffers, GLsizei, GLuint *);
+GL(void, glBindFramebuffer, GLenum, GLuint);
+GL(void, glFramebufferTexture2D, GLenum, GLenum, GLenum, GLuint, GLint);
+GL(GLenum, glCheckFramebufferStatus, GLenum);
+static void (*glEGLImageTargetTexture2DOES)(GLenum, void *);
+static void (*glGetTexLevelParameteriv)(GLenum, GLint, GLenum, GLint *);
+static void (*glTexSubImage2D)(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const void *);
 
 #define LOAD(name) (*(void (**)(void))&name = OSMesaGetProcAddress(#name), name != NULL)
 
@@ -138,7 +154,94 @@ main(void)
 	    centre[1] == 0xff && centre[2] == 0;
 	printf("mali-gl: ok=%d linked=%d err=%#x corner=%02x%02x%02x%02x centre=%02x%02x%02x%02x\n", ok, linked, err,
 	    corner[0], corner[1], corner[2], corner[3], centre[0], centre[1], centre[2], centre[3]);
+	/* the second test: draw into an IOSurface, through an EGLImage made of it */
+	int w = 64, h = 64, bpe = 4, fmt = 0x42475241;
+	CFMutableDictionaryRef props = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	CFNumberRef nw = CFNumberCreate(NULL, kCFNumberIntType, &w), nh = CFNumberCreate(NULL, kCFNumberIntType, &h);
+	CFNumberRef nb = CFNumberCreate(NULL, kCFNumberIntType, &bpe), nf = CFNumberCreate(NULL, kCFNumberIntType, &fmt);
+	CFDictionarySetValue(props, kIOSurfaceWidth, nw);
+	CFDictionarySetValue(props, kIOSurfaceHeight, nh);
+	CFDictionarySetValue(props, kIOSurfaceBytesPerElement, nb);
+	CFDictionarySetValue(props, kIOSurfacePixelFormat, nf);
+	IOSurfaceRef surf = IOSurfaceCreate(props);
+	int loaded2 = LOAD(glGenTextures) & LOAD(glBindTexture) & LOAD(glGenFramebuffers) & LOAD(glBindFramebuffer) &
+	    LOAD(glFramebufferTexture2D) & LOAD(glCheckFramebufferStatus) & LOAD(glEGLImageTargetTexture2DOES) &
+	    LOAD(glGetTexLevelParameteriv) & LOAD(glTexSubImage2D);
+	uint32_t sid = surf != NULL ? IOSurfaceGetID(surf) : 0;
+	GLenum err1 = 0, status = 0;
+	uint8_t corner2[4] = { 0 }, centre2[4] = { 0 };
+	int ok2 = 0;
+	if (surf != NULL && loaded2) {
+		printf("mali-gl-surface: surface id=%u w=%zu h=%zu bpr=%zu base=%p\n", IOSurfaceGetID(surf), IOSurfaceGetWidth(surf),
+		    IOSurfaceGetHeight(surf), IOSurfaceGetBytesPerRow(surf), IOSurfaceGetBaseAddress(surf));
+		GLuint tex = 0, fbo = 0;
+		glGenTextures(1, &tex);
+		glBindTexture(GL_TEXTURE_2D, tex);
+		glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, (void *)(uintptr_t)sid);
+		err1 = glGetError();
+		{
+			GLint tw = 0, th = 0, tf = 0;
+			glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, 0x1000, &tw);
+			glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, 0x1001, &th);
+			glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, 0x1003, &tf);
+			printf("mali-gl-surface: tex w=%d h=%d ifmt=%#x\n", tw, th, tf);
+		}
+		glGenFramebuffers(1, &fbo);
+		glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+		status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+		{
+			static uint8_t up[64 * 64 * 4];
+			static const uint8_t pat[4] = { 0x11, 0x22, 0x33, 0x44 };
+			for (size_t i = 0; i < sizeof(up); i++)
+				up[i] = pat[i & 3];
+			glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 64, 64, GL_RGBA, GL_UNSIGNED_BYTE, up);
+			glFinish();
+			GLenum uerr = glGetError();
+			uint8_t s0[4] = { 0 }, smid[4] = { 0 };
+			IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL);
+			const uint8_t *ub = IOSurfaceGetBaseAddress(surf);
+			size_t us = IOSurfaceGetBytesPerRow(surf);
+			memcpy(s0, ub, 4);
+			memcpy(smid, ub + 32 * us + 32 * 4, 4);
+			IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
+			printf("mali-gl-surface: after texsubimage err=%#x surf0=%02x%02x%02x%02x surfmid=%02x%02x%02x%02x\n", uerr,
+			    s0[0], s0[1], s0[2], s0[3], smid[0], smid[1], smid[2], smid[3]);
+		}
+		glViewport(0, 0, 64, 64);
+		glClearColor(1.0f, 0.0f, 0.0f, 1.0f);
+		glClear(GL_COLOR_BUFFER_BIT);
+		{
+			glFinish();
+			uint8_t cp[4] = { 0 };
+			IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL);
+			const uint8_t *cb = IOSurfaceGetBaseAddress(surf);
+			size_t cs = IOSurfaceGetBytesPerRow(surf);
+			memcpy(cp, cb + 2 * cs + 2 * 4, 4);
+			IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
+			printf("mali-gl-surface: after clear only px=%02x%02x%02x%02x\n", cp[0], cp[1], cp[2], cp[3]);
+		}
+		glUseProgram(prog);
+		glDrawArrays(GL_TRIANGLES, 0, 3);
+		glFinish();
+		uint8_t rb_corner[4] = { 0 }, rb_centre[4] = { 0 };
+		glReadPixels(2, 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, rb_corner);
+		glReadPixels(32, 32, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, rb_centre);
+		printf("mali-gl-surface: fbo readback corner=%02x%02x%02x%02x centre=%02x%02x%02x%02x err=%#x\n", rb_corner[0],
+		    rb_corner[1], rb_corner[2], rb_corner[3], rb_centre[0], rb_centre[1], rb_centre[2], rb_centre[3], glGetError());
+		IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL);
+		const uint8_t *base = IOSurfaceGetBaseAddress(surf);
+		size_t stride = IOSurfaceGetBytesPerRow(surf);
+		memcpy(corner2, base + 2 * stride + 2 * 4, 4);
+		memcpy(centre2, base + 32 * stride + 32 * 4, 4);
+		IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
+		ok2 = err1 == 0 && status == GL_FRAMEBUFFER_COMPLETE && corner2[0] == 0 && corner2[1] == 0 && corner2[2] == 0xff &&
+		    corner2[3] == 0xff && centre2[0] == 0 && centre2[1] == 0xff && centre2[2] == 0 && centre2[3] == 0xff;
+	}
+	printf("mali-gl-surface: ok=%d sid=%u eglimage_err=%#x fb_status=%#x corner=%02x%02x%02x%02x centre=%02x%02x%02x%02x\n",
+	    ok2, sid, err1, status, corner2[0], corner2[1], corner2[2], corner2[3], centre2[0], centre2[1], centre2[2],
+	    centre2[3]);
 	OSMesaMakeCurrent(NULL, NULL, 0, 0, 0);
 	OSMesaDestroyContext(ctx);
-	return ok ? 0 : 1;
+	return ok && ok2 ? 0 : 1;
 }

@@ -14,6 +14,7 @@
 - [ ] HakiosMali v2: точные структуры panthor, syncobj, несколько клиентов/VM
 - [x] Mesa panfrost под iOS 16.5 через darwin-drm, compute-тест из userland
 - [x] GLES через `eagl.c` (OpenGL ES 3.1, тест треугольника ok=1; eagl.c/IOSurface ещё нет)
+- [x] GL рисует в IOSurface (EGLImage из IOSurface, запрос 0x7e HakiosMali): mali-gl-surface ok=1
 - [ ] Metal через gen-1 плагин, CoreAnimation на GPU
 
 ## Context

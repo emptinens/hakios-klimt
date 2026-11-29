@@ -23,5 +23,6 @@ hakios_gl_test = executable(
   'hakios_gl_test',
   files('hakios_gl_test.c'),
   link_with : [libosmesa_hakios],
+  link_args : ['-framework', 'IOSurface', '-framework', 'CoreFoundation'],
   build_by_default : false,
 )

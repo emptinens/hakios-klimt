@@ -110,6 +110,108 @@ index 141bb49..e5127f6 100644
     {
        "panthor",
        &panthor_kmod_ops,
+diff --git a/src/panfrost/lib/kmod/panthor_kmod.c b/src/panfrost/lib/kmod/panthor_kmod.c
+index 4011b55..7d19beb 100644
+--- a/src/panfrost/lib/kmod/panthor_kmod.c
++++ b/src/panfrost/lib/kmod/panthor_kmod.c
+@@ -512,7 +512,14 @@ panthor_kmod_bo_import_handle(struct pan_kmod_dev *dev, uint32_t handle,
+    /* Create a unsignalled syncobj on import. Will serve as a
+     * temporary container for the exported dmabuf sync file.
+     */
++#ifdef __APPLE__
++   /* HakiOS: no dma-buf sync files on Darwin, so nothing is ever attached to
++    * an imported BO's syncobj; it must start signaled or waits on it hang. */
++   ret = drmSyncobjCreate(dev->fd, DRM_SYNCOBJ_CREATE_SIGNALED,
++                          &panthor_bo->sync.handle);
++#else
+    ret = drmSyncobjCreate(dev->fd, 0, &panthor_bo->sync.handle);
++#endif
+    if (ret) {
+       mesa_loge("drmSyncobjCreate() failed (err=%d)", errno);
+       goto err_free_bo;
+@@ -545,7 +552,18 @@ panthor_kmod_bo_import(struct pan_kmod_dev *dev, int fd)
+ 
+       p_atomic_inc(&bo->refcnt);
+    } else {
+-      size_t bo_size = lseek(fd, 0, SEEK_END);
++      size_t bo_size;
++#ifdef __APPLE__
++      /* On Darwin the fd is an IOSurface's ID: its size is the kernel's */
++      struct hakios_drm_surface s = { .surface = (uint32_t)fd };
++      if (hakios_drm_surface(dev->fd, &s) != 0) {
++         mesa_loge("invalid dmabuf size");
++         goto err_close_handle;
++      }
++      bo_size = s.size;
++#else
++      bo_size = lseek(fd, 0, SEEK_END);
++#endif
+       if (bo_size == 0 || bo_size == (size_t)-1) {
+          mesa_loge("invalid dmabuf size");
+          goto err_close_handle;
+@@ -672,6 +690,11 @@ panthor_kmod_bo_wait(struct pan_kmod_bo *bo, int64_t timeout_ns,
+       bo->flags & (PAN_KMOD_BO_FLAG_EXPORTED | PAN_KMOD_BO_FLAG_IMPORTED);
+ 
+    if (shared) {
++#ifdef __APPLE__
++      /* HakiOS: no dma-buf implicit sync on Darwin; the kernel orders shared
++       * surfaces, so there is nothing to wait for. */
++      return true;
++#else
+       /* If the object is shared, we have to do this export sync-file dance
+        * to reconcile with the implicit sync model. This implies exporting
+        * our GEM object as a dma-buf and closing it right after the
+@@ -701,6 +724,7 @@ panthor_kmod_bo_wait(struct pan_kmod_bo *bo, int64_t timeout_ns,
+       ret = sync_wait(esync.fd, timeout_ns / 1000000);
+       close(esync.fd);
+       return ret == 0;
++#endif
+    } else {
+       /* Waiting on non-shared object is much simpler. We just pick the
+        * right sync point based on for_read_only_access and call
+@@ -777,6 +801,11 @@ panthor_kmod_bo_attach_sync_point(struct pan_kmod_bo *bo, uint32_t sync_handle,
+       bo->flags & (PAN_KMOD_BO_FLAG_EXPORTED | PAN_KMOD_BO_FLAG_IMPORTED);
+ 
+    if (shared) {
++#ifdef __APPLE__
++      /* HakiOS: no dma-buf implicit sync on Darwin; the kernel orders shared
++       * surfaces, so there is no sync point to import into the dma-buf. */
++      return 0;
++#else
+       /* Reconciling explicit/implicit sync again: we need to import the
+        * new sync point in the dma-buf, so other parties can rely on
+        * implicit deps.
+@@ -806,6 +835,7 @@ panthor_kmod_bo_attach_sync_point(struct pan_kmod_bo *bo, uint32_t sync_handle,
+          mesa_loge("DMA_BUF_IOCTL_IMPORT_SYNC_FILE failed (err=%d)", errno);
+          return -1;
+       }
++#endif
+    } else if (panthor_vm) {
+       /* Private BOs should be passed the VM syncobj. */
+       assert(sync_handle == panthor_vm->sync.handle);
+@@ -849,6 +879,14 @@ panthor_kmod_bo_get_sync_point(struct pan_kmod_bo *bo, uint32_t *sync_handle,
+       bo->flags & (PAN_KMOD_BO_FLAG_EXPORTED | PAN_KMOD_BO_FLAG_IMPORTED);
+ 
+    if (shared) {
++#ifdef __APPLE__
++      /* HakiOS: no dma-buf implicit sync on Darwin (drmPrimeHandleToFD is
++       * unsupported). Hand back the BO's own syncobj at point 0, which import
++       * created signaled, so the caller's wait op completes at once. */
++      *sync_handle = panthor_bo->sync.handle;
++      *sync_point = 0;
++      return 0;
++#else
+       /* Explicit/implicit sync reconciliation point. We need to export
+        * a sync-file from the dmabuf and make it a syncobj.
+        */
+@@ -885,6 +923,7 @@ panthor_kmod_bo_get_sync_point(struct pan_kmod_bo *bo, uint32_t *sync_handle,
+       /* The syncobj is a binary syncobj in that case. */
+       *sync_handle = panthor_bo->sync.handle;
+       *sync_point = 0;
++#endif
+    } else {
+       /* Fortunately, the non-shared path is much simpler, we just return
+        * the read/write sync point depending on the access type. The syncobj
 diff --git a/src/util/os_mman.h b/src/util/os_mman.h
 index 1567ee7..ecb530a 100644
 --- a/src/util/os_mman.h

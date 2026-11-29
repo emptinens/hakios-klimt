@@ -29,4 +29,15 @@
 /* Selectors: DRM_COMMAND_BASE + DRM_PANTHOR_*, and the core requests of hakios_drm.h */
 #define HAKIOS_MALI_SEL(id)             (DRM_COMMAND_BASE + (id))
 
+/* Not panthor's: an IOSurface as a buffer of this client (BoardGPU.cpp's request 0x7e, the same structure) */
+#define HAKIOS_MALI_SURFACE             0x7e
+#define HAKIOS_MALI_DESCRIBE            0xffffffffu
+struct hakios_mali_surface {
+	uint32_t surface;               /* in: the IOSurface's ID */
+	uint32_t handle;                /* in: HAKIOS_MALI_DESCRIBE for its description only; else out: the BO handle */
+	uint64_t size;                  /* out: the BO's size (page-rounded pixels) */
+	uint32_t offset, rowBytes;      /* out: where the pixels start in the BO, and a row's length */
+	uint32_t width, height, pixelFormat, planes;
+};
+
 #endif
