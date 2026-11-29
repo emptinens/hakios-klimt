@@ -1,86 +1,104 @@
-# HakiOS kernel
+<div align="center">
 
-Apple's XNU kernel (`xnu-12377.121.6`, the kernel of Darwin 26 and 27) with what it takes to start Darwin on
-Qualcomm phones and in QEMU: our loader, our drivers, and stand-ins for Apple's closed parts.
+# HakiOS · klimt
 
-Nothing of Apple's is in this repository: no firmware, no IPSW, no system images, no screenshots. They are made
-on your machine from files you have.
+**Apple's XNU kernel and iOS 16.5 user space on the Xiaomi 15T Pro, with its Mali GPU brought up from scratch**
 
-## Where things are
+![device](https://img.shields.io/badge/device-Xiaomi%2015T%20Pro%20(klimt)-orange)
+![soc](https://img.shields.io/badge/SoC-MediaTek%20MT6991-blue)
+![gpu](https://img.shields.io/badge/GPU-Mali--G925%20Immortalis%20(CSF)-purple)
+![kernel](https://img.shields.io/badge/kernel-xnu--12377-lightgrey)
+![status](https://img.shields.io/badge/GPU-user%20space%20submits%20work-brightgreen)
 
-| Directory | What |
+</div>
+
+This is the klimt port of [HakiOS](README.hakios.md): Darwin's kernel booting on a MediaTek MT6991 (Dimensity
+9400+) phone up to SpringBoard, and a driver for its Mali-G925 GPU, worked out from the stock Android driver with
+Linux's panthor and Mesa as references. The goal is GPU-accelerated Metal for iOS's own CoreAnimation.
+
+## Where the GPU is
+
+Every line is a verdict read from a real boot's log (`ok=1` lines in the kernel's ramoops), not a hope.
+
+| Stage | What runs on the phone | |
+| --- | --- | :---: |
+| MCU | The CSF firmware boots through GPUEB (`GLB_VERSION 3.10`) | ✅ |
+| C1–C4 | Interface discovery, queue bind, first command stream, first compute shader | ✅ |
+| C5 | Repeated submits on one stream; a suspended group resumed (RESUME, not START) | ✅ |
+| H2 | Completion signals (`SYNC_ADD32`; this GPU rejects `SYNC_ADD64`) | ✅ |
+| H3 / H4 | A second stream in the group; suspend/resume with a queue blocked mid-stream | ✅ |
+| IRQ | JOB / MMU / GPU interrupts through the GICv3 | ✅ |
+| C6 | A group on a user address space (AS1), page tables in ordinary wired memory | ✅ |
+| UAPI | `HakiosMali` IOKit service: buffers, VM bind, groups, submit, wait — six jobs from a user program | ✅ |
+| Next | panthor-exact requests and syncobjs → Mesa panfrost → OpenGL ES → Metal | ⏳ |
+
+The full checklist and the plan: [`hakios-klimt/plan.md`](hakios-klimt/plan.md).
+
+## How it fits together
+
+```mermaid
+flowchart TB
+    CA["CoreAnimation · Metal.framework (iOS 16.5)"] --> PLUG["HakiosMetal plug-in (components/metal)"]
+    PLUG --> MESA["Mesa panfrost + Valhall compiler"]
+    MESA --> DRM["darwin-drm: DRM requests as IOKit calls"]
+    TEST["mali_uapi_test"] --> SVC
+    DRM --> SVC["HakiosMali service · drivers/iokit/BoardMali.cpp"]
+    SVC --> DRV["Mali driver · drivers/board/mali.c<br/>MCU boot · CSG/CS scheduling · AS1 VM · IRQs"]
+    DRV --> GPU["Mali-G925 MC12 (CSF, arch 13)"]
+    classDef done fill:#1f6f43,color:#fff,stroke:#1f6f43
+    classDef todo fill:#555,color:#fff,stroke:#555
+    class TEST,SVC,DRV,GPU done
+    class CA,PLUG,MESA,DRM todo
+```
+
+A submission is shaped as Linux's panthor does it: the user writes a command stream into its own buffer, the
+kernel's ring for the queue gets a `CALL` of it and a `SYNC_ADD32` of the queue's sequence number. Each submission
+starts on a fresh 256-byte window of the ring, because the command processor executes the window it prefetched.
+
+## What is where
+
+| Path | What |
 | --- | --- |
-| `arch/arm64/` | The machine: `boot/` (the loader and the UEFI port), `boot/dts/` (the boards), `kernel/`, `include/`, `configs/` (defconfigs), `tools/` |
-| `drivers/` | The drivers (`board/`) and the IOKit stand-ins (`iokit/`) |
-| `include/` | The headers the drivers share with user space |
-| `fs/` | Our APFS, read and written, and the file system in memory |
-| `crypto/`, `security/` | The kernel's cryptography provider; the AMFI stand-in |
-| `init/`, `lib/` | The first programs Darwin runs, and their small C library |
-| `components/` | What makes a part of Darwin work: Metal, Apple ID, the keystore, camera, sound, brightness, wallpaper, status bar, tweaks |
-| `kernel/` | Apple's release, the patches to it, and the tools that assemble, check and build the kernel |
-| `darwin/` | Darwin 26/27 user space: the image and library builders |
-| `tools/`, `workbench/` | The tools; the tests that need no phone |
-| `scripts/` | What you run by hand: set a machine up (`setup-ubuntu.sh`), release the sources (`release.sh`) |
-| `samples/` | Starting points to copy: a phone's own repository, a defconfig of your own |
-| `MAINTAINERS` | Each part of the project: its files, its tests, its documents (`scripts/tests-for.py FILE` says what to run) |
-| `Documentation/` | Everything else ([layout.md](Documentation/layout.md) has the whole map) |
+| [`drivers/board/mali.c`](drivers/board/mali.c) | The GPU driver: power-up through GPUEB, firmware load, MCU boot, the self tests (C1–C6), the kernel API |
+| [`drivers/iokit/BoardMali.cpp`](drivers/iokit/BoardMali.cpp) | The `HakiosMali` service and its user client |
+| [`drivers/iokit/HakiosMaliUAPI.h`](drivers/iokit/HakiosMaliUAPI.h) | The requests, shared with user space |
+| [`hakios-klimt/uapi/`](hakios-klimt/uapi) | `mali_uapi_test`, the user-space test of the service |
+| [`hakios-klimt/klimt_*.c`, `klimt_shim.S`](hakios-klimt) | The boot shim LK starts: display, UFS, device tree, the XNU handoff |
+| [`hakios-klimt/dumps/gpu/csprobe/`](hakios-klimt/dumps/gpu/csprobe) | On-phone probes that read the stock driver's command-stream encodings (GLES and Vulkan) |
+| [`tools/make_klimt_boot.py`](tools/make_klimt_boot.py) | Builds `boot_test.img` (Android boot v4) around the shim and the payload |
 
-## Where it is
+## Building
 
-Said plainly, each with where it is recorded; "seen on a phone", "runs in QEMU" and "passes the host tests" are three
-different statements.
+```sh
+env DARWIN_SDK=/path/to/iPhoneOS16.5.sdk make kernel
+python3 arch/arm64/boot/mkpayload.py -o build/images/klimt/klimt.payload \
+    kernel=../xnu-12377-hakios/BUILD/obj/mach.development.bcm2837 \
+    ramdisk=SMALL_IMAGE.apfs identity=IDENTITY.bin
+python3 tools/make_klimt_boot.py          # -> hakios-klimt/boot_test.img, verified
+```
 
-| What | State |
-| --- | --- |
-| Darwin 27.2 (24B119, the iPhone12,1's files) | The home screen on a Snapdragon 780G phone, from RAM, drawn in software (`gpu=0`); in QEMU the lock screen. [darwin26-boot.md](Documentation/darwin26-boot.md) |
-| Darwin 26.6.2 (23G90) | The home screen on the same phone, first on 31 October 2026. Same document. |
-| Each driver | What it has been seen to do, and how tied it is to one phone: [drivers.md](Documentation/drivers.md); what a phone can turn on next: `tools/boards.py status NAME`. |
-| New, not yet seen on a phone | Bluetooth for Darwin (`bt=2`: the controller's firmware, bluetoothd's service, channel and control), the kernel's own UFS driver in `phone_perf`, one image for a phone ([images.md](Documentation/images.md)). Held by the host tests and, where it can be, by QEMU. |
-| Not there | What Darwin draws with the GPU -- applications' icons, Liquid Glass -- while the GPU is off ([metal-glass.md](Documentation/metal-glass.md)). |
+Check before flashing that the kernel's sha256 changed and that the payload holds the kernel, the 4 MiB small
+image and the identity. Never `make image`: that is a different (UEFI) payload.
 
-A day with a phone, the runs in order and what each must say: [Documentation/phone-test.ru.md](Documentation/phone-test.ru.md).
+## Running
 
-## How do I build it
+```sh
+adb reboot bootloader
+fastboot flash boot_a hakios-klimt/boot_test.img
+fastboot reboot
+# back in Android (restore boot_a from your backup):
+adb shell su -c "cat /sys/fs/pstore/console-ramoops-0" > run.log
+grep -a "ok=" run.log
+```
 
-1. The kernel: `kernel/build.sh` (or `make kernel-check`, with LLVM's tools). It makes the tree beside the repository
-   and builds `BUILD/obj/mach.development.bcm2837` in it. `build.config.arm64` says what kind of kernel.
-2. The loader: `arch/arm64/boot/build.sh`.
-3. Darwin's images: `darwin/userland/root26-darwin.sh` after `darwin/userland/inj26.sh` (`build.config.darwin27`).
+If the phone hangs: hold Power 10–15 s, then Power + Volume Down for fastboot, and flash your stock `boot_a` back.
+Nothing here writes anything but `boot_a`.
 
-What each needs: [Documentation/building.md](Documentation/building.md).
+## Credits and licence
 
-## How do I run it
-
-* In QEMU: `make qemu` (the kernel booted as a phone boots it, its shell and its tests), or
-  `tools/qemu-kernel.sh [--defconfig NAME] KERNEL`.
-* On a phone: `./bench enter`, `./bench ramdisk IMAGE`, then `BENCH_DEFCONFIG=NAME ./bench run`, NAME going
-  `phone_first`, `phone_look`, `phone_metal`, `phone_ufs_check`, `phone_perf` on a phone's first day.
-  `tools/defconfig.py --list` names the defconfigs.
-
-The Redwood device package and its U-Boot/Mu-Silicium port are kept in the separate `poco-x5-pro-device` and
-`poco-x5-pro-uefi` repositories beside this checkout; the kernel stays device-generic.
-
-A new phone: [Documentation/porting.md](Documentation/porting.md). A phone kept in a repository of its own
-(its `board.dts` at the top) is built with `make phone FROM=URL`.
-
-## How do I submit changes
-
-1. BEST: change the file where it is kept (`drivers/board/thermal.c`, not a copy in an assembled tree), or work in
-   the tree and take it back with `kernel/export.sh`.
-2. LESS GOOD: a patch made elsewhere: apply it to an assembled tree, then `kernel/export.sh`
-   (`kernel/import-patch.sh` does both).
-
-Requirements:
-
-* `make check` passes, and so do `kernel/verify.sh` and `kernel/syntax-check.sh` for a change to the kernel.
-* One topic a commit. The subject starts with what it touches (`drivers/board/thermal:`, `Metal:`, `arch/arm64/boot:`),
-  and the body says why.
-* A driver starts only on the boards whose file lists its feature, and does nothing without its boot argument.
-* Nothing of Apple's, of a phone maker's or of a vendor's is committed: `tools/check-publishable.sh` looks.
-
-More: [CONTRIBUTING.md](CONTRIBUTING.md).
-
-## Licence
+Built on [HakiOS](README.hakios.md) (its kernel tree, loader, IOKit stand-ins and the Adreno Metal driver this port
+follows). Linux's panthor driver, Mesa's panfrost/genxml and Arm's kbase were the references; no vendor binary or
+firmware is in this repository.
 
 Our work is MIT (`LICENSES/preferred/MIT`); what extends Apple's kernel and what came from HakiOS is APSL 2.0
 (`LICENSES/other/APSL-2.0`). [NOTICE.md](NOTICE.md) has the list.
