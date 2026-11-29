@@ -96,16 +96,17 @@ index 141bb49..e5127f6 100644
        "panthor",
        &panthor_kmod_ops,
 diff --git a/src/util/os_mman.h b/src/util/os_mman.h
-index 1567ee7..bc8c1be 100644
+index 1567ee7..ecb530a 100644
 --- a/src/util/os_mman.h
 +++ b/src/util/os_mman.h
-@@ -59,6 +59,23 @@ extern "C" {
+@@ -59,6 +59,28 @@ extern "C" {
  #  define os_munmap(addr, length) \
               munmap(addr, length)
  
 +#elif defined(__APPLE__) && defined(HAVE_LIBDRM)
 +/* HakiOS: the GPU's buffers are the HakiosMali service's client memory (src/darwin-drm-mali) */
 +void *hakios_drm_mmap(int fd, uint64_t offset, size_t size);
++int hakios_drm_munmap(void *addr, size_t size);
 +int hakios_drm_is_device(int fd);
 +static inline void *
 +os_mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset)
@@ -115,9 +116,13 @@ index 1567ee7..bc8c1be 100644
 +   return mmap(addr, length, prot, flags, fd, offset);
 +}
 +
++/*
++ * A buffer's mapping is IOKit's (an IOMemoryMap the user client keeps): a plain munmap would take the
++ * pages from the task while IOKit still hands the same address out again. The shim decides.
++ */
 +static inline int os_munmap(void *addr, size_t length)
 +{
-+   return munmap(addr, length);
++   return hakios_drm_munmap(addr, length);
 +}
 +
  #else
