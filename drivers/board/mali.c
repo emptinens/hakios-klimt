@@ -1048,6 +1048,82 @@ csf_emit_h2c_tail(volatile uint64_t *ring_cpu, unsigned idx, uint64_t sync_gpu_v
 	return idx;
 }
 
+/* Group 0's CS interface windows (C1 discovery: in stride 0x80, out stride 0x100) */
+#define CSF_G0_CS_IN(csi)   (0x4003400ULL + (uint64_t)(csi) * 0x80ULL)
+#define CSF_G0_CS_OUT(csi)  (0x4007200ULL + (uint64_t)(csi) * 0x100ULL)
+#define CSF_USER_DB(n)      (MALI_CSF_KERNEL_DB0 + (uint32_t)(n) * 0x10000U)
+
+/* Kernel doorbell for CS csi of group 0: CSG_DB_REQ bit toggle, GLB_DB_REQ slot 0, DB0 */
+static void
+csf_g0_ring_cs(uint64_t *pgd, uint64_t csg_in_va, uint64_t csg_out_va,
+    volatile uint32_t *glb_in, const volatile uint32_t *glb_out, unsigned csi)
+{
+	bool ok = true;
+	uint32_t dback = csf_read_gpu_u32(pgd, csg_out_va + 0x08U, &ok);
+	csf_write_gpu_u32(pgd, csg_in_va + 0x08U, dback ^ (1U << csi));
+	glb_in[0x08U / 4U] = glb_out[0x08U / 4U] ^ 1U;
+	__asm__ volatile("dsb sy; isb" ::: "memory");
+	wr(mali_base + MALI_CSF_KERNEL_DB0, 1U);
+}
+
+/*
+ * Bind and start CS csi of the running group 0 (r49 program_cs + kernel doorbell): ring, user I/O,
+ * user doorbell db_nr, CS_REQ START + IDLE_ENABLE. Waits (bounded) for CS_ACK state START.
+ */
+static bool
+csf_g0_start_cs(uint64_t *pgd, uint64_t csg_in_va, uint64_t csg_out_va,
+    volatile uint32_t *glb_in, const volatile uint32_t *glb_out, unsigned csi,
+    uint64_t ring_va, uint32_t ring_size, uint64_t uin_va, uint64_t uout_va, uint32_t db_nr)
+{
+	bool ok = true;
+	const uint64_t in = CSF_G0_CS_IN(csi), out = CSF_G0_CS_OUT(csi);
+	csf_write_gpu_u32(pgd, in + 0x10U, (uint32_t)ring_va);
+	csf_write_gpu_u32(pgd, in + 0x14U, (uint32_t)(ring_va >> 32));
+	csf_write_gpu_u32(pgd, in + 0x18U, ring_size);
+	csf_write_gpu_u32(pgd, in + 0x30U, (uint32_t)uin_va);
+	csf_write_gpu_u32(pgd, in + 0x34U, (uint32_t)(uin_va >> 32));
+	csf_write_gpu_u32(pgd, in + 0x38U, (uint32_t)uout_va);
+	csf_write_gpu_u32(pgd, in + 0x3cU, (uint32_t)(uout_va >> 32));
+	csf_write_gpu_u32(pgd, in + 0x04U, (db_nr << 8) | 0U);                   /* CS_CONFIG: user db, prio 0 */
+	for (uint32_t off = 0x40U; off <= 0x54U; off += 4U) {
+		csf_write_gpu_u32(pgd, in + off, 0U);                             /* no heap context */
+	}
+	csf_write_gpu_u32(pgd, in + 0x0cU, 0xffffffffU);                         /* CS_ACK_IRQ_MASK */
+	uint32_t ack0 = csf_read_gpu_u32(pgd, out + 0x00U, &ok);
+	csf_write_gpu_u32(pgd, in + 0x00U, (ack0 & 0x80000000U) | 0x1500U | 1U); /* START + IDLE_ENABLE */
+	csf_g0_ring_cs(pgd, csg_in_va, csg_out_va, glb_in, glb_out, csi);
+
+	uint32_t ack = 0;
+	uint64_t deadline = now_us() + 100000ULL;
+	for (unsigned i = 0; i < 1000U && now_us() < deadline; i++) {
+		ack = csf_read_gpu_u32(pgd, out + 0x00U, &ok);
+		if ((ack & 0x7U) == 1U) {
+			return true;
+		}
+		sleep_us(100);
+	}
+	hakios_say("mali: TIMEOUT cs%u start CS_ACK=%#x\n", csi, ack);
+	return false;
+}
+
+/* Poll a CS's extract until it reaches insert (bounded by iterations and deadline) */
+static uint64_t
+csf_poll_extract(uint64_t *pgd, uint64_t uout_va, uint32_t insert, uint64_t budget_us)
+{
+	bool ok = true;
+	uint64_t ext = 0;
+	uint64_t deadline = now_us() + budget_us;
+	for (unsigned i = 0; i < 1000U && now_us() < deadline; i++) {
+		ext = ((uint64_t)csf_read_gpu_u32(pgd, uout_va + 0x04U, &ok) << 32) |
+		    csf_read_gpu_u32(pgd, uout_va + 0x00U, &ok);
+		if (ext == (uint64_t)insert) {
+			break;
+		}
+		sleep_us(2000);
+	}
+	return ext;
+}
+
 static void
 csf_c2_bind_queue(uint64_t *pgd, uint64_t pgd_pa, vm_offset_t glb_in_va, vm_offset_t glb_out_va)
 {
@@ -1106,9 +1182,48 @@ csf_c2_bind_queue(uint64_t *pgd, uint64_t pgd_pa, vm_offset_t glb_in_va, vm_offs
 		return;
 	}
 
-	/* Flush live AS0 per r49 for [0x4010000,+64KiB) and [0x8000000,+256KiB) */
-	const uint64_t lock_ranges[2] = { 0x4010000ULL | 16ULL, 0x8000000ULL | 18ULL };
-	for (unsigned r = 0; r < 2U; r++) {
+	/*
+	 * C5 H3/H4: CS1 and CS2 of group 0. Each has its own 16 KiB ring, its user I/O pages at the
+	 * csg_reg slot kbase uses (CSG_REG_USERIO_VPFN: start + 2 * (nr_susp_pages + csi)), and its
+	 * own descriptor page.
+	 */
+	const uint64_t ring1_gpu_va = 0x8030000ULL;            /* 4 pages, CS1 */
+	const uint64_t ring2_gpu_va = 0x8038000ULL;            /* 4 pages, CS2 */
+	const uint64_t uin1_gpu_va  = csg_reg_base + 0x10000ULL; /* 0x4020000 */
+	const uint64_t uout1_gpu_va = csg_reg_base + 0x11000ULL; /* 0x4021000 */
+	const uint64_t uin2_gpu_va  = csg_reg_base + 0x12000ULL; /* 0x4022000 */
+	const uint64_t uout2_gpu_va = csg_reg_base + 0x13000ULL; /* 0x4023000 */
+	const uint64_t c4_3_gpu_va  = 0x8023000ULL;            /* H3 job descriptors */
+	const uint64_t c4_4_gpu_va  = 0x8024000ULL;            /* H4 job descriptors */
+	uint32_t ring1_pool_idx = pool_idx; pool_idx += 4U;
+	uint32_t ring2_pool_idx = pool_idx; pool_idx += 4U;
+	uint32_t uio2_pool_idx = pool_idx; pool_idx += 4U;      /* uin1, uout1, uin2, uout2 */
+	uint32_t c4_3_pool_idx = pool_idx++;
+	uint32_t c4_4_pool_idx = pool_idx++;
+	if (pool_idx > MALI_POOL_PAGES) {
+		hakios_say("mali: c5 h3 pool exhausted idx=%u\n", pool_idx);
+		return;
+	}
+	for (uint32_t i = 0; i < 4U; i++) {
+		if (!mali_mmu_map_page(pgd, ring1_gpu_va + (uint64_t)i * MALI_PAGE_SIZE,
+		        mali_pool_pa + (uint64_t)(ring1_pool_idx + i) * MALI_PAGE_SIZE, leaf_ring_nc) ||
+		    !mali_mmu_map_page(pgd, ring2_gpu_va + (uint64_t)i * MALI_PAGE_SIZE,
+		        mali_pool_pa + (uint64_t)(ring2_pool_idx + i) * MALI_PAGE_SIZE, leaf_ring_nc) ||
+		    !mali_mmu_map_page(pgd, uin1_gpu_va + (uint64_t)i * MALI_PAGE_SIZE,
+		        mali_pool_pa + (uint64_t)(uio2_pool_idx + i) * MALI_PAGE_SIZE, leaf_rw_sh)) {
+			hakios_say("mali: c2 map h3/h4 rings/userio failed\n");
+			return;
+		}
+	}
+	if (!mali_mmu_map_page(pgd, c4_3_gpu_va, mali_pool_pa + (uint64_t)c4_3_pool_idx * MALI_PAGE_SIZE, leaf_rwx_sh) ||
+	    !mali_mmu_map_page(pgd, c4_4_gpu_va, mali_pool_pa + (uint64_t)c4_4_pool_idx * MALI_PAGE_SIZE, leaf_rwx_sh)) {
+		hakios_say("mali: c2 map h3/h4 descriptors failed\n");
+		return;
+	}
+
+	/* Flush live AS0 per r49 for [0x4010000,+64KiB), [0x8000000,+256KiB) and the H3/H4 user I/O */
+	const uint64_t lock_ranges[3] = { 0x4010000ULL | 16ULL, 0x8000000ULL | 18ULL, 0x4020000ULL | 14ULL };
+	for (unsigned r = 0; r < 3U; r++) {
 		if (!wait_mask_clear(mali_base + MALI_AS_STATUS, 1U, 1000)) {
 			dump_error_state("c2_as_pre");
 			return;
@@ -1547,6 +1662,122 @@ csf_c2_bind_queue(uint64_t *pgd, uint64_t pgd_pa, vm_offset_t glb_in_va, vm_offs
 	    (h1_extract == (uint64_t)h1_insert && h1_out1 == 0ULL && h1_out2 == c4_2_magic && h1_cs_fatal == 0U) ? 1U : 0U,
 	    h1_insert, h1_extract, h1_out1, h1_out2, h1_cs_fault, h1_cs_fatal, h1_as0_fault, h1_as0_faddr);
 	hakios_say("mali: c5 h2c post-c5 sync=%#llx (1 = no job-1 replay)\n", scratch_cpu[0x108U / 8U]);
+
+	/*
+	 * C5 H3: a second CS (CS1) in the running group 0, on its own fresh ring with the submit
+	 * pending at CS start: compute job 3 (out3 @+0x118) + SYNC_ADD32 tail (sync3 @+0x120).
+	 */
+	const uint64_t c4_3_magic = 0xd00dfeed5eed0003ULL;
+	volatile uint64_t *ring1_cpu = (volatile uint64_t *)(mali_pool_va + (uint64_t)ring1_pool_idx * MALI_PAGE_SIZE);
+	volatile uint8_t *c4_3_cpu = (volatile uint8_t *)(mali_pool_va + (uint64_t)c4_3_pool_idx * MALI_PAGE_SIZE);
+	csf_setup_shader_page(c4_3_cpu, c4_3_gpu_va, scratch_gpu_va + 0x118ULL, c4_3_magic);
+	scratch_cpu[0x118U / 8U] = 0ULL;
+	scratch_cpu[0x120U / 8U] = 0ULL;
+	mali_flush_range((const void *)scratch_cpu, MALI_PAGE_SIZE);
+	unsigned n3 = csf_emit_compute_job(ring1_cpu, 0U, c4_3_gpu_va, 0x180U);
+	n3 = csf_emit_h2c_tail(ring1_cpu, n3, scratch_gpu_va + 0x120ULL);
+	const uint32_t h3_insert = n3 * 8U;
+	mali_flush_range((const void *)ring1_cpu, MALI_PAGE_SIZE);
+	csf_write_gpu_u32(pgd, uin1_gpu_va + 0x00U, h3_insert);
+	csf_write_gpu_u32(pgd, uin1_gpu_va + 0x04U, 0U);
+	__asm__ volatile("dsb sy; isb" ::: "memory");
+	bool h3_started = csf_g0_start_cs(pgd, csg_in_va, csg_out_va, glb_in, glb_out, 1U,
+	    ring1_gpu_va, 0x4000U, uin1_gpu_va, uout1_gpu_va, 2U);
+	uint64_t h3_extract = h3_started ? csf_poll_extract(pgd, uout1_gpu_va, h3_insert, 2000000ULL) : 0ULL;
+	uint64_t h3_out = 0, h3_sync = 0;
+	{
+		uint64_t d = now_us() + 20000ULL;
+		for (unsigned i = 0; i < 100U && now_us() < d; i++) {
+			mali_flush_range((const void *)scratch_cpu, MALI_PAGE_SIZE);
+			__asm__ volatile("dsb sy; isb" ::: "memory");
+			h3_out = scratch_cpu[0x118U / 8U];
+			h3_sync = scratch_cpu[0x120U / 8U];
+			if (h3_sync != 0ULL) {
+				break;
+			}
+			sleep_us(200);
+		}
+	}
+	uint32_t h3_fault = csf_read_gpu_u32(pgd, CSF_G0_CS_OUT(1) + 0x80U, &ok);
+	uint32_t h3_fatal = csf_read_gpu_u32(pgd, CSF_G0_CS_OUT(1) + 0x84U, &ok);
+	uint32_t h3_cs0_fatal = csf_read_gpu_u32(pgd, cs_out_va + 0x84U, &ok);
+	hakios_say("mali: c5 h3 ok=%u started=%u insert=%#x extract=%#llx out3=%#llx sync3=%#llx fault=%#x fatal=%#x cs0_fatal=%#x\n",
+	    (h3_started && h3_extract == (uint64_t)h3_insert && h3_out == c4_3_magic && h3_sync == 1ULL &&
+	    h3_fault == 0U && h3_fatal == 0U && h3_cs0_fatal == 0U) ? 1U : 0U,
+	    h3_started ? 1U : 0U, h3_insert, h3_extract, h3_out, h3_sync, h3_fault, h3_fatal, h3_cs0_fatal);
+
+	/*
+	 * C5 H4: suspend/resume with a live queue mid-stream. CS2 blocks on SYNC_WAIT32 (wait obj
+	 * @+0x130 > 0) ahead of compute job 4 (out4 @+0x128). The group is suspended and resumed
+	 * while CS2 waits, then the CPU releases the wait and rings CS2.
+	 */
+	const uint64_t c4_4_magic = 0xd00dfeed5eed0004ULL;
+	const uint64_t h4_wait_va = scratch_gpu_va + 0x130ULL;
+	volatile uint64_t *ring2_cpu = (volatile uint64_t *)(mali_pool_va + (uint64_t)ring2_pool_idx * MALI_PAGE_SIZE);
+	volatile uint8_t *c4_4_cpu = (volatile uint8_t *)(mali_pool_va + (uint64_t)c4_4_pool_idx * MALI_PAGE_SIZE);
+	csf_setup_shader_page(c4_4_cpu, c4_4_gpu_va, scratch_gpu_va + 0x128ULL, c4_4_magic);
+	scratch_cpu[0x128U / 8U] = 0ULL;
+	scratch_cpu[0x130U / 8U] = 0ULL;
+	mali_flush_range((const void *)scratch_cpu, MALI_PAGE_SIZE);
+	unsigned n4 = 0;
+	ring2_cpu[n4++] = (1ULL << 56) | (0ULL << 48) | h4_wait_va;            /* MOVE48 r0:r1, wait obj */
+	ring2_cpu[n4++] = (2ULL << 56) | (2ULL << 48) | 0ULL;                  /* MOVE32 r2, 0 */
+	ring2_cpu[n4++] = (39ULL << 56) | (0ULL << 40) | (2ULL << 32) | (1ULL << 28); /* SYNC_WAIT32 [r0:r1] > r2 */
+	n4 = csf_emit_compute_job(ring2_cpu, n4, c4_4_gpu_va, 0x180U);
+	const uint32_t h4_insert = n4 * 8U;
+	mali_flush_range((const void *)ring2_cpu, MALI_PAGE_SIZE);
+	csf_write_gpu_u32(pgd, uin2_gpu_va + 0x00U, h4_insert);
+	csf_write_gpu_u32(pgd, uin2_gpu_va + 0x04U, 0U);
+	__asm__ volatile("dsb sy; isb" ::: "memory");
+	bool h4_started = csf_g0_start_cs(pgd, csg_in_va, csg_out_va, glb_in, glb_out, 2U,
+	    ring2_gpu_va, 0x4000U, uin2_gpu_va, uout2_gpu_va, 3U);
+	sleep_us(50000);
+	mali_flush_range((const void *)scratch_cpu, MALI_PAGE_SIZE);
+	__asm__ volatile("dsb sy; isb" ::: "memory");
+	uint64_t h4_ext_pre = ((uint64_t)csf_read_gpu_u32(pgd, uout2_gpu_va + 0x04U, &ok) << 32) |
+	    csf_read_gpu_u32(pgd, uout2_gpu_va + 0x00U, &ok);
+	uint64_t h4_out_pre = scratch_cpu[0x128U / 8U];
+	bool h4_blocked = h4_started && h4_ext_pre != (uint64_t)h4_insert && h4_out_pre == 0ULL;
+	hakios_say("mali: c5 h4 pre started=%u blocked=%u ext=%#llx out4=%#llx\n",
+	    h4_started ? 1U : 0U, h4_blocked ? 1U : 0U, h4_ext_pre, h4_out_pre);
+
+	(void)v11_phase2_suspend(pgd, csg_in_va, csg_out_va, cs_out_va, glb_in, glb_out);
+	mali_flush_range((const void *)scratch_cpu, MALI_PAGE_SIZE);
+	__asm__ volatile("dsb sy; isb" ::: "memory");
+	uint64_t h4_out_susp = scratch_cpu[0x128U / 8U];
+	v11_phase4_resume(pgd, csg_in_va, csg_out_va, uout_gpu_va, glb_in, glb_out, h1_insert);
+
+	scratch_cpu[0x130U / 8U] = 1ULL;                                       /* release the wait */
+	mali_flush_range((const void *)scratch_cpu, MALI_PAGE_SIZE);
+	__asm__ volatile("dsb sy; isb" ::: "memory");
+	csf_g0_ring_cs(pgd, csg_in_va, csg_out_va, glb_in, glb_out, 2U);
+	wr(mali_base + CSF_USER_DB(3), 1U);
+	uint64_t h4_extract = h4_started ? csf_poll_extract(pgd, uout2_gpu_va, h4_insert, 2000000ULL) : 0ULL;
+	uint64_t h4_out = 0;
+	{
+		uint64_t d = now_us() + 20000ULL;
+		for (unsigned i = 0; i < 100U && now_us() < d; i++) {
+			mali_flush_range((const void *)scratch_cpu, MALI_PAGE_SIZE);
+			__asm__ volatile("dsb sy; isb" ::: "memory");
+			h4_out = scratch_cpu[0x128U / 8U];
+			if (h4_out != 0ULL) {
+				break;
+			}
+			sleep_us(200);
+		}
+	}
+	uint32_t h4_fault = csf_read_gpu_u32(pgd, CSF_G0_CS_OUT(2) + 0x80U, &ok);
+	uint32_t h4_fatal = csf_read_gpu_u32(pgd, CSF_G0_CS_OUT(2) + 0x84U, &ok);
+	/* nothing earlier may run again across this resume */
+	uint64_t h4_sync1 = scratch_cpu[0x108U / 8U];
+	uint64_t h4_sync3 = scratch_cpu[0x120U / 8U];
+	uint64_t h4_out1 = scratch_cpu[0x100U / 8U];
+	bool h4_no_replay = h4_sync1 == 1ULL && h4_sync3 == 1ULL && h4_out1 == 0ULL;
+	hakios_say("mali: c5 h4 ok=%u blocked=%u out4_susp=%#llx insert=%#x extract=%#llx out4=%#llx fault=%#x fatal=%#x no_replay=%u (sync1=%#llx sync3=%#llx out=%#llx)\n",
+	    (h4_blocked && h4_out_susp == 0ULL && h4_extract == (uint64_t)h4_insert && h4_out == c4_4_magic &&
+	    h4_fault == 0U && h4_fatal == 0U && h4_no_replay) ? 1U : 0U,
+	    h4_blocked ? 1U : 0U, h4_out_susp, h4_insert, h4_extract, h4_out, h4_fault, h4_fatal,
+	    h4_no_replay ? 1U : 0U, h4_sync1, h4_sync3, h4_out1);
 
 	(void)v11_phase2_suspend(pgd, csg_in_va, csg_out_va, cs_out_va, glb_in, glb_out);
 }
