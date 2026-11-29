@@ -1,10 +1,12 @@
 /*
- * mali_uapi_test: the HakiosMali service from user space, as a driver would use it.
+ * mali_uapi_test: the HakiosMali service from user space, through panthor's own requests and structures
+ * (drivers/iokit/panthor_drm.h), as Mesa's panthor backend calls them.
  *
- * Buffers made and mapped, a VM, a group of one queue; then compute jobs (one STORE.i64 shader per
- * job, each with its own descriptor page, output word and magic) submitted on that one queue:
- * three one at a time (submit, wait), then three in a burst (three submits, one wait). Every output
- * word must hold its own magic and nothing else; that is the line "mali-uapi: ok=1".
+ * DEV_QUERY (GPU and CSIF info), buffers, a VM and VM_BIND, a group of one queue, a tiler heap; then
+ * compute jobs (one STORE.i64 shader per job, each with its own descriptor page, output word and magic):
+ * three submitted one at a time, each signaling a binary syncobj waited for with SYNCOBJ_WAIT, then three
+ * in a burst signaling points 1..3 of a timeline syncobj waited for with SYNCOBJ_TIMELINE_WAIT. Every
+ * output word must hold its own magic and nothing else: the line "mali-uapi2: ok=1".
  *
  * Run from /hakios/etc/rc, before launchd: its output goes to the console (and ramoops).
  */
@@ -30,21 +32,23 @@ call(uint32_t selector, void *s, size_t size)
 	size_t out = size;
 	return IOConnectCallStructMethod(conn, selector, s, size, s, &out);
 }
+#define P(id) HAKIOS_MALI_SEL(DRM_PANTHOR_ ## id)
 
 static uint32_t
 bo_new(uint64_t size, volatile void **cpu)
 {
-	struct hakios_mali_bo_create c = { .size = size };
-	struct hakios_mali_bo_mmap_offset m = { 0 };
+	struct drm_panthor_bo_create c = { .size = size };
+	struct drm_panthor_bo_mmap_offset m = { 0 };
 	mach_vm_address_t addr = 0;
 	mach_vm_size_t len = 0;
 
-	if (call(kHakiosMaliBoCreate, &c, sizeof(c)) != KERN_SUCCESS) {
+	if (call(P(BO_CREATE), &c, sizeof(c)) != KERN_SUCCESS) {
 		return 0;
 	}
 	m.handle = c.handle;
-	if (call(kHakiosMaliBoMmapOffset, &m, sizeof(m)) != KERN_SUCCESS ||
-	    IOConnectMapMemory64(conn, (uint32_t)m.offset, mach_task_self(), &addr, &len, kIOMapAnywhere) != KERN_SUCCESS) {
+	if (call(P(BO_MMAP_OFFSET), &m, sizeof(m)) != KERN_SUCCESS ||
+	    IOConnectMapMemory64(conn, (uint32_t)(m.offset >> HAKIOS_MALI_MMAP_TYPE_SHIFT), mach_task_self(), &addr, &len,
+	    kIOMapAnywhere) != KERN_SUCCESS) {
 		return 0;
 	}
 	*cpu = (volatile void *)(uintptr_t)addr;
@@ -108,7 +112,18 @@ compute_job(volatile uint64_t *s, uint64_t desc_va)
 static uint64_t
 magic_of(int j)
 {
-	return 0x4d414c4955000000ULL | ((uint64_t)(j + 1) << 8) | 0xa5ULL;   /* "MALIU", job, 0xa5 */
+	return 0x4d414c4932000000ULL | ((uint64_t)(j + 1) << 8) | 0xa5ULL;   /* "MALI2", job, 0xa5 */
+}
+
+static kern_return_t
+submit(uint32_t group, uint64_t stream, uint32_t len, uint32_t flags, uint32_t syncobj, uint64_t point)
+{
+	struct drm_panthor_sync_op op = { .flags = flags | DRM_PANTHOR_SYNC_OP_SIGNAL, .handle = syncobj,
+	    .timeline_value = point };
+	struct drm_panthor_queue_submit qs = { .queue_index = 0, .stream_size = len, .stream_addr = stream,
+	    .syncs = DRM_PANTHOR_OBJ_ARRAY(1, &op) };
+	struct drm_panthor_group_submit gs = { .group_handle = group, .queue_submits = DRM_PANTHOR_OBJ_ARRAY(1, &qs) };
+	return call(P(GROUP_SUBMIT), &gs, sizeof(gs));
 }
 
 int
@@ -125,48 +140,68 @@ main(void)
 		}
 	}
 	if (svc == IO_OBJECT_NULL) {
-		printf("mali-uapi: ok=0 no %s service after 30 s\n", HAKIOS_MALI_SERVICE);
+		printf("mali-uapi2: ok=0 no %s service after 30 s\n", HAKIOS_MALI_SERVICE);
 		return 1;
 	}
 	kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0, &conn);
 	IOObjectRelease(svc);
 	if (kr != KERN_SUCCESS) {
-		printf("mali-uapi: ok=0 open failed %#x\n", kr);
+		printf("mali-uapi2: ok=0 open failed %#x\n", kr);
 		return 1;
 	}
 
-	struct hakios_mali_gpu_info info = { 0 };
-	kr = call(kHakiosMaliDevQuery, &info, sizeof(info));
-	printf("mali-uapi: dev_query kr=%#x gpu_id=%#x shader_present=%#x as_present=%#x queues_max=%u\n",
-	    kr, info.gpu_id, info.shader_present, info.as_present, info.queues_max);
+	struct drm_panthor_gpu_info gpu = { 0 };
+	struct drm_panthor_csif_info csif = { 0 };
+	struct drm_panthor_dev_query q = { .type = DRM_PANTHOR_DEV_QUERY_GPU_INFO, .size = sizeof(gpu), .pointer = (uintptr_t)&gpu };
+	kern_return_t kq1 = call(P(DEV_QUERY), &q, sizeof(q));
+	q = (struct drm_panthor_dev_query){ .type = DRM_PANTHOR_DEV_QUERY_CSIF_INFO, .size = sizeof(csif), .pointer = (uintptr_t)&csif };
+	kern_return_t kq2 = call(P(DEV_QUERY), &q, sizeof(q));
+	printf("mali-uapi2: gpu kr=%#x id=%#x csf_id=%#x mmu=%#x shaders=%#llx l2=%#llx tiler=%#llx tex0=%#x threads=%u | csif kr=%#x csg=%u cs=%u regs=%u sb=%u\n",
+	    kq1, gpu.gpu_id, gpu.csf_id, gpu.mmu_features, (unsigned long long)gpu.shader_present,
+	    (unsigned long long)gpu.l2_present, (unsigned long long)gpu.tiler_present, gpu.texture_features[0], gpu.max_threads,
+	    kq2, csif.csg_slot_count, csif.cs_slot_count, csif.cs_reg_count, csif.scoreboard_slot_count);
 
 	uint32_t h_stream = bo_new(0x4000, &stream_p);
 	uint32_t h_desc = bo_new(JOBS * 0x1000, &desc_p);
 	uint32_t h_data = bo_new(0x1000, &data_p);
 	if (!h_stream || !h_desc || !h_data) {
-		printf("mali-uapi: ok=0 buffers %u %u %u\n", h_stream, h_desc, h_data);
+		printf("mali-uapi2: ok=0 buffers %u %u %u\n", h_stream, h_desc, h_data);
 		return 1;
 	}
 	volatile uint64_t *stream = (volatile uint64_t *)stream_p;
 	volatile uint8_t *desc = (volatile uint8_t *)desc_p;
 	volatile uint64_t *data = (volatile uint64_t *)data_p;
 
-	struct hakios_mali_vm_create vc = { 0 };
-	kr = call(kHakiosMaliVmCreate, &vc, sizeof(vc));
-	struct hakios_mali_vm_bind vb = { .vm_id = vc.id, .count = 3 };
-	vb.ops[0] = (struct hakios_mali_vm_bind_op){ HAKIOS_MALI_BIND_MAP | HAKIOS_MALI_BIND_NOEXEC, h_stream, 0, STREAM_VA, 0x4000 };
-	vb.ops[1] = (struct hakios_mali_vm_bind_op){ HAKIOS_MALI_BIND_MAP, h_desc, 0, DESC_VA, JOBS * 0x1000 };
-	vb.ops[2] = (struct hakios_mali_vm_bind_op){ HAKIOS_MALI_BIND_MAP | HAKIOS_MALI_BIND_NOEXEC, h_data, 0, DATA_VA, 0x1000 };
-	kern_return_t kb = call(kHakiosMaliVmBind, &vb, sizeof(vb));
-	struct hakios_mali_group_create gc = { .queue_count = 1, .vm_id = vc.id };
-	kern_return_t kg = call(kHakiosMaliGroupCreate, &gc, sizeof(gc));
-	printf("mali-uapi: vm_create kr=%#x id=%u bind kr=%#x group kr=%#x handle=%u\n", kr, vc.id, kb, kg, gc.group_handle);
-	if (kr || kb || kg) {
-		printf("mali-uapi: ok=0 setup failed\n");
+	struct drm_panthor_vm_create vc = { .user_va_range = 1ULL << 47 };
+	kern_return_t kv = call(P(VM_CREATE), &vc, sizeof(vc));
+	struct drm_panthor_vm_bind_op ops[3] = {
+		{ .flags = DRM_PANTHOR_VM_BIND_OP_TYPE_MAP | DRM_PANTHOR_VM_BIND_OP_MAP_NOEXEC, .bo_handle = h_stream,
+		  .va = STREAM_VA, .size = 0x4000 },
+		{ .flags = DRM_PANTHOR_VM_BIND_OP_TYPE_MAP, .bo_handle = h_desc, .va = DESC_VA, .size = JOBS * 0x1000 },
+		{ .flags = DRM_PANTHOR_VM_BIND_OP_TYPE_MAP | DRM_PANTHOR_VM_BIND_OP_MAP_NOEXEC, .bo_handle = h_data,
+		  .va = DATA_VA, .size = 0x1000 },
+	};
+	struct drm_panthor_vm_bind vb = { .vm_id = vc.id, .ops = DRM_PANTHOR_OBJ_ARRAY(3, ops) };
+	kern_return_t kb = call(P(VM_BIND), &vb, sizeof(vb));
+	struct drm_panthor_queue_create qc = { .priority = 1, .ringbuf_size = 64 * 1024 };
+	struct drm_panthor_group_create gc = { .queues = DRM_PANTHOR_OBJ_ARRAY(1, &qc), .max_compute_cores = 8,
+	    .max_fragment_cores = 8, .max_tiler_cores = 1, .compute_core_mask = gpu.shader_present,
+	    .fragment_core_mask = gpu.shader_present, .tiler_core_mask = 1, .vm_id = vc.id };
+	kern_return_t kg = call(P(GROUP_CREATE), &gc, sizeof(gc));
+	struct drm_panthor_tiler_heap_create th = { .vm_id = vc.id, .initial_chunk_count = 2, .chunk_size = 2 << 20,
+	    .max_chunks = 64, .target_in_flight = 65535 };
+	kern_return_t kh = call(P(TILER_HEAP_CREATE), &th, sizeof(th));
+	struct drm_syncobj_create sb = { 0 }, st = { 0 };
+	kern_return_t ks1 = call(kDrmSyncobjCreate, &sb, sizeof(sb));
+	kern_return_t ks2 = call(kDrmSyncobjCreate, &st, sizeof(st));
+	printf("mali-uapi2: vm kr=%#x id=%u bind kr=%#x group kr=%#x handle=%u heap kr=%#x ctx=%#llx chunk=%#llx syncobjs %#x/%#x %u %u\n",
+	    kv, vc.id, kb, kg, gc.group_handle, kh, (unsigned long long)th.tiler_heap_ctx_gpu_va,
+	    (unsigned long long)th.first_heap_chunk_gpu_va, ks1, ks2, sb.handle, st.handle);
+	if (kq1 || kq2 || kv || kb || kg || kh || ks1 || ks2) {
+		printf("mali-uapi2: ok=0 setup failed\n");
 		return 1;
 	}
 
-	/* every job's descriptors and stream, written before the first submit */
 	unsigned len[JOBS];
 	for (int j = 0; j < JOBS; j++) {
 		desc_page(desc + j * 0x1000, DESC_VA + j * 0x1000, DATA_VA + j * 8, magic_of(j));
@@ -176,44 +211,53 @@ main(void)
 	__sync_synchronize();
 
 	int ok = 1;
-	/* A: one at a time */
+	/* A: one at a time, each signaling the binary syncobj (reset before), waited for with SYNCOBJ_WAIT */
 	for (int j = 0; j < 3; j++) {
-		struct hakios_mali_group_submit s = { gc.group_handle, 0, len[j], 0, STREAM_VA + j * 0x200 };
-		kern_return_t ks = call(kHakiosMaliGroupSubmit, &s, sizeof(s));
-		struct hakios_mali_wait w = { gc.group_handle, 0, s.seq, 2000, 0, 0 };
-		kern_return_t kw = call(kHakiosMaliWait, &w, sizeof(w));
+		struct drm_syncobj_array ra = { .handles = (uintptr_t)&sb.handle, .count_handles = 1 };
+		(void)call(kDrmSyncobjReset, &ra, sizeof(ra));
+		kern_return_t ksub = submit(gc.group_handle, STREAM_VA + j * 0x200, len[j],
+		    DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_SYNCOBJ, sb.handle, 0);
+		struct drm_syncobj_wait w = { .handles = (uintptr_t)&sb.handle, .count_handles = 1,
+		    .timeout_nsec = 2000000000LL, .flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL };
+		kern_return_t kw = call(kDrmSyncobjWait, &w, sizeof(w));
 		__sync_synchronize();
-		int good = ks == KERN_SUCCESS && kw == KERN_SUCCESS && w.status == 0 && data[j] == magic_of(j);
-		printf("mali-uapi: A job %d submit kr=%#x seq=%u wait kr=%#x status=%u fatal=%#x out=%#llx %s\n",
-		    j, ks, s.seq, kw, w.status, w.fatal, (unsigned long long)data[j], good ? "good" : "BAD");
+		int good = ksub == KERN_SUCCESS && kw == KERN_SUCCESS && data[j] == magic_of(j);
+		printf("mali-uapi2: A job %d submit kr=%#x wait kr=%#x out=%#llx %s\n", j, ksub, kw,
+		    (unsigned long long)data[j], good ? "good" : "BAD");
 		ok &= good;
 	}
-	/* B: three in a burst, one wait for the last */
-	uint32_t last = 0;
+	/* B: three in a burst, points 1..3 of the timeline syncobj; one SYNCOBJ_TIMELINE_WAIT for point 3 */
 	for (int j = 3; j < JOBS; j++) {
-		struct hakios_mali_group_submit s = { gc.group_handle, 0, len[j], 0, STREAM_VA + j * 0x200 };
-		if (call(kHakiosMaliGroupSubmit, &s, sizeof(s)) != KERN_SUCCESS) {
+		if (submit(gc.group_handle, STREAM_VA + j * 0x200, len[j], DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_TIMELINE_SYNCOBJ,
+		    st.handle, (uint64_t)(j - 2)) != KERN_SUCCESS) {
 			ok = 0;
 		}
-		last = s.seq;
 	}
-	struct hakios_mali_wait w = { gc.group_handle, 0, last, 2000, 0, 0 };
-	kern_return_t kw = call(kHakiosMaliWait, &w, sizeof(w));
+	uint64_t point = 3;
+	struct drm_syncobj_timeline_wait tw = { .handles = (uintptr_t)&st.handle, .points = (uintptr_t)&point,
+	    .count_handles = 1, .timeout_nsec = 2000000000LL, .flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL };
+	kern_return_t ktw = call(kDrmSyncobjTimelineWait, &tw, sizeof(tw));
+	uint64_t value = 0;
+	struct drm_syncobj_timeline_array qa = { .handles = (uintptr_t)&st.handle, .points = (uintptr_t)&value, .count_handles = 1 };
+	kern_return_t kqv = call(kDrmSyncobjQuery, &qa, sizeof(qa));
 	__sync_synchronize();
 	for (int j = 3; j < JOBS; j++) {
 		int good = data[j] == magic_of(j);
-		printf("mali-uapi: B job %d out=%#llx %s\n", j, (unsigned long long)data[j], good ? "good" : "BAD");
+		printf("mali-uapi2: B job %d out=%#llx %s\n", j, (unsigned long long)data[j], good ? "good" : "BAD");
 		ok &= good;
 	}
-	ok &= kw == KERN_SUCCESS && w.status == 0;
-	/* nothing else was written in the data page (a replay of a job would rewrite its own word only) */
+	ok &= ktw == KERN_SUCCESS && kqv == KERN_SUCCESS && value == 3;
 	int stray = 0;
 	for (int k = JOBS; k < 512; k++) {
 		stray += data[k] != 0;
 	}
 	ok &= stray == 0;
+	struct drm_panthor_group_get_state gst = { .group_handle = gc.group_handle };
+	kern_return_t kst = call(P(GROUP_GET_STATE), &gst, sizeof(gst));
+	ok &= kst == KERN_SUCCESS && gst.state == 0;
 
-	printf("mali-uapi: ok=%d jobs=%d last_seq=%u wait_status=%u fatal=%#x stray=%d\n", ok, JOBS, last, w.status, w.fatal, stray);
+	printf("mali-uapi2: ok=%d jobs=%d timeline_wait kr=%#x value=%llu group_state=%#x fatal_queues=%#x stray=%d\n", ok, JOBS,
+	    ktw, (unsigned long long)value, gst.state, gst.fatal_queues, stray);
 	IOServiceClose(conn);
 	return ok ? 0 : 1;
 }

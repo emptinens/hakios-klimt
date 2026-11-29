@@ -1,16 +1,20 @@
 /*
- * HakiosMali: the phone's Mali GPU (G925, CSF) for programs to use.
+ * HakiosMali: the phone's Mali GPU (G925, CSF) for programs to use, as Linux's panthor driver.
  *
  * bsd/dev/board/mali.c boots the GPU and its firmware, runs its self tests and then starts this
- * service (HakiosMaliStart). A program that opens it speaks the requests of HakiosMaliUAPI.h:
- * panthor's DRM requests by number, as the user client's selectors. The GPU work itself is done by
- * mali.c's hakios_mali_* functions; this file keeps the client's buffers and serializes it all.
+ * service (HakiosMaliStart). A program that opens it speaks panthor's DRM interface (HakiosMaliUAPI.h
+ * says how a request travels and what differs from Linux). The GPU work itself is mali.c's
+ * hakios_mali_* functions; this file keeps the client's buffers and syncobjs and serializes it all.
  *
- * A buffer is pageable memory wired here and mapped write-combined into the client (the GPU is not
- * coherent with this processor's caches: what the program writes goes to memory, where the GPU reads
- * it). Its pages enter the client's GPU address space with VM_BIND.
+ * A buffer is pageable memory wired here and mapped write-combined into the client: the GPU is not
+ * coherent with this processor's caches, so what the program writes goes to memory, where the GPU
+ * reads it. Its pages enter the client's GPU address space with VM_BIND.
  *
- * v1: one client at a time, one VM, one group. A second client is refused while the first is open.
+ * A syncobj holds a fence (a queue and a sequence number of mali.c's, or "signaled") as its binary
+ * payload, and timeline points (value, fence) in submission order. Waits sleep without the lock, on the
+ * GPU's job interrupt.
+ *
+ * v2: one client at a time, one VM (AS1), one group of one to three queues, one tiler heap.
  */
 
 #include <IOKit/IOLib.h>
@@ -20,14 +24,16 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <kern/clock.h>
+#include <sys/errno.h>
+#include <sys/systm.h>
 
 #include "HakiosMaliUAPI.h"
 
 extern "C" {
 int hakios_mali_ready(void);
+uint32_t hakios_mali_reg(uint32_t offset);
 void hakios_mali_clean(const void *va, size_t len);
-void hakios_mali_info(uint32_t *gpu_id, uint32_t *shader_present, uint32_t *l2_features, uint32_t *mmu_features,
-    uint32_t *tiler_present, uint32_t *as_present);
 int hakios_mali_vm_create(void);
 void hakios_mali_vm_destroy(void);
 int hakios_mali_vm_map(uint64_t va, uint64_t pa, uint32_t flags);
@@ -36,13 +42,21 @@ int hakios_mali_vm_flush(uint64_t va, uint64_t size);
 int hakios_mali_group_create(unsigned nqueues);
 void hakios_mali_group_destroy(void);
 int hakios_mali_group_submit(unsigned queue, uint64_t stream_va, uint32_t stream_size, uint32_t *seq_out);
-int hakios_mali_group_wait(unsigned queue, uint32_t seq, uint32_t timeout_ms, uint32_t *fatal_out);
+int hakios_mali_seq_done(unsigned queue, uint32_t seq);
+uint32_t hakios_mali_queue_fatal(unsigned queue);
+void hakios_mali_irq_sleep(uint32_t us);
+int hakios_mali_heap_create(uint32_t chunk_size, uint32_t chunks, uint64_t *ctx_va, uint64_t *first_chunk_va);
+void hakios_mali_heap_destroy(void);
 void HakiosMaliStart(void);
 }
 
-#define MALI_BOS                256u
-#define MALI_BO_MAX             (256ull << 20)
+#define MALI_BOS                1024u
+#define MALI_BO_MAX             (512ull << 20)
 #define MALI_PAGE               4096ull
+#define MALI_SYNCOBJS           512u
+#define MALI_POINTS             16u
+#define MALI_ARRAY_MAX          64u     /* elements of one obj_array / handle array taken at a time */
+#define MALI_USER_VA_END        (1ull << 47)
 
 static IOLock * gMaliLock;
 static bool gMaliOpen;                  /* a client has the GPU (under gMaliLock) */
@@ -90,7 +104,7 @@ HakiosMaliStart(void)
 		gpu->detach(provider);
 		IOLog("HakiosMali: the service did not start\n");
 	} else {
-		IOLog("HakiosMali: service registered\n");
+		IOLog("HakiosMali: service registered (panthor 1.0)\n");
 	}
 	gpu->release();
 }
@@ -102,6 +116,23 @@ struct mali_bo {
 	uint64_t size;
 };
 
+enum { FENCE_NONE = 0, FENCE_PENDING, FENCE_SIGNALED };
+
+struct mali_fence {
+	uint8_t state;
+	uint8_t queue;
+	uint32_t seq;
+};
+
+struct mali_syncobj {
+	bool used;
+	struct mali_fence payload;              /* the binary syncobj's fence (timeline point 0) */
+	uint64_t done_value;                    /* timeline: every point up to this is signaled */
+	uint32_t npoints;
+	uint64_t value[MALI_POINTS];            /* timeline points not yet folded into done_value, in order */
+	struct mali_fence fence[MALI_POINTS];
+};
+
 class HakiosMaliUserClient : public IOUserClient
 {
 	OSDeclareDefaultStructors(HakiosMaliUserClient);
@@ -109,15 +140,34 @@ class HakiosMaliUserClient : public IOUserClient
 	bool                    fOwner;         /* this client holds gMaliOpen */
 	bool                    fVm;
 	bool                    fGroup;
-	struct mali_bo          fBos[MALI_BOS]; /* handle n is fBos[n - 1] */
+	uint32_t                fGroupQueues;
+	bool                    fHeap;
+	struct mali_bo *        fBos;           /* handle n is fBos[n - 1] */
+	struct mali_syncobj *   fSyncobjs;      /* handle n is fSyncobjs[n - 1] */
+	IOBufferMemoryDescriptor * fFlushId;    /* a page of zeroes: LATEST_FLUSH_ID */
 
-	IOReturn boCreate(struct hakios_mali_bo_create * r);
-	IOReturn vmBind(struct hakios_mali_vm_bind * r);
-	void release_all(void);
+	void releaseAll(void);
+	bool fenceDone(struct mali_fence * f);
+	struct mali_syncobj * syncobj(uint32_t handle);
+	void timelineFold(struct mali_syncobj * s);
+	bool pointFence(struct mali_syncobj * s, uint64_t point, struct mali_fence * out, bool * available);
+	void attach(struct mali_syncobj * s, uint64_t point, struct mali_fence f);
+	IOReturn waitFences(uint32_t n, const uint32_t * handles, const uint64_t * points, bool all, bool forSubmit,
+	    bool available, int64_t timeout_ns, uint32_t * first);
+	IOReturn syncOps(const struct drm_panthor_obj_array * a, bool wait, struct mali_fence signal);
+
+	IOReturn devQuery(struct drm_panthor_dev_query * r);
+	IOReturn boCreate(struct drm_panthor_bo_create * r);
+	IOReturn vmBind(struct drm_panthor_vm_bind * r);
+	IOReturn groupCreate(struct drm_panthor_group_create * r);
+	IOReturn groupSubmit(struct drm_panthor_group_submit * r);
+	IOReturn heapCreate(struct drm_panthor_tiler_heap_create * r);
+	IOReturn syncobjRequest(uint32_t selector, void * r);
 
 public:
 	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
+	virtual void free(void) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn clientMemoryForType(UInt32 type, IOOptionBits * options, IOMemoryDescriptor ** memory) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments * args,
 	    IOExternalMethodDispatch * dispatch, OSObject * target, void * reference) APPLE_KEXT_OVERRIDE;
@@ -125,13 +175,35 @@ public:
 
 OSDefineMetaClassAndStructors(HakiosMaliUserClient, IOUserClient);
 
+/* An obj_array's elements, each of its stride, into `out` (`size` bytes each, zero-padded) */
+static IOReturn
+copyArray(const struct drm_panthor_obj_array * a, void * out, size_t size, uint32_t max)
+{
+	if (a->count > max || (a->count != 0 && (a->stride == 0 || a->array == 0))) {
+		return kIOReturnBadArgument;
+	}
+	bzero(out, size * a->count);
+	for (uint32_t i = 0; i < a->count; i++) {
+		size_t n = a->stride < size ? a->stride : size;
+		if (copyin((user_addr_t) (a->array + (uint64_t) i * a->stride), (uint8_t *) out + i * size, n) != 0) {
+			return kIOReturnBadArgument;
+		}
+	}
+	return kIOReturnSuccess;
+}
+
 bool
 HakiosMaliUserClient::start(IOService * provider)
 {
 	if (!IOUserClient::start(provider)) {
 		return false;
 	}
-	bzero(fBos, sizeof(fBos));
+	fBos = IONewZero(struct mali_bo, MALI_BOS);
+	fSyncobjs = IONewZero(struct mali_syncobj, MALI_SYNCOBJS);
+	fFlushId = IOBufferMemoryDescriptor::inTaskWithOptions(NULL, kIODirectionInOut | kIOMemoryPageable, PAGE_SIZE, PAGE_SIZE);
+	if (fBos == NULL || fSyncobjs == NULL || fFlushId == NULL || fFlushId->prepare() != kIOReturnSuccess) {
+		return false;
+	}
 	IOLockLock(gMaliLock);
 	if (gMaliOpen) {
 		IOLockUnlock(gMaliLock);
@@ -144,10 +216,14 @@ HakiosMaliUserClient::start(IOService * provider)
 	return true;
 }
 
-/* (under gMaliLock) the group, then the VM (and with it every GPU mapping), then the buffers */
+/* (under gMaliLock) the heap and the group, then the VM (and with it every GPU mapping), then the buffers */
 void
-HakiosMaliUserClient::release_all(void)
+HakiosMaliUserClient::releaseAll(void)
 {
+	if (fHeap) {
+		hakios_mali_heap_destroy();
+		fHeap = false;
+	}
 	if (fGroup) {
 		hakios_mali_group_destroy();
 		fGroup = false;
@@ -156,7 +232,7 @@ HakiosMaliUserClient::release_all(void)
 		hakios_mali_vm_destroy();
 		fVm = false;
 	}
-	for (uint32_t i = 0; i < MALI_BOS; i++) {
+	for (uint32_t i = 0; fBos != NULL && i < MALI_BOS; i++) {
 		if (fBos[i].memory != NULL) {
 			fBos[i].memory->complete();
 			fBos[i].memory->release();
@@ -170,7 +246,7 @@ HakiosMaliUserClient::clientClose(void)
 {
 	IOLockLock(gMaliLock);
 	if (fOwner) {
-		release_all();
+		releaseAll();
 		gMaliOpen = false;
 		fOwner = false;
 	}
@@ -179,13 +255,34 @@ HakiosMaliUserClient::clientClose(void)
 	return kIOReturnSuccess;
 }
 
+void
+HakiosMaliUserClient::free(void)
+{
+	if (fBos != NULL) {
+		IODelete(fBos, struct mali_bo, MALI_BOS);
+	}
+	if (fSyncobjs != NULL) {
+		IODelete(fSyncobjs, struct mali_syncobj, MALI_SYNCOBJS);
+	}
+	if (fFlushId != NULL) {
+		fFlushId->complete();
+		fFlushId->release();
+	}
+	IOUserClient::free();
+}
+
 IOReturn
 HakiosMaliUserClient::clientMemoryForType(UInt32 type, IOOptionBits * options, IOMemoryDescriptor ** memory)
 {
 	IOReturn ret = kIOReturnBadArgument;
 
 	IOLockLock(gMaliLock);
-	if (fOwner && type >= 1 && type <= MALI_BOS && fBos[type - 1].memory != NULL) {
+	if (fOwner && type == HAKIOS_MALI_FLUSH_ID_TYPE) {
+		fFlushId->retain();
+		*memory = fFlushId;
+		*options = kIOMapReadOnly;
+		ret = kIOReturnSuccess;
+	} else if (fOwner && type >= 1 && type <= MALI_BOS && fBos[type - 1].memory != NULL) {
 		fBos[type - 1].memory->retain();
 		*memory = fBos[type - 1].memory;
 		*options = 0;
@@ -195,9 +292,347 @@ HakiosMaliUserClient::clientMemoryForType(UInt32 type, IOOptionBits * options, I
 	return ret;
 }
 
-/* (under gMaliLock) */
+/* * * * * * * * * * * * * * * * fences and syncobjs (under gMaliLock) * * * * * * * * * * * * * * * */
+
+bool
+HakiosMaliUserClient::fenceDone(struct mali_fence * f)
+{
+	if (f->state == FENCE_PENDING && (!fGroup || f->queue >= fGroupQueues || hakios_mali_seq_done(f->queue, f->seq))) {
+		f->state = FENCE_SIGNALED;              /* (a fence of a group that is gone is over too) */
+	}
+	return f->state == FENCE_SIGNALED;
+}
+
+struct mali_syncobj *
+HakiosMaliUserClient::syncobj(uint32_t handle)
+{
+	return handle >= 1 && handle <= MALI_SYNCOBJS && fSyncobjs[handle - 1].used ? &fSyncobjs[handle - 1] : NULL;
+}
+
+/* fold the leading signaled points into done_value */
+void
+HakiosMaliUserClient::timelineFold(struct mali_syncobj * s)
+{
+	uint32_t k = 0;
+	while (k < s->npoints && fenceDone(&s->fence[k])) {
+		s->done_value = s->value[k];
+		k++;
+	}
+	if (k != 0) {
+		memmove(&s->value[0], &s->value[k], (s->npoints - k) * sizeof(s->value[0]));
+		memmove(&s->fence[0], &s->fence[k], (s->npoints - k) * sizeof(s->fence[0]));
+		s->npoints -= k;
+	}
+}
+
+/* point 0: the payload. Otherwise the first point at or past `point` (signaled when done_value has it) */
+bool
+HakiosMaliUserClient::pointFence(struct mali_syncobj * s, uint64_t point, struct mali_fence * out, bool * available)
+{
+	if (point == 0) {
+		*out = s->payload;
+		*available = s->payload.state != FENCE_NONE;
+		return true;
+	}
+	timelineFold(s);
+	if (s->done_value >= point) {
+		out->state = FENCE_SIGNALED;
+		*available = true;
+		return true;
+	}
+	for (uint32_t k = 0; k < s->npoints; k++) {
+		if (s->value[k] >= point) {
+			*out = s->fence[k];
+			*available = true;
+			return true;
+		}
+	}
+	out->state = FENCE_NONE;
+	*available = false;
+	return true;
+}
+
+void
+HakiosMaliUserClient::attach(struct mali_syncobj * s, uint64_t point, struct mali_fence f)
+{
+	if (point == 0) {
+		s->payload = f;
+		return;
+	}
+	timelineFold(s);
+	if (s->npoints == MALI_POINTS) {
+		/* full: the oldest point's wait is folded in by force (its queue runs in order anyway) */
+		s->done_value = s->value[0];
+		memmove(&s->value[0], &s->value[1], (MALI_POINTS - 1) * sizeof(s->value[0]));
+		memmove(&s->fence[0], &s->fence[1], (MALI_POINTS - 1) * sizeof(s->fence[0]));
+		s->npoints--;
+	}
+	if (f.state == FENCE_SIGNALED && s->npoints == 0) {
+		if (point > s->done_value) {
+			s->done_value = point;
+		}
+		return;
+	}
+	s->value[s->npoints] = point;
+	s->fence[s->npoints] = f;
+	s->npoints++;
+}
+
+/*
+ * (called with gMaliLock held; returns with it held) Wait until all (or one) of the fences are signaled,
+ * sleeping without the lock. forSubmit: a point with no fence yet is waited for, not refused.
+ */
 IOReturn
-HakiosMaliUserClient::boCreate(struct hakios_mali_bo_create * r)
+HakiosMaliUserClient::waitFences(uint32_t n, const uint32_t * handles, const uint64_t * points, bool all, bool forSubmit,
+    bool available, int64_t timeout_ns, uint32_t * first)
+{
+	uint64_t deadline;
+	clock_interval_to_deadline((uint32_t) (timeout_ns > 0 ? (timeout_ns > 10000000000LL ? 10000000000LL : timeout_ns) / 1000 : 0),
+	    NSEC_PER_USEC, &deadline);
+	for (;;) {
+		uint32_t done = 0;
+		int32_t one = -1;
+		for (uint32_t i = 0; i < n; i++) {
+			struct mali_syncobj * s = syncobj(handles[i]);
+			struct mali_fence f;
+			bool have = false;
+			if (s == NULL) {
+				return kIOReturnBadArgument;
+			}
+			pointFence(s, points ? points[i] : 0, &f, &have);
+			if (!have && !forSubmit && !available) {
+				return kIOReturnBadArgument;    /* Linux: -EINVAL for a point with no fence */
+			}
+			if ((available && have) || (!available && have && fenceDone(&f))) {
+				done++;
+				if (one < 0) {
+					one = (int32_t) i;
+				}
+			}
+		}
+		if ((all && done == n) || (!all && done > 0)) {
+			if (first != NULL) {
+				*first = one < 0 ? 0 : (uint32_t) one;
+			}
+			return kIOReturnSuccess;
+		}
+		if (timeout_ns <= 0 || mach_absolute_time() >= deadline) {
+			return kIOReturnTimeout;
+		}
+		IOLockUnlock(gMaliLock);
+		hakios_mali_irq_sleep(2000);
+		IOLockLock(gMaliLock);
+		if (!fOwner) {
+			return kIOReturnNotOpen;
+		}
+	}
+}
+
+/* A request's sync ops: its WAITs waited for (the CPU waits: no GPU-side dependency yet), or its SIGNALs given `signal` */
+IOReturn
+HakiosMaliUserClient::syncOps(const struct drm_panthor_obj_array * a, bool wait, struct mali_fence signal)
+{
+	struct drm_panthor_sync_op ops[MALI_ARRAY_MAX];
+	IOReturn ret = copyArray(a, ops, sizeof(ops[0]), MALI_ARRAY_MAX);
+	if (ret != kIOReturnSuccess) {
+		return ret;
+	}
+	for (uint32_t i = 0; i < a->count; i++) {
+		bool isSignal = (ops[i].flags & DRM_PANTHOR_SYNC_OP_SIGNAL) != 0;
+		bool timeline = (ops[i].flags & DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_MASK) == DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_TIMELINE_SYNCOBJ;
+		uint64_t point = timeline ? ops[i].timeline_value : 0;
+		if (syncobj(ops[i].handle) == NULL) {
+			return kIOReturnBadArgument;
+		}
+		if (wait && !isSignal) {
+			ret = waitFences(1, &ops[i].handle, &point, true, true, false, 10000000000LL, NULL);
+			if (ret != kIOReturnSuccess) {
+				return ret;
+			}
+		} else if (!wait && isSignal) {
+			attach(syncobj(ops[i].handle), point, signal);
+		}
+	}
+	return kIOReturnSuccess;
+}
+
+IOReturn
+HakiosMaliUserClient::syncobjRequest(uint32_t selector, void * request)
+{
+	uint32_t handles[MALI_ARRAY_MAX];
+	uint64_t points[MALI_ARRAY_MAX];
+	struct mali_fence signaled = { FENCE_SIGNALED, 0, 0 };
+
+	switch (selector) {
+	case kDrmSyncobjCreate: {
+		struct drm_syncobj_create * r = (struct drm_syncobj_create *) request;
+		for (uint32_t i = 0; i < MALI_SYNCOBJS; i++) {
+			if (!fSyncobjs[i].used) {
+				bzero(&fSyncobjs[i], sizeof(fSyncobjs[i]));
+				fSyncobjs[i].used = true;
+				if (r->flags & DRM_SYNCOBJ_CREATE_SIGNALED) {
+					fSyncobjs[i].payload = signaled;
+				}
+				r->handle = i + 1;
+				return kIOReturnSuccess;
+			}
+		}
+		return kIOReturnNoResources;
+	}
+	case kDrmSyncobjDestroy: {
+		struct mali_syncobj * s = syncobj(((struct drm_syncobj_destroy *) request)->handle);
+		if (s == NULL) {
+			return kIOReturnBadArgument;
+		}
+		s->used = false;
+		return kIOReturnSuccess;
+	}
+	case kDrmSyncobjReset:
+	case kDrmSyncobjSignal: {
+		struct drm_syncobj_array * r = (struct drm_syncobj_array *) request;
+		if (r->count_handles > MALI_ARRAY_MAX ||
+		    copyin((user_addr_t) r->handles, handles, r->count_handles * sizeof(uint32_t)) != 0) {
+			return kIOReturnBadArgument;
+		}
+		for (uint32_t i = 0; i < r->count_handles; i++) {
+			struct mali_syncobj * s = syncobj(handles[i]);
+			if (s == NULL) {
+				return kIOReturnBadArgument;
+			}
+			s->payload.state = selector == kDrmSyncobjSignal ? FENCE_SIGNALED : FENCE_NONE;
+		}
+		return kIOReturnSuccess;
+	}
+	case kDrmSyncobjTimelineSignal:
+	case kDrmSyncobjQuery: {
+		struct drm_syncobj_timeline_array * r = (struct drm_syncobj_timeline_array *) request;
+		if (r->count_handles > MALI_ARRAY_MAX ||
+		    copyin((user_addr_t) r->handles, handles, r->count_handles * sizeof(uint32_t)) != 0 ||
+		    copyin((user_addr_t) r->points, points, r->count_handles * sizeof(uint64_t)) != 0) {
+			return kIOReturnBadArgument;
+		}
+		for (uint32_t i = 0; i < r->count_handles; i++) {
+			struct mali_syncobj * s = syncobj(handles[i]);
+			if (s == NULL) {
+				return kIOReturnBadArgument;
+			}
+			if (selector == kDrmSyncobjTimelineSignal) {
+				attach(s, points[i], signaled);
+			} else {
+				timelineFold(s);
+				points[i] = (r->flags & DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED) && s->npoints != 0 ?
+				    s->value[s->npoints - 1] : s->done_value;
+			}
+		}
+		if (selector == kDrmSyncobjQuery &&
+		    copyout(points, (user_addr_t) r->points, r->count_handles * sizeof(uint64_t)) != 0) {
+			return kIOReturnBadArgument;
+		}
+		return kIOReturnSuccess;
+	}
+	case kDrmSyncobjTransfer: {
+		struct drm_syncobj_transfer * r = (struct drm_syncobj_transfer *) request;
+		struct mali_syncobj * src = syncobj(r->src_handle), * dst = syncobj(r->dst_handle);
+		struct mali_fence f;
+		bool have;
+		if (src == NULL || dst == NULL) {
+			return kIOReturnBadArgument;
+		}
+		pointFence(src, r->src_point, &f, &have);
+		attach(dst, r->dst_point, have ? f : signaled);
+		return kIOReturnSuccess;
+	}
+	case kDrmSyncobjWait:
+	case kDrmSyncobjTimelineWait: {
+		bool timeline = selector == kDrmSyncobjTimelineWait;
+		struct drm_syncobj_timeline_wait * t = (struct drm_syncobj_timeline_wait *) request;
+		struct drm_syncobj_wait * w = (struct drm_syncobj_wait *) request;
+		uint64_t handlesPtr = timeline ? t->handles : w->handles;
+		uint32_t count = timeline ? t->count_handles : w->count_handles;
+		uint32_t flags = timeline ? t->flags : w->flags;
+		int64_t timeout = timeline ? t->timeout_nsec : w->timeout_nsec;
+		if (count == 0 || count > MALI_ARRAY_MAX ||
+		    copyin((user_addr_t) handlesPtr, handles, count * sizeof(uint32_t)) != 0 ||
+		    (timeline && copyin((user_addr_t) t->points, points, count * sizeof(uint64_t)) != 0)) {
+			return kIOReturnBadArgument;
+		}
+		uint32_t first = 0;
+		IOReturn ret = waitFences(count, handles, timeline ? points : NULL, (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL) != 0,
+		    (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT) != 0, (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE) != 0,
+		    timeout, &first);
+		if (timeline) {
+			t->first_signaled = first;
+		} else {
+			w->first_signaled = first;
+		}
+		return ret;
+	}
+	default:
+		return kIOReturnUnsupported;    /* HANDLE_TO_FD / FD_TO_HANDLE: no file descriptors here */
+	}
+}
+
+/* * * * * * * * * * * * * * * * * * * panthor's requests (under gMaliLock) * * * * * * * * * * * * * * * * */
+
+IOReturn
+HakiosMaliUserClient::devQuery(struct drm_panthor_dev_query * r)
+{
+	union {
+		struct drm_panthor_gpu_info gpu;
+		struct drm_panthor_csif_info csif;
+	} q;
+	size_t size;
+
+	bzero(&q, sizeof(q));
+	switch (r->type) {
+	case DRM_PANTHOR_DEV_QUERY_GPU_INFO:
+		size = sizeof(q.gpu);
+		q.gpu.gpu_id = hakios_mali_reg(0x000);
+		q.gpu.gpu_rev = q.gpu.gpu_id & 0xffff;
+		q.gpu.csf_id = hakios_mali_reg(0x01c);
+		q.gpu.l2_features = hakios_mali_reg(0x004);
+		q.gpu.tiler_features = hakios_mali_reg(0x00c);
+		q.gpu.mem_features = hakios_mali_reg(0x010);
+		q.gpu.mmu_features = hakios_mali_reg(0x014);
+		q.gpu.thread_features = hakios_mali_reg(0x0ac);
+		q.gpu.max_threads = hakios_mali_reg(0x0a0);
+		q.gpu.thread_max_workgroup_size = hakios_mali_reg(0x0a4);
+		q.gpu.thread_max_barrier_size = hakios_mali_reg(0x0a8);
+		q.gpu.coherency_features = hakios_mali_reg(0x300);
+		for (uint32_t i = 0; i < 4; i++) {
+			q.gpu.texture_features[i] = hakios_mali_reg(0x0b0 + 4 * i);
+		}
+		q.gpu.as_present = hakios_mali_reg(0x018);
+		q.gpu.selected_coherency = DRM_PANTHOR_GPU_COHERENCY_NONE;
+		q.gpu.shader_present = hakios_mali_reg(0x100) | ((uint64_t) hakios_mali_reg(0x104) << 32);
+		q.gpu.l2_present = hakios_mali_reg(0x120) | ((uint64_t) hakios_mali_reg(0x124) << 32);
+		q.gpu.tiler_present = hakios_mali_reg(0x110) | ((uint64_t) hakios_mali_reg(0x114) << 32);
+		q.gpu.core_features = hakios_mali_reg(0x008);
+		q.gpu.gpu_features = hakios_mali_reg(0x060) | ((uint64_t) hakios_mali_reg(0x064) << 32);
+		break;
+	case DRM_PANTHOR_DEV_QUERY_CSIF_INFO:
+		size = sizeof(q.csif);
+		q.csif.csg_slot_count = 1;              /* (v2: one group at a time, in slot 0) */
+		q.csif.cs_slot_count = 3;
+		q.csif.cs_reg_count = 128;              /* CS_FEATURES 0x7107f: work registers 0x7f + 1 */
+		q.csif.scoreboard_slot_count = 16;      /* ... scoreboards 0x10 */
+		q.csif.unpreserved_cs_reg_count = 4;    /* r124..r127: the kernel's ring uses them */
+		break;
+	default:
+		return kIOReturnUnsupported;
+	}
+	if (r->pointer == 0) {
+		r->size = (uint32_t) size;
+		return kIOReturnSuccess;
+	}
+	if (copyout(&q, (user_addr_t) r->pointer, r->size < size ? r->size : size) != 0) {
+		return kIOReturnBadArgument;
+	}
+	return kIOReturnSuccess;
+}
+
+IOReturn
+HakiosMaliUserClient::boCreate(struct drm_panthor_bo_create * r)
 {
 	uint64_t size = (r->size + MALI_PAGE - 1) & ~(MALI_PAGE - 1);
 	uint32_t h;
@@ -231,29 +666,43 @@ HakiosMaliUserClient::boCreate(struct hakios_mali_bo_create * r)
 	passing->release();
 	fBos[h].memory = memory;
 	fBos[h].size = size;
+	r->size = size;
 	r->handle = h + 1;
 	return kIOReturnSuccess;
 }
 
-/* (under gMaliLock) map or unmap whole 4 KiB pages of buffers in the client's VM */
 IOReturn
-HakiosMaliUserClient::vmBind(struct hakios_mali_vm_bind * r)
+HakiosMaliUserClient::vmBind(struct drm_panthor_vm_bind * r)
 {
-	if (!fVm || r->count > HAKIOS_MALI_BIND_OPS_MAX) {
+	struct drm_panthor_vm_bind_op ops[16];   /* (kernel stack: one bind takes 16 operations at most) */
+	struct mali_fence signaled = { FENCE_SIGNALED, 0, 0 };
+
+	if (!fVm || r->vm_id != 1) {
 		return kIOReturnBadArgument;
 	}
-	for (uint32_t i = 0; i < r->count; i++) {
-		struct hakios_mali_vm_bind_op * op = &r->ops[i];
-		uint32_t type = op->flags & HAKIOS_MALI_BIND_TYPE_MASK;
+	IOReturn ret = copyArray(&r->ops, ops, sizeof(ops[0]), 16);
+	if (ret != kIOReturnSuccess) {
+		return ret;
+	}
+	for (uint32_t i = 0; i < r->ops.count; i++) {
+		struct drm_panthor_vm_bind_op * op = &ops[i];
+		uint32_t type = op->flags & DRM_PANTHOR_VM_BIND_OP_TYPE_MASK;
 
-		if ((op->va | op->size | op->bo_offset) & (MALI_PAGE - 1) || op->size == 0) {
-			return kIOReturnBadArgument;
+		ret = syncOps(&op->syncs, true, signaled);
+		if (ret != kIOReturnSuccess) {
+			return ret;
 		}
-		if (type == HAKIOS_MALI_BIND_UNMAP) {
+		if (type == DRM_PANTHOR_VM_BIND_OP_TYPE_SYNC_ONLY) {
+			/* nothing to map */
+		} else if ((op->va | op->size | op->bo_offset) & (MALI_PAGE - 1) || op->size == 0 ||
+		    op->va + op->size > MALI_USER_VA_END) {
+			return kIOReturnBadArgument;
+		} else if (type == DRM_PANTHOR_VM_BIND_OP_TYPE_UNMAP) {
 			for (uint64_t off = 0; off < op->size; off += MALI_PAGE) {
 				(void) hakios_mali_vm_unmap(op->va + off);
 			}
-		} else if (type == HAKIOS_MALI_BIND_MAP) {
+			(void) hakios_mali_vm_flush(op->va, op->size);
+		} else if (type == DRM_PANTHOR_VM_BIND_OP_TYPE_MAP) {
 			if (op->bo_handle < 1 || op->bo_handle > MALI_BOS || fBos[op->bo_handle - 1].memory == NULL) {
 				return kIOReturnBadArgument;
 			}
@@ -264,15 +713,95 @@ HakiosMaliUserClient::vmBind(struct hakios_mali_vm_bind * r)
 			for (uint64_t off = 0; off < op->size; off += MALI_PAGE) {
 				IOByteCount len = 0;
 				addr64_t pa = bo->memory->getPhysicalSegment(op->bo_offset + off, &len, kIOMemoryMapperNone);
-				if (pa == 0 || hakios_mali_vm_map(op->va + off, pa & ~(MALI_PAGE - 1), op->flags & 7u) != 0) {
+				uint32_t f = (op->flags & DRM_PANTHOR_VM_BIND_OP_MAP_READONLY ? 1u : 0u) |
+				    (op->flags & DRM_PANTHOR_VM_BIND_OP_MAP_NOEXEC ? 2u : 0u) |
+				    (op->flags & DRM_PANTHOR_VM_BIND_OP_MAP_UNCACHED ? 4u : 0u);
+				if (pa == 0 || hakios_mali_vm_map(op->va + off, pa & ~(MALI_PAGE - 1), f) != 0) {
 					return kIOReturnNoMemory;
 				}
 			}
+			(void) hakios_mali_vm_flush(op->va, op->size);
 		} else {
 			return kIOReturnUnsupported;
 		}
-		(void) hakios_mali_vm_flush(op->va, op->size);
+		ret = syncOps(&op->syncs, false, signaled);     /* done synchronously: its signals are signaled */
+		if (ret != kIOReturnSuccess) {
+			return ret;
+		}
 	}
+	return kIOReturnSuccess;
+}
+
+IOReturn
+HakiosMaliUserClient::groupCreate(struct drm_panthor_group_create * r)
+{
+	struct drm_panthor_queue_create qc[3];
+
+	if (!fVm || fGroup || r->vm_id != 1 || r->queues.count == 0 || r->queues.count > 3) {
+		return kIOReturnBadArgument;
+	}
+	IOReturn ret = copyArray(&r->queues, qc, sizeof(qc[0]), 3);
+	if (ret != kIOReturnSuccess) {
+		return ret;
+	}
+	if (hakios_mali_group_create(r->queues.count) != 0) {
+		return kIOReturnError;
+	}
+	fGroup = true;
+	fGroupQueues = r->queues.count;
+	r->group_handle = 1;
+	return kIOReturnSuccess;
+}
+
+IOReturn
+HakiosMaliUserClient::groupSubmit(struct drm_panthor_group_submit * r)
+{
+	struct drm_panthor_queue_submit qs[8];
+
+	if (!fGroup || r->group_handle != 1) {
+		return kIOReturnBadArgument;
+	}
+	IOReturn ret = copyArray(&r->queue_submits, qs, sizeof(qs[0]), 8);
+	if (ret != kIOReturnSuccess) {
+		return ret;
+	}
+	for (uint32_t i = 0; i < r->queue_submits.count; i++) {
+		struct mali_fence none = { FENCE_NONE, 0, 0 };
+		if (qs[i].queue_index >= fGroupQueues) {
+			return kIOReturnBadArgument;
+		}
+		ret = syncOps(&qs[i].syncs, true, none);
+		if (ret != kIOReturnSuccess) {
+			return ret;
+		}
+		if (!fGroup) {
+			return kIOReturnNotOpen;        /* (the group went while the waits slept) */
+		}
+		uint32_t seq = 0;
+		if (hakios_mali_group_submit(qs[i].queue_index, qs[i].stream_addr, qs[i].stream_size, &seq) != 0) {
+			return kIOReturnBadArgument;
+		}
+		struct mali_fence f = { FENCE_PENDING, (uint8_t) qs[i].queue_index, seq };
+		ret = syncOps(&qs[i].syncs, false, f);
+		if (ret != kIOReturnSuccess) {
+			return ret;
+		}
+	}
+	return kIOReturnSuccess;
+}
+
+IOReturn
+HakiosMaliUserClient::heapCreate(struct drm_panthor_tiler_heap_create * r)
+{
+	if (!fVm || fHeap || r->vm_id != 1) {
+		return kIOReturnBadArgument;
+	}
+	if (hakios_mali_heap_create(r->chunk_size, r->initial_chunk_count, &r->tiler_heap_ctx_gpu_va,
+	    &r->first_heap_chunk_gpu_va) != 0) {
+		return kIOReturnNoMemory;
+	}
+	fHeap = true;
+	r->handle = 1;
 	return kIOReturnSuccess;
 }
 
@@ -281,16 +810,29 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
     IOExternalMethodDispatch * dispatch, OSObject * target, void * reference)
 {
 	union {
-		struct hakios_mali_gpu_info info;
-		struct hakios_mali_bo_create boCreate;
-		struct hakios_mali_bo_mmap_offset mmapOffset;
-		struct hakios_mali_vm_create vmCreate;
-		struct hakios_mali_vm_bind vmBind;
-		struct hakios_mali_group_create groupCreate;
-		struct hakios_mali_group_destroy groupDestroy;
-		struct hakios_mali_group_submit submit;
-		struct hakios_mali_wait wait;
-		struct hakios_mali_gem_close close;
+		struct drm_panthor_dev_query devQuery;
+		struct drm_panthor_vm_create vmCreate;
+		struct drm_panthor_vm_destroy vmDestroy;
+		struct drm_panthor_vm_bind vmBind;
+		struct drm_panthor_vm_get_state vmState;
+		struct drm_panthor_bo_create boCreate;
+		struct drm_panthor_bo_mmap_offset mmapOffset;
+		struct drm_panthor_group_create groupCreate;
+		struct drm_panthor_group_destroy groupDestroy;
+		struct drm_panthor_group_submit groupSubmit;
+		struct drm_panthor_group_get_state groupState;
+		struct drm_panthor_tiler_heap_create heapCreate;
+		struct drm_panthor_tiler_heap_destroy heapDestroy;
+		struct drm_panthor_bo_set_label label;
+		struct drm_gem_close close;
+		struct drm_syncobj_create syncCreate;
+		struct drm_syncobj_destroy syncDestroy;
+		struct drm_syncobj_wait syncWait;
+		struct drm_syncobj_timeline_wait syncTimelineWait;
+		struct drm_syncobj_array syncArray;
+		struct drm_syncobj_timeline_array syncTimelineArray;
+		struct drm_syncobj_transfer syncTransfer;
+		struct drm_syncobj_handle syncHandle;
 	} r;
 	size_t size = args->structureInputSize;
 	IOReturn ret = kIOReturnSuccess;
@@ -310,32 +852,10 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 		return kIOReturnNotOpen;
 	}
 	switch (selector) {
-	case kHakiosMaliDevQuery:
-		hakios_mali_info(&r.info.gpu_id, &r.info.shader_present, &r.info.l2_features, &r.info.mmu_features,
-		    &r.info.tiler_present, &r.info.as_present);
-		r.info.queues_max = 3;
+	case HAKIOS_MALI_SEL(DRM_PANTHOR_DEV_QUERY):
+		ret = devQuery(&r.devQuery);
 		break;
-	case kHakiosMaliBoCreate:
-		ret = boCreate(&r.boCreate);
-		break;
-	case kHakiosMaliBoMmapOffset:
-		if (r.mmapOffset.handle < 1 || r.mmapOffset.handle > MALI_BOS || fBos[r.mmapOffset.handle - 1].memory == NULL) {
-			ret = kIOReturnBadArgument;
-		} else {
-			r.mmapOffset.offset = r.mmapOffset.handle;
-		}
-		break;
-	case kHakiosMaliGemClose:
-		if (r.close.handle < 1 || r.close.handle > MALI_BOS || fBos[r.close.handle - 1].memory == NULL) {
-			ret = kIOReturnBadArgument;
-		} else {
-			/* (the caller unbinds it first; a page still mapped in the GPU's VM would be the client's own bug) */
-			fBos[r.close.handle - 1].memory->complete();
-			fBos[r.close.handle - 1].memory->release();
-			fBos[r.close.handle - 1].memory = NULL;
-		}
-		break;
-	case kHakiosMaliVmCreate:
+	case HAKIOS_MALI_SEL(DRM_PANTHOR_VM_CREATE):
 		if (fVm || hakios_mali_vm_create() != 0) {
 			ret = kIOReturnBusy;
 		} else {
@@ -343,44 +863,95 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 			r.vmCreate.id = 1;
 		}
 		break;
-	case kHakiosMaliVmDestroy:
-		if (fGroup) {
+	case HAKIOS_MALI_SEL(DRM_PANTHOR_VM_DESTROY):
+		if (r.vmDestroy.id != 1 || !fVm) {
+			ret = kIOReturnBadArgument;
+		} else if (fGroup || fHeap) {
 			ret = kIOReturnBusy;
-		} else if (fVm) {
+		} else {
 			hakios_mali_vm_destroy();
 			fVm = false;
 		}
 		break;
-	case kHakiosMaliVmBind:
+	case HAKIOS_MALI_SEL(DRM_PANTHOR_VM_BIND):
 		ret = vmBind(&r.vmBind);
 		break;
-	case kHakiosMaliGroupCreate:
-		if (!fVm || fGroup || hakios_mali_group_create(r.groupCreate.queue_count) != 0) {
-			ret = kIOReturnError;
+	case HAKIOS_MALI_SEL(DRM_PANTHOR_VM_GET_STATE):
+		r.vmState.state = DRM_PANTHOR_VM_STATE_USABLE;
+		break;
+	case HAKIOS_MALI_SEL(DRM_PANTHOR_BO_CREATE):
+		ret = boCreate(&r.boCreate);
+		break;
+	case HAKIOS_MALI_SEL(DRM_PANTHOR_BO_MMAP_OFFSET):
+		if (r.mmapOffset.handle < 1 || r.mmapOffset.handle > MALI_BOS || fBos[r.mmapOffset.handle - 1].memory == NULL) {
+			ret = kIOReturnBadArgument;
 		} else {
-			fGroup = true;
-			r.groupCreate.group_handle = 1;
+			r.mmapOffset.offset = (uint64_t) r.mmapOffset.handle << HAKIOS_MALI_MMAP_TYPE_SHIFT;
 		}
 		break;
-	case kHakiosMaliGroupDestroy:
-		if (fGroup) {
+	case HAKIOS_MALI_SEL(DRM_PANTHOR_BO_SET_LABEL):
+		break;
+	case HAKIOS_MALI_SEL(DRM_PANTHOR_GROUP_CREATE):
+		ret = groupCreate(&r.groupCreate);
+		break;
+	case HAKIOS_MALI_SEL(DRM_PANTHOR_GROUP_DESTROY):
+		if (r.groupDestroy.group_handle != 1 || !fGroup) {
+			ret = kIOReturnBadArgument;
+		} else {
 			hakios_mali_group_destroy();
 			fGroup = false;
 		}
 		break;
-	case kHakiosMaliGroupSubmit:
-		if (!fGroup || hakios_mali_group_submit(r.submit.queue_index, r.submit.stream_addr, r.submit.stream_size,
-		    &r.submit.seq) != 0) {
+	case HAKIOS_MALI_SEL(DRM_PANTHOR_GROUP_SUBMIT):
+		ret = groupSubmit(&r.groupSubmit);
+		break;
+	case HAKIOS_MALI_SEL(DRM_PANTHOR_GROUP_GET_STATE):
+		if (r.groupState.group_handle != 1 || !fGroup) {
 			ret = kIOReturnBadArgument;
+		} else {
+			r.groupState.state = 0;
+			r.groupState.fatal_queues = 0;
+			for (uint32_t q = 0; q < fGroupQueues; q++) {
+				if (hakios_mali_queue_fatal(q) != 0) {
+					r.groupState.state |= DRM_PANTHOR_GROUP_STATE_FATAL_FAULT;
+					r.groupState.fatal_queues |= 1u << q;
+				}
+			}
 		}
 		break;
-	case kHakiosMaliWait:
-		if (!fGroup) {
-			ret = kIOReturnNotOpen;
+	case HAKIOS_MALI_SEL(DRM_PANTHOR_TILER_HEAP_CREATE):
+		ret = heapCreate(&r.heapCreate);
+		break;
+	case HAKIOS_MALI_SEL(DRM_PANTHOR_TILER_HEAP_DESTROY):
+		if (r.heapDestroy.handle != 1 || !fHeap) {
+			ret = kIOReturnBadArgument;
 		} else {
-			r.wait.status = (uint32_t) hakios_mali_group_wait(r.wait.queue_index, r.wait.seq,
-			    r.wait.timeout_ms > 10000 ? 10000 : r.wait.timeout_ms, &r.wait.fatal);
+			hakios_mali_heap_destroy();
+			fHeap = false;
 		}
+		break;
+	case kDrmGemClose:
+		if (r.close.handle < 1 || r.close.handle > MALI_BOS || fBos[r.close.handle - 1].memory == NULL) {
+			ret = kIOReturnBadArgument;
+		} else {
+			/* (the caller unbinds it first; a page still in the GPU's VM would be the caller's own bug) */
+			fBos[r.close.handle - 1].memory->complete();
+			fBos[r.close.handle - 1].memory->release();
+			fBos[r.close.handle - 1].memory = NULL;
+		}
+		break;
+	case kDrmSyncobjCreate:
+	case kDrmSyncobjDestroy:
+	case kDrmSyncobjHandleToFd:
+	case kDrmSyncobjFdToHandle:
+	case kDrmSyncobjWait:
+	case kDrmSyncobjReset:
+	case kDrmSyncobjSignal:
+	case kDrmSyncobjTimelineWait:
+	case kDrmSyncobjQuery:
+	case kDrmSyncobjTransfer:
+	case kDrmSyncobjTimelineSignal:
+		ret = syncobjRequest(selector, &r);
 		break;
 	default:
 		ret = kIOReturnUnsupported;
@@ -388,7 +959,7 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 	}
 	IOLockUnlock(gMaliLock);
 
-	if (ret == kIOReturnSuccess && args->structureOutput != NULL) {
+	if ((ret == kIOReturnSuccess || ret == kIOReturnTimeout) && args->structureOutput != NULL) {
 		size_t out = args->structureOutputSize < sizeof(r) ? (size_t) args->structureOutputSize : sizeof(r);
 		memcpy(args->structureOutput, &r, out);
 	}
