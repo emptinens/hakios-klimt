@@ -1,5 +1,19 @@
 # План: полный GPU (Mali-G925) с ускорением Metal на HakiOS klimt
 
+## Чеклист
+- [x] Подъём CSF MCU (GPUFREQ cmd=7 перед SLEEP→EB_ON)
+- [x] C1 discovery, C2 bind, C3 первое исполнение, C4 первый шейдер
+- [x] C5/H1 повторные сабмиты на одном CS (resume через RESUME=3)
+- [x] H2c сигнал завершения (SYNC_ADD32; SYNC_ADD64 отвергается)
+- [x] Работа закоммичена: github.com/emptinens/hakios-klimt, ветка `klimt-gpu`
+- [x] Чистка harness `mali.c` (регрессия C4/H2c/H1d зелёная)
+- [x] H3 второй CS в группе, H4 suspend/resume посреди стрима (один бут, оба ok=1)
+- [x] IRQ вместо поллинга (JOB 638 / MMU 637 / GPU 636; MMU бит 16 = завершение команды AS0)
+- [ ] Минимальный HakiosGPU-Mali: BO, VM bind, группа, submit, syncobj (panthor UAPI)
+- [ ] Mesa panfrost под iOS 16.5 через darwin-drm, compute-тест из userland
+- [ ] GLES через `eagl.c`
+- [ ] Metal через gen-1 плагин, CoreAnimation на GPU
+
 ## Context
 Mali-G925 (CSF, arch 13, GPU_ID 0xd8300015) поднят до «ручной CS-стрим исполняет compute-шейдер» (C1–C5, H1, H2c закрыты). Цель — полноценный GPU с ускорением Metal в iOS 16.5 userland klimt (SpringBoard/backboardd уже грузятся, экран сейчас рисует CPU через `drivers/iokit/MiniIOMobileFramebuffer.cpp`). Текущий метод — одна гипотеза за бут в boot-path harness `drivers/board/mali.c`, инструкции кодируются вручную. Цикл бута остаётся ручным (решение пользователя), поэтому ускорение достигается сокращением числа бутов и повторным использованием готового, а не автоматизацией прошивки.
 
@@ -44,7 +58,7 @@ Mali-G925 (CSF, arch 13, GPU_ID 0xd8300015) поднят до «ручной CS-
 - Гейт: userland-тест (порт C4/H2c на UAPI, запуск из `rc.jobs`) проходит.
 
 ### Ф3. Mesa panfrost на HakiOS
-- Перейти на Mesa ≥ 25.1 в `components/metal/tools/mk-mesa.sh` / `mesa26`: собрать panfrost Gallium + компилятор Valhall под iOS 16.5 arm64 с darwin-drm; перенести наши патчи AIR-фронтенда.
+- Перейти на Mesa ≥ 26.3.1 в `components/metal/tools/mk-mesa.sh` / `mesa26`: собрать panfrost Gallium + компилятор Valhall под iOS 16.5 arm64 с darwin-drm; перенести наши патчи AIR-фронтенда.
 - Хост: компиляция и сборка стримов через drm-shim/хостовую сборку Mesa — до бута.
 - Гейт: offscreen-рендер и compute через Gallium на телефоне, выход в файл/лог совпадает с эталоном.
 

@@ -7,6 +7,7 @@
  *   mali=3      sends GPUFREQ POWER_ON IPI over MBOX0 and reads GPU_ID / SHADER_PRESENT
  */
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -60,8 +61,15 @@ extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint6
 #define MALI_COHERENCY_ENABLE   0x0304U
 #define MALI_MCU_CONTROL        0x0700U
 #define MALI_MCU_STATUS         0x0704U
+#define MALI_GPU_IRQ_MASK       0x0028U
+#define MALI_GPU_IRQ_STATUS     0x002cU
+#define MALI_JOB_IRQ_CLEAR      0x1004U
+#define MALI_JOB_IRQ_MASK       0x1008U
+#define MALI_JOB_IRQ_STATUS     0x100cU
 #define MALI_MMU_IRQ_RAWSTAT    0x2000U
 #define MALI_MMU_IRQ_CLEAR      0x2004U
+#define MALI_MMU_IRQ_MASK       0x2008U
+#define MALI_MMU_IRQ_STATUS     0x200cU
 #define MALI_AS0_BASE           0x2400U
 #define MALI_AS_TRANSTAB_LO     (MALI_AS0_BASE + 0x00U)
 #define MALI_AS_TRANSTAB_HI     (MALI_AS0_BASE + 0x04U)
@@ -1048,6 +1056,109 @@ csf_emit_h2c_tail(volatile uint64_t *ring_cpu, unsigned idx, uint64_t sync_gpu_v
 	return idx;
 }
 
+/*
+ * Interrupts. GIC INTIDs from the stock device tree (mali@48000000: JOB, MMU, GPU = SPI 606, 605,
+ * 604, level-high). A handler only reads its block's STATUS, clears what it read, records it and
+ * wakes the waiter; everything else (CSG_IRQ_ACK, fault handling) is done in thread context.
+ * GPU_IRQ is unmasked for GPU_FAULT only: RESET_COMPLETED and the other GPU bits stay polled.
+ */
+#define MALI_INTID_JOB          638U
+#define MALI_INTID_MMU          637U
+#define MALI_INTID_GPU          636U
+#define MALI_GPU_IRQ_FAULT      (1U << 0)
+
+extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
+extern void gic_v3_spi_mask(uint32_t intid);
+
+static bool mali_irq_attached;
+static uint32_t mali_irq_job_count, mali_irq_mmu_count, mali_irq_gpu_count;
+static uint32_t mali_irq_job_bits, mali_irq_mmu_bits, mali_irq_gpu_bits;
+static uint32_t mali_irq_mmu_faultstatus;   /* AS0 FAULTSTATUS seen at MMU interrupts, OR-ed */
+static int mali_irq_event;
+
+#define MALI_IRQ_STORM          20000U  /* a block raising more than this is masked off */
+
+static void
+mali_irq_handler(__unused void *context, uint32_t intid)
+{
+	uint32_t st;
+	uint32_t total = mali_irq_job_count + mali_irq_mmu_count + mali_irq_gpu_count;
+	if (total > MALI_IRQ_STORM) {
+		/* fail-safe: never let a stuck line keep a processor in interrupts */
+		wr(mali_base + MALI_JOB_IRQ_MASK, 0U);
+		wr(mali_base + MALI_MMU_IRQ_MASK, 0U);
+		wr(mali_base + MALI_GPU_IRQ_MASK, 0U);
+	}
+	if (intid == MALI_INTID_JOB) {
+		st = rd(mali_base + MALI_JOB_IRQ_STATUS);
+		wr(mali_base + MALI_JOB_IRQ_CLEAR, st);
+		__atomic_fetch_or(&mali_irq_job_bits, st, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&mali_irq_job_count, 1U, __ATOMIC_RELEASE);
+	} else if (intid == MALI_INTID_MMU) {
+		st = rd(mali_base + MALI_MMU_IRQ_STATUS);
+		__atomic_fetch_or(&mali_irq_mmu_faultstatus, rd(mali_base + MALI_AS_FAULTSTATUS), __ATOMIC_RELAXED);
+		wr(mali_base + MALI_MMU_IRQ_CLEAR, st);
+		__atomic_fetch_or(&mali_irq_mmu_bits, st, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&mali_irq_mmu_count, 1U, __ATOMIC_RELEASE);
+	} else {
+		st = rd(mali_base + MALI_GPU_IRQ_STATUS) & MALI_GPU_IRQ_FAULT;
+		wr(mali_base + MALI_GPU_IRQ_CLEAR, st);
+		__atomic_fetch_or(&mali_irq_gpu_bits, st, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&mali_irq_gpu_count, 1U, __ATOMIC_RELEASE);
+	}
+	thread_wakeup((event_t)&mali_irq_event);
+}
+
+static bool
+mali_irq_attach(void)
+{
+	static const uint32_t intids[3] = { MALI_INTID_JOB, MALI_INTID_MMU, MALI_INTID_GPU };
+	wr(mali_base + MALI_JOB_IRQ_MASK, 0U);
+	wr(mali_base + MALI_MMU_IRQ_MASK, 0U);
+	wr(mali_base + MALI_GPU_IRQ_MASK, 0U);
+	for (unsigned i = 0; i < 3U; i++) {
+		kern_return_t kr = gic_v3_spi_attach(intids[i], false, mali_irq_handler, NULL);
+		if (kr != KERN_SUCCESS) {
+			hakios_say("mali: irq attach %u failed kr=%d\n", intids[i], kr);
+			return false;
+		}
+	}
+	mali_irq_attached = true;
+	wr(mali_base + MALI_JOB_IRQ_CLEAR, 0xffffffffU);
+	wr(mali_base + MALI_MMU_IRQ_CLEAR, 0xffffffffU);
+	wr(mali_base + MALI_GPU_IRQ_CLEAR, MALI_GPU_IRQ_FAULT);
+	wr(mali_base + MALI_JOB_IRQ_MASK, 0xffffffffU);
+	wr(mali_base + MALI_MMU_IRQ_MASK, 0xffffffffU);
+	wr(mali_base + MALI_GPU_IRQ_MASK, MALI_GPU_IRQ_FAULT);
+	hakios_say("mali: irq attached job=%u mmu=%u gpu=%u\n", MALI_INTID_JOB, MALI_INTID_MMU, MALI_INTID_GPU);
+	return true;
+}
+
+/*
+ * Sleep until the next JOB interrupt or timeout_us, whichever first. Without the interrupts
+ * attached it is a plain sleep. Acknowledges group 0's CSG_IRQ_REQ afterwards (thread context).
+ */
+static void
+mali_irq_wait(uint64_t *pgd, uint64_t timeout_us)
+{
+	if (!mali_irq_attached) {
+		sleep_us(timeout_us);
+		return;
+	}
+	uint32_t seen = __atomic_load_n(&mali_irq_job_count, __ATOMIC_ACQUIRE);
+	assert_wait_timeout((event_t)&mali_irq_event, THREAD_UNINT, (uint32_t)timeout_us, NSEC_PER_USEC);
+	if (__atomic_load_n(&mali_irq_job_count, __ATOMIC_ACQUIRE) != seen) {
+		clear_wait(current_thread(), THREAD_AWAKENED);
+	} else {
+		(void)thread_block(THREAD_CONTINUE_NULL);
+	}
+	bool ok = true;
+	uint32_t irq_req = csf_read_gpu_u32(pgd, 0x4007000ULL + 0x0cU, &ok);   /* group 0 CSG_IRQ_REQ */
+	if (ok) {
+		csf_write_gpu_u32(pgd, 0x4003000ULL + 0x0cU, irq_req);             /* CSG_IRQ_ACK */
+	}
+}
+
 /* Group 0's CS interface windows (C1 discovery: in stride 0x80, out stride 0x100) */
 #define CSF_G0_CS_IN(csi)   (0x4003400ULL + (uint64_t)(csi) * 0x80ULL)
 #define CSF_G0_CS_OUT(csi)  (0x4007200ULL + (uint64_t)(csi) * 0x100ULL)
@@ -1119,7 +1230,7 @@ csf_poll_extract(uint64_t *pgd, uint64_t uout_va, uint32_t insert, uint64_t budg
 		if (ext == (uint64_t)insert) {
 			break;
 		}
-		sleep_us(2000);
+		mali_irq_wait(pgd, 2000ULL);
 	}
 	return ext;
 }
@@ -1223,6 +1334,10 @@ csf_c2_bind_queue(uint64_t *pgd, uint64_t pgd_pa, vm_offset_t glb_in_va, vm_offs
 
 	/* Flush live AS0 per r49 for [0x4010000,+64KiB), [0x8000000,+256KiB) and the H3/H4 user I/O */
 	const uint64_t lock_ranges[3] = { 0x4010000ULL | 16ULL, 0x8000000ULL | 18ULL, 0x4020000ULL | 14ULL };
+	/* C5 IRQb: MMU interrupt count after each AS command (is MMU_IRQ bit 16 "AS0 command done"?) */
+	uint32_t irqb_counts[9];
+	unsigned irqb_n = 0;
+	uint32_t irqb_before = __atomic_load_n(&mali_irq_mmu_count, __ATOMIC_ACQUIRE);
 	for (unsigned r = 0; r < 3U; r++) {
 		if (!wait_mask_clear(mali_base + MALI_AS_STATUS, 1U, 1000)) {
 			dump_error_state("c2_as_pre");
@@ -1235,17 +1350,26 @@ csf_c2_bind_queue(uint64_t *pgd, uint64_t pgd_pa, vm_offset_t glb_in_va, vm_offs
 			dump_error_state("c2_as_lock");
 			return;
 		}
+		sleep_us(100);
+		irqb_counts[irqb_n++] = __atomic_load_n(&mali_irq_mmu_count, __ATOMIC_ACQUIRE);
 		wr(mali_base + MALI_AS_COMMAND, 5U); /* FLUSH_MEM */
 		if (!wait_mask_clear(mali_base + MALI_AS_STATUS, 1U, 10000)) {
 			dump_error_state("c2_as_flush_mem");
 			return;
 		}
+		sleep_us(100);
+		irqb_counts[irqb_n++] = __atomic_load_n(&mali_irq_mmu_count, __ATOMIC_ACQUIRE);
 		wr(mali_base + MALI_AS_COMMAND, 3U); /* UNLOCK */
 		if (!wait_mask_clear(mali_base + MALI_AS_STATUS, 1U, 10000)) {
 			dump_error_state("c2_as_unlock");
 			return;
 		}
+		sleep_us(100);
+		irqb_counts[irqb_n++] = __atomic_load_n(&mali_irq_mmu_count, __ATOMIC_ACQUIRE);
 	}
+	hakios_say("mali: c5 irqb as-cmds before=%u after LOCK/FLUSH/UNLOCK x3: %u %u %u | %u %u %u | %u %u %u bits=%#x as0_faultstatus(at irq)=%#x\n",
+	    irqb_before, irqb_counts[0], irqb_counts[1], irqb_counts[2], irqb_counts[3], irqb_counts[4],
+	    irqb_counts[5], irqb_counts[6], irqb_counts[7], irqb_counts[8], mali_irq_mmu_bits, mali_irq_mmu_faultstatus);
 	wr(mali_base + MALI_MMU_IRQ_CLEAR, 0xffffffffU);
 	__asm__ volatile("dsb sy; isb" ::: "memory");
 
@@ -1779,6 +1903,18 @@ csf_c2_bind_queue(uint64_t *pgd, uint64_t pgd_pa, vm_offset_t glb_in_va, vm_offs
 	    h4_blocked ? 1U : 0U, h4_out_susp, h4_insert, h4_extract, h4_out, h4_fault, h4_fatal,
 	    h4_no_replay ? 1U : 0U, h4_sync1, h4_sync3, h4_out1);
 
+	/*
+	 * C5 IRQ: the FW's JOB interrupts arrive and are taken; no MMU page fault and no GPU fault.
+	 * MMU_IRQ bit 16 + n is AS n's command completion on this GPU (IRQb: one per LOCK/FLUSH/UNLOCK,
+	 * FAULTSTATUS 0), so only bits 0..15 (page faults) count against it.
+	 */
+	hakios_say("mali: c5 irq ok=%u attached=%u job=%u (bits %#x) mmu=%u (bits %#x) gpu=%u (bits %#x)\n",
+	    (mali_irq_attached && mali_irq_job_count > 0U && mali_irq_job_count <= MALI_IRQ_STORM &&
+	    (mali_irq_mmu_bits & 0xffffU) == 0U && mali_irq_mmu_faultstatus == 0U &&
+	    mali_irq_gpu_count == 0U) ? 1U : 0U,
+	    mali_irq_attached ? 1U : 0U, mali_irq_job_count, mali_irq_job_bits,
+	    mali_irq_mmu_count, mali_irq_mmu_bits, mali_irq_gpu_count, mali_irq_gpu_bits);
+
 	(void)v11_phase2_suspend(pgd, csg_in_va, csg_out_va, cs_out_va, glb_in, glb_out);
 }
 
@@ -2031,6 +2167,7 @@ boot_csf_mcu(void)
 	    mapped_segs, mapped_pages, glb_ver, mcu_sta);
 	if (global_init_on_boot(glb_in_va, glb_out_va)) {
 		csf_c1_discovery(pgd, shared_iface_va, glb_out_va);
+		(void)mali_irq_attach();
 		csf_c2_bind_queue(pgd, pgd_pa, glb_in_va, glb_out_va);
 	}
 }
@@ -2118,4 +2255,12 @@ void
 hakios_mali_quiesce(void)
 {
 	(void)mapped;
+	if (mali_irq_attached) {
+		wr(mali_base + MALI_JOB_IRQ_MASK, 0U);
+		wr(mali_base + MALI_MMU_IRQ_MASK, 0U);
+		wr(mali_base + MALI_GPU_IRQ_MASK, 0U);
+		gic_v3_spi_mask(MALI_INTID_JOB);
+		gic_v3_spi_mask(MALI_INTID_MMU);
+		gic_v3_spi_mask(MALI_INTID_GPU);
+	}
 }
