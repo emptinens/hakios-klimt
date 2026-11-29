@@ -8,6 +8,7 @@
  * memory when the context is flushed to its front buffer (glFlush/glFinish on a single-buffered visual).
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "GL/gl.h"
@@ -73,6 +74,10 @@ osmesa_screen(void)
 	if (fscreen != NULL) {
 		return fscreen;
 	}
+	/* diagnostics: Mesa's own log (and its reasons) on stderr, which is the console here */
+	setenv("MESA_DEBUG", "1", 0);
+	setenv("MESA_LOG_LEVEL", "debug", 0);
+	setenv("MESA_LOG", "stderr", 0);
 	int fd = hakios_drm_open();
 	if (fd < 0) {
 		fprintf(stderr, "hakios-osmesa: no GPU device (HakiosMali)\n");
@@ -228,13 +233,37 @@ OSMesaCreateContextAttribs(const int *attribs, OSMesaContext share)
 		a.profile = API_OPENGL_COMPAT;
 	}
 
+	/* diagnostics: can the driver make a pipe context at all (a panthor group and its heap)? */
+	struct pipe_context *probe = fscreen->screen->context_create(fscreen->screen, NULL, 0);
+	printf("hakios-osmesa: probe context_create=%p profile=%d version=%u.%u\n", (void *)probe, (int)a.profile,
+	    a.major, a.minor);
+	if (probe != NULL) {
+		probe->destroy(probe);
+	}
+
 	enum st_context_error error;
 	c->st = st_api_create_context(fscreen, &a, &error, share != NULL ? share->st : NULL);
 	if (c->st == NULL) {
-		fprintf(stderr, "hakios-osmesa: st_api_create_context failed (%d)\n", error);
-		FREE(c);
-		return NULL;
+		printf("hakios-osmesa: st_api_create_context failed (%d) for profile %d %u.%u\n", error, (int)a.profile,
+		    a.major, a.minor);
+		/* diagnostics: the same with no version asked, then as compatibility GL */
+		a.major = 2;
+		a.minor = 0;
+		c->st = st_api_create_context(fscreen, &a, &error, share != NULL ? share->st : NULL);
+		printf("hakios-osmesa: retry ES 2.0: %s (%d)\n", c->st ? "ok" : "failed", error);
+		if (c->st == NULL) {
+			a.profile = API_OPENGL_COMPAT;
+			a.major = 1;
+			a.minor = 0;
+			c->st = st_api_create_context(fscreen, &a, &error, share != NULL ? share->st : NULL);
+			printf("hakios-osmesa: retry compat 1.0: %s (%d)\n", c->st ? "ok" : "failed", error);
+		}
+		if (c->st == NULL) {
+			FREE(c);
+			return NULL;
+		}
 	}
+	printf("hakios-osmesa: context made, GL version %u (x10), api %d\n", c->st->ctx->Version, (int)c->st->ctx->API);
 	c->st->frontend_context = c;
 	return c;
 }

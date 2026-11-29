@@ -20,7 +20,7 @@ XNU + iOS 16.5 on the Xiaomi 15T Pro, with its Mali-G925 GPU driven from scratch
 | ✅ | Storage | system image read from UFS |
 | 🟡 | Display | works, drawn by the CPU |
 | ✅ | Touch | Goodix, polled |
-| 🟡 | GPU | driver + panthor UAPI done; Mesa, OpenGL ES, Metal next |
+| 🟡 | GPU | driver, panthor UAPI, Mesa and OpenGL ES 3.1 on the GPU; Metal next |
 | 🟡 | Battery | level only |
 | ❌ | Audio | no sound |
 | ❌ | Wi-Fi | no radio |

@@ -1670,6 +1670,37 @@ hakios_mali_vm_flush(uint64_t va, uint64_t size)
 	return 0;
 }
 
+/*
+ * Terminate whatever group is in CSG slot 0 (panthor's way to end a group: CSG_STATE_TERMINATE, then a
+ * new group starts in the slot as in a fresh one). Bounded: 100 ms. Returns the slot's final state.
+ */
+static uint32_t
+mali_api_slot_terminate(void)
+{
+	uint64_t *pgd = mali_api.pgd;
+	bool ok = true;
+	const uint64_t csg_in_va = 0x4003000ULL, csg_out_va = 0x4007000ULL;
+	uint32_t ack = csf_read_gpu_u32(pgd, csg_out_va + 0x00U, &ok);
+	if ((ack & 0x7U) == 0U) {
+		return 0U;
+	}
+	uint32_t req = csf_read_gpu_u32(pgd, csg_in_va + 0x00U, &ok);
+	csf_write_gpu_u32(pgd, csg_in_va + 0x00U, req & ~0x7U);           /* STATE = TERMINATE (0) */
+	mali_api.glb_in[0x08U / 4U] = mali_api.glb_out[0x08U / 4U] ^ 1U;  /* GLB_DB_REQ slot 0 */
+	__asm__ volatile("dsb sy; isb" ::: "memory");
+	wr(mali_base + MALI_CSF_KERNEL_DB0, 1U);
+	uint64_t deadline = now_us() + 100000ULL;
+	for (unsigned i = 0; i < 1000U && now_us() < deadline; i++) {
+		ack = csf_read_gpu_u32(pgd, csg_out_va + 0x00U, &ok);
+		if ((ack & 0x7U) == 0U) {
+			break;
+		}
+		sleep_us(100);
+	}
+	hakios_say("mali: api slot terminate: req=%#x ack=%#x state=%u\n", req & ~0x7U, ack, ack & 0x7U);
+	return ack & 0x7U;
+}
+
 int
 hakios_mali_group_create(unsigned nqueues)
 {
@@ -1680,6 +1711,18 @@ hakios_mali_group_create(unsigned nqueues)
 	}
 	const uint64_t csg_in_va = 0x4003000ULL, csg_out_va = 0x4007000ULL;
 	const uint64_t leaf_rw = 0x65bULL | (1ULL << 54);
+
+	/*
+	 * Slot 0 must not be running when a new group is started in it: a START on a running slot is not
+	 * answered (seen: the third client in a boot timed out). Whatever the last client left, suspend it.
+	 */
+	{
+		uint32_t state = csf_read_gpu_u32(pgd, csg_out_va + 0x00U, &ok) & 0x7U;
+		if (state == 1U || state == 3U) {
+			uint32_t now = mali_api_slot_terminate();
+			hakios_say("mali: api group create: slot was running (state %u), now state %u\n", state, now);
+		}
+	}
 
 	if (mali_api.sync == NULL) {
 		mali_api.sync = (volatile uint32_t *)mali_kmem_alloc(MALI_PAGE_SIZE);
@@ -1776,7 +1819,16 @@ hakios_mali_group_destroy(void)
 	if (!mali_api.group_live) {
 		return;
 	}
-	(void)v11_phase2_suspend(mali_api.pgd, 0x4003000ULL, 0x4007000ULL, CSF_G0_CS_OUT(0), mali_api.glb_in, mali_api.glb_out);
+	uint32_t ended = mali_api_slot_terminate();
+	if (ended != 0U) {
+		/* not terminated: try a suspend, so at least it is not running */
+		(void)v11_phase2_suspend(mali_api.pgd, 0x4003000ULL, 0x4007000ULL, CSF_G0_CS_OUT(0), mali_api.glb_in, mali_api.glb_out);
+	}
+	{
+		bool ok2 = true;
+		hakios_say("mali: api group destroy terminated=%d CSG_ACK=%#x\n", ended == 0U ? 1 : 0,
+		    csf_read_gpu_u32(mali_api.pgd, 0x4007000ULL, &ok2));
+	}
 	for (unsigned q = 0; q < mali_api.nqueues; q++) {
 		for (uint64_t off = 0; off < MALI_API_RING_SIZE; off += MALI_PAGE_SIZE) {
 			(void)hakios_mali_vm_unmap(MALI_KVA_RING + (uint64_t)q * MALI_API_RING_SIZE + off);

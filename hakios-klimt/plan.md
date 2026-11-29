@@ -12,8 +12,8 @@
 - [x] C6: группа на пользовательской VM (AS1, таблицы и BO в wired-памяти) исполняет задание
 - [x] HakiosMali v1 (IOKit): BO, VM bind, группа, submit (CALL), wait; userland-тест 6 заданий на одной очереди ok=1
 - [ ] HakiosMali v2: точные структуры panthor, syncobj, несколько клиентов/VM
-- [ ] Mesa panfrost под iOS 16.5 через darwin-drm, compute-тест из userland
-- [ ] GLES через `eagl.c`
+- [x] Mesa panfrost под iOS 16.5 через darwin-drm, compute-тест из userland
+- [x] GLES через `eagl.c` (OpenGL ES 3.1, тест треугольника ok=1; eagl.c/IOSurface ещё нет)
 - [ ] Metal через gen-1 плагин, CoreAnimation на GPU
 
 ## Context
