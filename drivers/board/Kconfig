@@ -201,6 +201,12 @@ config TOUCH_FT5X06
 	  A FocalTech controller of the FT5x06 register family (FT5x06, FT5x46, FT6x36 ...) on two of the SoC's pins as
 	  I2C, driven by hand (board/ft5x06.c, the board's "touch-ft5x06" and touch-i2c { }). No firmware is uploaded.
 
+config TOUCH_GOODIX_MTK
+	bool "Goodix GT9916 touch screen on MediaTek MT6991"
+	default y
+	help
+	  Goodix Berlin (GT9916) over MediaTek GPIO/SPI6 (board/goodix_mtk.c, "touch-goodix-mtk", touchscreen=1).
+
 config ADRENO_A6XX
 	bool "Adreno 6xx GPU (A660 family): started, and Metal's device for Darwin"
 	default y
@@ -211,6 +217,13 @@ config ADRENO_A6XX
 	help
 	  The GPU's clocks, GMU, zap shader and rings, and the service Darwin's Metal stand-in draws through
 	  (board/adreno.c, the board's "gpu-a660", gpu=1).
+
+config MALI_VALHALL
+	bool "ARM Mali Valhall / Immortalis GPU (MediaTek GPUEB): bring-up and look"
+	default y
+	help
+	  MediaTek GPUEB / GHPM wake-up and Mali Valhall CSF register bring-up (board/mali.c, the board's
+	  "gpu-mali", mali=1..2).
 
 config WIFI_WCN6750
 	bool "WCN6750 Wi-Fi on the SoC's Wi-Fi DSP"

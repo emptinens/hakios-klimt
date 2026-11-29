@@ -326,9 +326,141 @@ loader_log_line(const char *line)
 	__builtin_arm_wsr64("DAIF", daif);
 }
 
+#define RAMOOPS_RING_BASE_PA 0xAEC0F000ULL
+#define RAMOOPS_CAPACITY     (0x200000 - 12)
+#define RAMOOPS_SIG          0x43474244U // "DBGC"
+
+static uint32_t ramoops_lock = 0;
+static uintptr_t ramoops_io_va = 0;
+static uintptr_t wdt_io_va = 0;
+
+void hakios_ramoops_puts(const char *s);
+
+void
+hakios_klimt_warm_reboot(void)
+{
+	if (wdt_io_va == 0) {
+		return;
+	}
+	hakios_ramoops_puts("\n[HAKIOS-KLIMT] Panic -> warm reboot in 4s...\n");
+	__asm__ volatile("dsb sy" ::: "memory");
+	uint64_t frq = __builtin_arm_rsr64("CNTFRQ_EL0");
+	uint64_t start = __builtin_arm_rsr64("CNTPCT_EL0");
+	while ((__builtin_arm_rsr64("CNTPCT_EL0") - start) < frq * 4ULL) {
+		__asm__ volatile("yield");
+	}
+	*(volatile uint32_t *)(wdt_io_va + 0x14) = 0x1209U;
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+void
+hakios_ramoops_init_va(void)
+{
+	extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
+	extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+	if (ramoops_io_va == 0) {
+		ramoops_io_va = (uintptr_t)ml_io_map_wcomb((vm_offset_t)RAMOOPS_RING_BASE_PA, 0x200000);
+	}
+	if (wdt_io_va == 0) {
+		wdt_io_va = (uintptr_t)ml_io_map((vm_offset_t)0x1C010000ULL, 0x1000);
+	}
+}
+
+void
+hakios_ramoops_putc(char c)
+{
+	if (c == '\r') {
+		return;
+	}
+
+	uint64_t daif = __builtin_arm_rsr64("DAIF");
+	__builtin_arm_wsr("DAIFSet", DAIFSC_IRQF | DAIFSC_FIQF);
+
+	uint32_t me = (uint32_t)(__builtin_arm_rsr64("MPIDR_EL1") & 0xffffff) + 1;
+	bool got_lock = false;
+
+	if (os_atomic_load(&ramoops_lock, relaxed) != me) {
+		for (uint32_t i = 0; i < 100000; i++) {
+			if (os_atomic_cmpxchg(&ramoops_lock, 0, me, acquire)) {
+				got_lock = true;
+				break;
+			}
+		}
+	} else {
+		got_lock = true;
+	}
+
+	uint64_t sctlr = __builtin_arm_rsr64("SCTLR_EL1");
+	uintptr_t base;
+
+	if ((sctlr & 1) == 0) {
+		base = (uintptr_t)RAMOOPS_RING_BASE_PA;
+	} else if (ramoops_io_va != 0) {
+		base = ramoops_io_va;
+	} else {
+		extern unsigned long gPhysBase;
+		extern vm_map_address_t phystokv(pmap_paddr_t pa);
+		if (gPhysBase == 0x90000000ULL) {
+			base = (uintptr_t)phystokv(RAMOOPS_RING_BASE_PA);
+		} else {
+			if (got_lock && os_atomic_load(&ramoops_lock, relaxed) == me) {
+				os_atomic_store(&ramoops_lock, 0, release);
+			}
+			__builtin_arm_wsr64("DAIF", daif);
+			return;
+		}
+	}
+
+	volatile uint32_t *hdr = (volatile uint32_t *)base;
+	uint32_t head = hdr[1];
+	uint32_t size = hdr[2];
+
+	if (hdr[0] != RAMOOPS_SIG || head >= RAMOOPS_CAPACITY || size > RAMOOPS_CAPACITY) {
+		head = 0;
+		size = 0;
+		hdr[0] = RAMOOPS_SIG;
+		hdr[1] = 0;
+		hdr[2] = 0;
+	}
+
+	volatile char *buf = (volatile char *)(hdr + 3);
+	uint32_t write_idx = head;
+	buf[write_idx] = c;
+	head++;
+	if (head >= RAMOOPS_CAPACITY) {
+		head = 0;
+	}
+	if (size < RAMOOPS_CAPACITY) {
+		size++;
+	}
+
+	hdr[1] = head;
+	hdr[2] = size;
+
+	if (sctlr & 1) {
+		__asm__ volatile("dc cvac, %0" :: "r"((uintptr_t)&buf[write_idx]) : "memory");
+		__asm__ volatile("dc cvac, %0" :: "r"((uintptr_t)hdr) : "memory");
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+
+	if (got_lock && os_atomic_load(&ramoops_lock, relaxed) == me) {
+		os_atomic_store(&ramoops_lock, 0, release);
+	}
+	__builtin_arm_wsr64("DAIF", daif);
+}
+
+void
+hakios_ramoops_puts(const char *s)
+{
+	while (*s) {
+		hakios_ramoops_putc(*s++);
+	}
+}
+
 static void
 loader_log_put_locked(char c)
 {
+	hakios_ramoops_putc(c);
 	if (!loader_log_linear && !loader_keep_replaying) {
 		loader_keep_char(c);
 	}
@@ -622,11 +754,16 @@ loader_return(void)
 	if (!loader_return_entered && debug_buf_base != NULL && debug_buf_ptr > debug_buf_base &&
 	    (size_t)(debug_buf_ptr - debug_buf_base) < 256 * 1024) {
 		loader_log_puts("\n--- panic buffer ---\n");
+		hakios_ramoops_puts("\n--- panic buffer ---\n");
 		for (const char *c = debug_buf_base; c < debug_buf_ptr; c++) {
 			loader_log_putc(*c);
+			hakios_ramoops_putc(*c);
 		}
 	}
 	loader_jump(0, 0);
+	if (loader_stub_slot[1] == 0) {
+		hakios_klimt_warm_reboot();
+	}
 }
 
 /* Bring-up aid: stop here if the loader asked for checkpoint n. */
@@ -635,6 +772,24 @@ loader_checkpoint(uint64_t n)
 {
 	loader_live.crumb = n;
 	__asm__ volatile ("dsb sy" ::: "memory");
+
+	hakios_ramoops_puts("[XNU-CP] ");
+	if (n == 0) {
+		hakios_ramoops_putc('0');
+	} else {
+		char cpb[24];
+		int cpi = 0;
+		uint64_t v = n;
+		while (v > 0) {
+			cpb[cpi++] = '0' + (v % 10);
+			v /= 10;
+		}
+		while (cpi > 0) {
+			hakios_ramoops_putc(cpb[--cpi]);
+		}
+	}
+	hakios_ramoops_putc('\n');
+
 	if (loader_stub_slot[2] == n) {
 		loader_jump(2, n);
 	}

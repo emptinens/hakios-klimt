@@ -61,10 +61,13 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  arm_init(
  	boot_args       *args)
  {
-@@ -356,9 +363,12 @@ arm_init(
+@@ -356,9 +363,15 @@ arm_init(
  	DTEntry chosen = NULL;
  	unsigned int dt_entry_size = 0;
  
++	extern void hakios_ramoops_puts(const char *s);
++	hakios_ramoops_puts("[HAKIOS-KLIMT] === Entering XNU arm_init ===\n");
++
 +	loader_checkpoint(30);   /* hakios: reached arm_init (C) at all (ret from start.s worked) */
  	arm_slide_rebase_and_sign_image();
 +	loader_checkpoint(31);   /* past slide/rebase/sign */
@@ -74,7 +77,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  
  	/* If kernel integrity is supported, use a constant copy of the boot args. */
  	const_boot_args = *args;
-@@ -368,7 +378,9 @@ arm_init(
+@@ -368,7 +381,9 @@ arm_init(
  	reset_vector_vaddr = (vm_offset_t) &LowResetVectorBase;
  #endif /* APPLEVIRTUALPLATFORM */
  
@@ -84,7 +87,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  #if defined(HAS_APPLE_PAC)
  	/* bootstrap cpu process dependent key for kernel has been loaded by start.s */
  	BootCpuData.rop_key = ml_default_rop_pid();
-@@ -376,6 +388,7 @@ arm_init(
+@@ -376,6 +391,7 @@ arm_init(
  #endif /* defined(HAS_APPLE_PAC) */
  
  	PE_init_platform(FALSE, args); /* Get platform expert set up */
@@ -92,7 +95,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  
  #if __arm64__
  	configure_timer_apple_regs();
-@@ -489,12 +502,16 @@ arm_init(
+@@ -489,12 +505,16 @@ arm_init(
  	 * preemption level is not really meaningful for the bootstrap thread.
  	 */
  	thread->machine.preemption_count = 0;
@@ -109,7 +112,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  
  	/*
  	 * Initialize the timer callout world
-@@ -502,6 +519,7 @@ arm_init(
+@@ -502,6 +522,7 @@ arm_init(
  	timer_call_init();
  
  	cpu_init();
@@ -117,7 +120,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  
  	processor_bootstrap();
  
-@@ -583,8 +601,11 @@ arm_init(
+@@ -583,8 +604,11 @@ arm_init(
  
  	/* Setup debugging output. */
  	const unsigned int serial_exists = serial_init();
@@ -129,7 +132,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  
  	serialmode = 0;
  	if (PE_parse_boot_argn("serial", &serialmode, sizeof(serialmode))) {
-@@ -614,6 +635,7 @@ arm_init(
+@@ -614,6 +638,7 @@ arm_init(
  		}
  		serial_set_on_demand(on_demand);
  	}
@@ -137,7 +140,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  	if (kern_feature_override(KF_SERIAL_OVRD)) {
  		serialmode = 0;
  	}
-@@ -624,7 +646,9 @@ arm_init(
+@@ -624,7 +649,9 @@ arm_init(
  		(void)switch_to_serial_console(); /* Switch into serial mode from video console */
  		disableConsoleOutput = FALSE;     /* Allow printfs to happen */
  	}
@@ -147,7 +150,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  
  	/* setup console output */
  	PE_init_printf(FALSE);
-@@ -687,6 +711,7 @@ arm_init(
+@@ -687,6 +714,7 @@ arm_init(
  	 * against string vulnerabilities
  	 */
  	__stack_chk_guard &= ~(0xFFULL << 8);
@@ -155,7 +158,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  	machine_startup(args);
  }
  
-@@ -696,6 +721,75 @@ arm_init(
+@@ -696,6 +724,75 @@ arm_init(
   *    Runs on S2R resume (all CPUs) and SMP boot (non-boot CPUs only).
   */
  
@@ -231,7 +234,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  void
  arm_init_cpu(
  	cpu_data_t      *cpu_data_ptr,
-@@ -719,6 +813,10 @@ arm_init_cpu(
+@@ -719,6 +816,10 @@ arm_init_cpu(
  
  
  	machine_set_current_thread(cpu_data_ptr->cpu_active_thread);
@@ -242,7 +245,7 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  
  #if APPLE_ARM64_ARCH_FAMILY
  	configure_late_apple_regs(false);
-@@ -750,6 +848,7 @@ arm_init_cpu(
+@@ -750,6 +851,7 @@ arm_init_cpu(
  
  #if __arm64__
  	wfe_timeout_init();
@@ -1410,11 +1413,13 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
  	}
  
  	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
-@@ -3236,12 +3263,23 @@ sleh_interrupt_handler_epilogue(void)
+@@ -3236,12 +3263,28 @@ sleh_interrupt_handler_epilogue(void)
  	recount_leave_interrupt();
  }
  
 +extern void loader_log_line(const char *line);
++extern void hakios_ramoops_puts(const char *s);
++extern void hakios_klimt_warm_reboot(void);
 +
  void
  sleh_invalid_stack(arm_context_t *context, uint64_t esr __unused, vm_offset_t far __unused)
@@ -1424,11 +1429,14 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
  
 +	{
 +		/* hakios: the panic text below gets cut short this early; the syndrome first, on one line */
-+		char line[200];
-+		snprintf(line, sizeof(line), "hakios: early exception esr=0x%llx far=0x%lx pc=0x%llx x20=0x%llx x21=0x%llx\n",
-+		    esr, far, get_saved_state_pc(&context->ss), get_saved_state_reg(&context->ss, 20),
++		char line[256];
++		snprintf(line, sizeof(line), "hakios: early exception esr=0x%llx far=0x%lx pc=0x%llx sp=0x%llx lr=0x%llx x20=0x%llx x21=0x%llx\n",
++		    esr, far, get_saved_state_pc(&context->ss), get_saved_state_sp(&context->ss),
++		    get_saved_state_lr(&context->ss), get_saved_state_reg(&context->ss, 20),
 +		    get_saved_state_reg(&context->ss, 21));
 +		loader_log_line(line);
++		hakios_ramoops_puts(line);
++		hakios_klimt_warm_reboot();
 +	}
 +
  	sp = get_saved_state_sp(&context->ss);
@@ -1836,7 +1844,16 @@ diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
  SECURITY_READ_ONLY_EARLY(struct console_ops) cons_ops[] = {
  	{
  		.putc = serial_putc_options, .getc = _serial_getc,
-@@ -261,6 +267,10 @@ _cnputc(char c, bool poll)
+@@ -248,6 +254,8 @@ get_cons_ops_index(void)
+  * @param poll Whether or not this call should poll instead of going to sleep
+  *             waiting for an interrupt when the hardware device isn't ready
+  */
++extern void hakios_ramoops_putc(char c);
++
+ static inline void
+ _cnputc(char c, bool poll)
+ {
+@@ -261,6 +269,11 @@ _cnputc(char c, bool poll)
  	}
  
  	cons_ops[idx].putc(c, poll);
@@ -1844,6 +1861,7 @@ diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
 +	if (idx == SERIAL_CONS_OPS && console_on_screen_too) {
 +		vcputc_options(c, poll);
 +	}
++	hakios_ramoops_putc(c);
  }
  
  /**
@@ -1951,26 +1969,28 @@ diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
 diff --git a/pexpert/arm/pe_init.c b/pexpert/arm/pe_init.c
 --- a/pexpert/arm/pe_init.c
 +++ b/pexpert/arm/pe_init.c
-@@ -125,6 +125,8 @@ pe_init_fill_buffer_from_property(DTEntry entry, const char *property_name, char
+@@ -125,6 +125,9 @@ pe_init_fill_buffer_from_property(DTEntry entry, const char *property_name, char
  	}
  }
  
 +extern void loader_checkpoint(uint64_t n);
++extern void hakios_ramoops_init_va(void);
 +
  static void
  check_for_panic_log(void)
  {
-@@ -170,7 +172,9 @@ check_for_panic_log(void)
+@@ -170,7 +173,10 @@ check_for_panic_log(void)
  		return;
  	}
  
 +	loader_checkpoint(60);   /* hakios: about to map the panic region */
  	gPanicBase = ml_io_map_wcomb(reg_prop[0], panic_region_length[0]);
++	hakios_ramoops_init_va();
 +	loader_checkpoint(61);   /* hakios: panic region mapped */
  
  	/* Deduct the size of the panic header from the panic region size */
  	panic_text_len = panic_region_length[0] - sizeof(struct embedded_panic_header);
-@@ -193,6 +197,9 @@ check_for_panic_log(void)
+@@ -193,6 +199,9 @@ check_for_panic_log(void)
  	panic_info = (struct embedded_panic_header *)gPanicBase;
  
  	/* Check if a shared memory console is running in the panic buffer */
@@ -1980,7 +2000,7 @@ diff --git a/pexpert/arm/pe_init.c b/pexpert/arm/pe_init.c
  	if (panic_info->eph_magic == 'SHMC') {
  		panic_console_available = TRUE;
  		return;
-@@ -212,7 +219,15 @@ check_for_panic_log(void)
+@@ -212,7 +221,15 @@ check_for_panic_log(void)
  
  	/* Clear panic region */
  	CleanPoC_DcacheRegion_Force(gPanicBase, gPanicSize);

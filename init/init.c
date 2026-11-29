@@ -2050,6 +2050,10 @@ test_time(void)
 
 	printf("\n-- time --\n");
 	gettimeofday(&before, NULL);
+	printf("  before: %ld.%06d\n", (long)before.tv_sec, (int)before.tv_usec);
+	for (volatile int k = 0; k < 1000000; k++) {}
+	gettimeofday(&after, NULL);
+	printf("  after spin: %ld.%06d\n", (long)after.tv_sec, (int)after.tv_usec);
 	usleep(200000);
 	gettimeofday(&after, NULL);
 	elapsed = (after.tv_sec - before.tv_sec) * 1000 + (after.tv_usec - before.tv_usec) / 1000;
@@ -2139,6 +2143,11 @@ main(int argc, char **argv, char **envp)
 	(void)envp;
 	if (argc > 0 && strncmp(argv[0], "/hakios/", sizeof("/hakios/") - 1) == 0) {
 		base = "/hakios";
+	} else {
+		struct stat st;
+		if (stat("/hakios/etc/var.skel", &st) == 0) {
+			base = "/hakios";
+		}
 	}
 	/* Not process 1: a command runner, "init FILE" (this is how a launchd job runs a list of commands). */
 	if (getpid() != 1) {

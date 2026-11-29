@@ -1,0 +1,2034 @@
+/*
+ * mali: ARM Mali Valhall / Immortalis GPU bring-up behind MediaTek GPUEB (board: "gpu-mali").
+ * Documentation/writing-a-driver.md has the rules and steps.
+ *
+ *   mali=1      a look: reads MFG0/GHPM/CLK_CFG_6/MBOX0 state (and GPU_ID if powered), writes nothing
+ *   mali=2      wakes GPUEB via GHPM sequence and checks MFG0 power status
+ *   mali=3      sends GPUFREQ POWER_ON IPI over MBOX0 and reads GPU_ID / SHADER_PRESENT
+ */
+#include <kern/clock.h>
+#include <kern/thread.h>
+#include <libkern/libkern.h>
+#include <mach/mach_types.h>
+#include <mach/vm_param.h>
+#include <machine/machine_routines.h>
+#include <pexpert/pexpert.h>
+#include <sys/systm.h>
+#include <vm/memory_types.h>
+#include <vm/vm_kern.h>
+#include <vm/vm_kern_xnu.h>
+
+#include "board.h"
+#include "log.h"
+#include "mmio.h"
+#include "time.h"
+
+extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
+extern kern_return_t thread_terminate(thread_t thread);
+extern addr64_t kvtophys(vm_offset_t addr);
+extern vm_offset_t phystokv(addr64_t pa);
+extern void flush_dcache64(addr64_t addr, unsigned count, int phys);
+extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
+
+/* MT6991 (klimt) physical bases from phone.dts; to be moved into soc.dtsi mali { } once verified */
+#define MALI_PHYS_BASE          0x48000000ULL
+#define MALI_SIZE               0x100000ULL
+#define MFG_SMMU_PHYS_BASE      0x48600000ULL
+#define MFG_SMMU_SIZE           0x1000ULL
+#define SMMU_IDR0               0x0000U
+#define SMMU_CR0                0x0020U
+#define SMMU_CR0ACK             0x0024U
+#define SMMU_GBPA               0x0044U
+#define MALI_GPU_ID             0x0000U
+#define MALI_L2_FEATURES        0x0004U
+#define MALI_MEM_FEATURES       0x0010U
+#define MALI_MMU_FEATURES       0x0014U
+#define MALI_GPU_IRQ_RAWSTAT    0x0020U
+#define MALI_GPU_IRQ_CLEAR      0x0024U
+#define MALI_GPU_COMMAND        0x0030U
+#define MALI_GPU_STATUS         0x0034U
+#define MALI_GPU_FAULTSTATUS    0x003cU
+#define MALI_GPU_FAULTADDR_LO   0x0040U
+#define MALI_GPU_FAULTADDR_HI   0x0044U
+#define MALI_SHADER_PRESENT_LO  0x0100U
+#define MALI_L2_PRESENT_LO      0x0120U
+#define MALI_SHADER_READY_LO    0x0140U
+#define MALI_TILER_READY_LO     0x0150U
+#define MALI_L2_READY_LO        0x0160U
+#define MALI_L2_PWRON_LO        0x01a0U
+#define MALI_COHERENCY_ENABLE   0x0304U
+#define MALI_MCU_CONTROL        0x0700U
+#define MALI_MCU_STATUS         0x0704U
+#define MALI_MMU_IRQ_RAWSTAT    0x2000U
+#define MALI_MMU_IRQ_CLEAR      0x2004U
+#define MALI_AS0_BASE           0x2400U
+#define MALI_AS_TRANSTAB_LO     (MALI_AS0_BASE + 0x00U)
+#define MALI_AS_TRANSTAB_HI     (MALI_AS0_BASE + 0x04U)
+#define MALI_AS_MEMATTR_LO      (MALI_AS0_BASE + 0x08U)
+#define MALI_AS_LOCKADDR_LO     (MALI_AS0_BASE + 0x10U)
+#define MALI_AS_LOCKADDR_HI     (MALI_AS0_BASE + 0x14U)
+#define MALI_AS_COMMAND         (MALI_AS0_BASE + 0x18U)
+#define MALI_AS_FAULTSTATUS     (MALI_AS0_BASE + 0x1cU)
+#define MALI_AS_FAULTADDR_LO    (MALI_AS0_BASE + 0x20U)
+#define MALI_AS_FAULTADDR_HI    (MALI_AS0_BASE + 0x24U)
+#define MALI_AS_STATUS          (MALI_AS0_BASE + 0x28U)
+#define MALI_AS_TRANSCFG_LO     (MALI_AS0_BASE + 0x30U)
+#define MALI_AS_TRANSCFG_HI     (MALI_AS0_BASE + 0x34U)
+#define MALI_CSF_KERNEL_DB0     0x80000U
+
+#define MFG_RPC_PHYS_BASE       0x4b800000ULL
+#define MFG_RPC_SIZE            0x1000ULL
+#define MFG0_PWR_CON            0x0504U
+#define MFG_RPC_DUMMY2          0x0658U
+#define MFG_RPC_CTRL            0x0800U
+#define MFG_RPC_STATUS          0x09a4U
+
+#define CLK_CFG_6_PHYS_BASE     0x1c000000ULL
+#define CLK_CFG_6_SIZE          0x1000ULL
+#define CLK_CFG_6_VAL           0x0070U
+#define CLK_CFG_6_SET           0x0074U
+#define CLK_CFG_6_CLR           0x0078U
+
+#define MBOX0_SRAM_PHYS_BASE    0x4b09f000ULL
+#define MBOX0_SRAM_SIZE         0x1000ULL
+#define MBOX0_GPR13_OFF         0x0d34U
+#define MBOX0_LP_STATE_OFF      0x0d40U
+#define MBOX0_SRAM_OFF          0x0d80U
+#define MBOX0_GPUFREQ_SLOT_OFF  (MBOX0_SRAM_OFF + 16U)
+#define MBOX0_SLEEP_SLOT_OFF    (MBOX0_SRAM_OFF + 0x30U)
+#define MBOX0_GPUFREQ_RECV_OFF  (MBOX0_SRAM_OFF + 0xf0U)
+
+#define MBOX0_REG_PHYS_BASE     0x4b170000ULL
+#define MBOX0_REG_SIZE          0x1000ULL
+#define MBOX0_SEND              0x0000U
+#define MBOX0_SET               0x0004U
+#define MBOX0_INIT              0x0008U
+#define MBOX0_CLR               0x0074U
+#define MBOX0_RECV              0x0078U
+
+#define GPUFREQ_IPI_PIN         1U
+#define SLEEP_IPI_PIN           2U
+#define GPUFREQ_CMD_POWER_CTRL  6U
+#define GPUFREQ_CMD_ACTIVE_CTRL 7U
+#define SLEEP_IPI_MAGIC         0x55667788U
+
+#define CSF_FW_FLAG_PROTECTED   (1U << 5)
+#define CSF_GLB_REQ_CFG_MASK    0x0001000eU
+#define CSF_GLB_ACK_IRQ_MASK    0x44810f1eU
+#define CSF_GLB_VERSION_EXP     0x030a0000U
+
+static vm_offset_t mali_base;
+static vm_offset_t mfg_smmu;
+static vm_offset_t mfg_rpc;
+static vm_offset_t clk_cfg_6;
+static vm_offset_t mbox0_sram;
+static vm_offset_t mbox0_reg;
+
+static uint32_t level;
+static bool mapped;
+
+void hakios_mali_init(void);
+void hakios_mali_quiesce(void);
+
+static bool
+mfg0_powered(uint32_t pwr_con)
+{
+	return (pwr_con >> 30) == 3U;
+}
+
+static void
+look(void)
+{
+	uint32_t pwr_con = rd(mfg_rpc + MFG0_PWR_CON);
+	uint32_t rpc_sta = rd(mfg_rpc + MFG_RPC_STATUS);
+	uint32_t rpc_ctl = rd(mfg_rpc + MFG_RPC_CTRL);
+	uint32_t clk6 = rd(clk_cfg_6 + CLK_CFG_6_VAL);
+	uint32_t mb_init = rd(mbox0_reg + MBOX0_INIT);
+	uint32_t mb_send = rd(mbox0_reg + MBOX0_SEND);
+	uint32_t mb_recv = rd(mbox0_reg + MBOX0_RECV);
+
+	hakios_say("mali: mfg0_pwr_con=%#x (on=%u) rpc_sta=%#x rpc_ctl=%#x clk6=%#x mbox(init=%#x send=%#x recv=%#x)\n",
+	    pwr_con, mfg0_powered(pwr_con) ? 1U : 0U, rpc_sta, rpc_ctl, clk6, mb_init, mb_send, mb_recv);
+
+	if (mfg0_powered(pwr_con)) {
+		uint32_t gpu_id = rd(mali_base + MALI_GPU_ID);
+		uint32_t shaders = rd(mali_base + MALI_SHADER_PRESENT_LO);
+		hakios_say("mali: GPU_ID=%#x SHADER_PRESENT=%#x\n", gpu_id, shaders);
+	}
+}
+
+static bool
+wait_mask_clear(vm_offset_t reg, uint32_t mask, unsigned max_tries)
+{
+	for (unsigned i = 0; i < max_tries; i++) {
+		if ((rd(reg) & mask) == 0) {
+			return true;
+		}
+		sleep_us(10);
+	}
+	return false;
+}
+
+static void
+dump_error_state(const char *stage)
+{
+	uint64_t as_faddr = ((uint64_t)rd(mali_base + MALI_AS_FAULTADDR_HI) << 32) |
+	    rd(mali_base + MALI_AS_FAULTADDR_LO);
+	uint64_t gpu_faddr = ((uint64_t)rd(mali_base + MALI_GPU_FAULTADDR_HI) << 32) |
+	    rd(mali_base + MALI_GPU_FAULTADDR_LO);
+
+	hakios_say("mali: [%s] err: rpc(504=%#x 9a4=%#x) mcu=%u gpu_fault=%#x(%#llx) as0_fault=%#x(%#llx) irq(gpu=%#x mmu=%#x)\n",
+	    stage, rd(mfg_rpc + MFG0_PWR_CON), rd(mfg_rpc + MFG_RPC_STATUS),
+	    rd(mali_base + MALI_MCU_STATUS), rd(mali_base + MALI_GPU_FAULTSTATUS), gpu_faddr,
+	    rd(mali_base + MALI_AS_FAULTSTATUS), as_faddr,
+	    rd(mali_base + MALI_GPU_IRQ_RAWSTAT), rd(mali_base + MALI_MMU_IRQ_RAWSTAT));
+}
+
+static bool
+sleep_gpueb(bool require_lp0)
+{
+	uint32_t pwr_init = rd(mfg_rpc + MFG0_PWR_CON);
+	uint32_t lp_init = rd(mbox0_sram + MBOX0_LP_STATE_OFF);
+
+	if (!mfg0_powered(pwr_init)) {
+		return true;
+	}
+
+	if (rd(mbox0_reg + MBOX0_RECV) & (1U << SLEEP_IPI_PIN)) {
+		wr(mbox0_reg + MBOX0_CLR, 1U << SLEEP_IPI_PIN);
+	}
+	wr(mbox0_sram + MBOX0_SLEEP_SLOT_OFF + 0x00U, 0U);
+	wr(mbox0_sram + MBOX0_SLEEP_SLOT_OFF + 0x04U, 0U);
+	wr(mbox0_sram + MBOX0_SLEEP_SLOT_OFF + 0x08U, SLEEP_IPI_MAGIC);
+	__asm__ volatile("dsb sy" ::: "memory");
+	wr(mbox0_reg + MBOX0_SET, 1U << SLEEP_IPI_PIN);
+
+	/* Measured ~110 us; 50 ms budget */
+	for (unsigned i = 0; i < 5000; i++) {
+		if (rd(mbox0_reg + MBOX0_RECV) & (1U << SLEEP_IPI_PIN)) {
+			wr(mbox0_reg + MBOX0_CLR, 1U << SLEEP_IPI_PIN);
+		}
+		uint32_t p504 = rd(mfg_rpc + MFG0_PWR_CON);
+		uint32_t lp = rd(mbox0_sram + MBOX0_LP_STATE_OFF);
+		if ((p504 >> 30) == 0U && (!require_lp0 || lp == 0U)) {
+			hakios_say("mali: sleep-ipi 0x504: %#x -> %#x (lp %#x -> %#x)\n",
+			    pwr_init, p504, lp_init, lp);
+			return true;
+		}
+		sleep_us(10);
+	}
+
+	hakios_say("mali: sleep-ipi timeout: 0x504=%#x rpc_sta=%#x lp=%#x mbox(send=%#x recv=%#x)\n",
+	    rd(mfg_rpc + MFG0_PWR_CON), rd(mfg_rpc + MFG_RPC_STATUS),
+	    rd(mbox0_sram + MBOX0_LP_STATE_OFF),
+	    rd(mbox0_reg + MBOX0_SEND), rd(mbox0_reg + MBOX0_RECV));
+	return false;
+}
+
+static bool
+wake_gpueb(bool require_lp)
+{
+	if (!sleep_gpueb(require_lp)) {
+		return false;
+	}
+
+	uint32_t pwr_before = rd(mfg_rpc + MFG0_PWR_CON);
+	if (mfg0_powered(pwr_before)) {
+		return true;
+	}
+
+	if (!wait_mask_clear(mfg_rpc + MFG_RPC_STATUS, 0x100ffU, 5000)) {
+		hakios_say("mali: ghpm timeout waiting rpc_sta==0 (0x9a4=%#x 0x504=%#x)\n",
+		    rd(mfg_rpc + MFG_RPC_STATUS), rd(mfg_rpc + MFG0_PWR_CON));
+		return false;
+	}
+
+	wr(clk_cfg_6 + CLK_CFG_6_CLR, 0x800000U);
+	__asm__ volatile("dsb sy" ::: "memory");
+
+	/* E2 GHPM ON pulse */
+	wr(mfg_rpc + MFG_RPC_DUMMY2, rd(mfg_rpc + MFG_RPC_DUMMY2) | 1U);
+	wr(mfg_rpc + MFG_RPC_CTRL, rd(mfg_rpc + MFG_RPC_CTRL) & ~4U);
+	wr(mfg_rpc + MFG_RPC_CTRL, rd(mfg_rpc + MFG_RPC_CTRL) | 4U);
+	wr(mfg_rpc + MFG_RPC_DUMMY2, rd(mfg_rpc + MFG_RPC_DUMMY2) & ~1U);
+
+	/* Measured ~20 us; 50 ms budget */
+	for (unsigned i = 0; i < 5000; i++) {
+		uint32_t sta = rd(mfg_rpc + MFG_RPC_STATUS);
+		uint32_t p504 = rd(mfg_rpc + MFG0_PWR_CON);
+		uint32_t lp = rd(mbox0_sram + MBOX0_LP_STATE_OFF);
+		bool ok = require_lp ? (mfg0_powered(p504) && lp == 1U) :
+		    (mfg0_powered(p504) && (sta & 0xffU) == 0U);
+		if (ok) {
+			hakios_say("mali: eb_on 0x504: %#x -> %#x (rpc_sta=%#x lp=%#x)\n",
+			    pwr_before, p504, sta, lp);
+			return true;
+		}
+		sleep_us(10);
+	}
+
+	hakios_say("mali: eb_on timeout: 0x504=%#x rpc_sta=%#x lp=%#x ctrl=%#x dummy2=%#x\n",
+	    rd(mfg_rpc + MFG0_PWR_CON), rd(mfg_rpc + MFG_RPC_STATUS),
+	    rd(mbox0_sram + MBOX0_LP_STATE_OFF),
+	    rd(mfg_rpc + MFG_RPC_CTRL), rd(mfg_rpc + MFG_RPC_DUMMY2));
+	return false;
+}
+
+static bool
+send_gpufreq_ipi(uint32_t magic, uint32_t cmd, uint32_t arg, int32_t *ret_out)
+{
+	if (rd(mbox0_reg + MBOX0_RECV) & (1U << GPUFREQ_IPI_PIN)) {
+		wr(mbox0_reg + MBOX0_CLR, 1U << GPUFREQ_IPI_PIN);
+	}
+
+	/* Match mtk_gpufreq_wrapper.ko gpufreq_ipi_to_gpueb: 8 words, magic at [0], cmd at [1], arg at [4] */
+	wr(mbox0_sram + MBOX0_GPUFREQ_SLOT_OFF + 0x00U, magic);
+	wr(mbox0_sram + MBOX0_GPUFREQ_SLOT_OFF + 0x04U, cmd);
+	wr(mbox0_sram + MBOX0_GPUFREQ_SLOT_OFF + 0x08U, 0U);
+	wr(mbox0_sram + MBOX0_GPUFREQ_SLOT_OFF + 0x0cU, 0U);
+	wr(mbox0_sram + MBOX0_GPUFREQ_SLOT_OFF + 0x10U, arg);
+	wr(mbox0_sram + MBOX0_GPUFREQ_SLOT_OFF + 0x14U, 0U);
+	wr(mbox0_sram + MBOX0_GPUFREQ_SLOT_OFF + 0x18U, 0U);
+	wr(mbox0_sram + MBOX0_GPUFREQ_SLOT_OFF + 0x1cU, 0U);
+	__asm__ volatile("dsb sy" ::: "memory");
+
+	wr(mbox0_reg + MBOX0_SET, 1U << GPUFREQ_IPI_PIN);
+
+	for (unsigned i = 0; i < 5000; i++) {
+		uint32_t recv = rd(mbox0_reg + MBOX0_RECV);
+		if (recv & (1U << GPUFREQ_IPI_PIN)) {
+			int32_t ret = (int32_t)rd(mbox0_sram + MBOX0_GPUFREQ_RECV_OFF + 0x10U);
+			wr(mbox0_reg + MBOX0_CLR, 1U << GPUFREQ_IPI_PIN);
+			if (ret_out) {
+				*ret_out = ret;
+			}
+			return true;
+		}
+		sleep_us(10);
+	}
+	hakios_say("mali: gpufreq cmd=%u arg=%u IPI timeout (send=%#x recv=%#x rpc_sta=%#x)\n",
+	    cmd, arg, rd(mbox0_reg + MBOX0_SEND), rd(mbox0_reg + MBOX0_RECV),
+	    rd(mfg_rpc + MFG_RPC_STATUS));
+	return false;
+}
+
+static bool
+soft_reset_gpu(void)
+{
+	wr(mali_base + MALI_GPU_IRQ_CLEAR, 0xffffffffU);
+	wr(mali_base + MALI_GPU_COMMAND, 0x101U); /* SOFT_RESET */
+	for (unsigned i = 0; i < 10000; i++) {
+		if (rd(mali_base + MALI_GPU_IRQ_RAWSTAT) & (1U << 8)) {
+			wr(mali_base + MALI_GPU_IRQ_CLEAR, 0xffffffffU);
+			return true;
+		}
+		sleep_us(10);
+	}
+	dump_error_state("soft_reset_timeout");
+	return false;
+}
+
+static bool
+send_gpufreq_power_cycle(void)
+{
+	uint32_t magic = rd(mbox0_sram + MBOX0_GPR13_OFF);
+	int32_t ret0 = -1, ret1 = -1;
+
+	hakios_say("mali: gpueb magic=%#x\n", magic);
+	if (!send_gpufreq_ipi(magic, GPUFREQ_CMD_POWER_CTRL, 0U, &ret0)) {
+		return false;
+	}
+	if (!send_gpufreq_ipi(magic, GPUFREQ_CMD_POWER_CTRL, 1U, &ret1)) {
+		return false;
+	}
+	hakios_say("mali: gpufreq power_ctrl(0->1) ret=(%d, %d) 0x504=%#x\n",
+	    ret0, ret1, rd(mfg_rpc + MFG0_PWR_CON));
+	if (ret0 < 0 || ret1 < 0) {
+		hakios_say("mali: gpufreq power_ctrl failed rpc_sta=%#x 0x504=%#x\n",
+		    rd(mfg_rpc + MFG_RPC_STATUS), rd(mfg_rpc + MFG0_PWR_CON));
+		return false;
+	}
+	return true;
+}
+
+static void
+wr64(vm_offset_t reg, uint64_t val)
+{
+	wr(reg, (uint32_t)val);
+	wr(reg + 4U, (uint32_t)(val >> 32));
+}
+
+static uint32_t
+mali_page_hash32(const uint8_t *p)
+{
+	uint32_t h = 2166136261U;
+	for (unsigned i = 0; i < 0x1000U; i += 4U) {
+		uint32_t w = *(const uint32_t *)(p + i);
+		h = (h ^ w) * 16777619U;
+	}
+	return h;
+}
+
+static void
+mali_flush_range(const void *va, size_t len)
+{
+	uintptr_t p = (uintptr_t)va & ~(uintptr_t)63U;
+	uintptr_t end = (uintptr_t)va + len;
+	for (; p < end; p += 64U) {
+		__asm__ volatile("dc cvac, %0" :: "r"(p) : "memory");
+	}
+	__asm__ volatile("dsb sy; isb" ::: "memory");
+}
+
+static void
+mali_io_zero(void *dst, size_t len)
+{
+	volatile uint64_t *d64 = (volatile uint64_t *)dst;
+	size_t n64 = len >> 3;
+	for (size_t i = 0; i < n64; i++) {
+		d64[i] = 0ULL;
+	}
+	volatile uint8_t *d8 = (volatile uint8_t *)(d64 + n64);
+	for (size_t i = 0; i < (len & 7U); i++) {
+		d8[i] = 0U;
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+static void
+mali_io_copy(void *dst, const void *src, size_t len)
+{
+	volatile uint64_t *d64 = (volatile uint64_t *)dst;
+	const uint8_t *s8 = (const uint8_t *)src;
+	size_t n64 = len >> 3;
+	for (size_t i = 0; i < n64; i++) {
+		uint64_t v = 0;
+		for (size_t b = 0; b < 8U; b++) {
+			v |= (uint64_t)s8[i * 8U + b] << (b * 8U);
+		}
+		d64[i] = v;
+	}
+	volatile uint8_t *d8 = (volatile uint8_t *)(d64 + n64);
+	for (size_t i = n64 * 8U; i < len; i++) {
+		d8[i - n64 * 8U] = s8[i];
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+#define MALI_PAGE_SIZE          0x1000ULL
+#define MALI_POOL_PHYS_BASE     0x200000000ULL
+#define MALI_POOL_PAGES         336U
+#define MALI_PT_PAGES_LIMIT     16U
+#define MALI_FW_BLOCK_PAGES     240U
+#define MALI_POOL_BYTES         (MALI_POOL_PAGES * MALI_PAGE_SIZE)
+
+static vm_offset_t mali_pool_va;
+static uint64_t mali_pool_pa;
+static unsigned mali_pt_used;
+
+static bool
+mali_pool_init(void)
+{
+	if (mali_pool_va != 0) {
+		mali_pt_used = 0;
+		mali_io_zero((void *)mali_pool_va, MALI_POOL_BYTES);
+		mali_flush_range((const void *)mali_pool_va, MALI_POOL_BYTES);
+		return true;
+	}
+	mali_pool_pa = MALI_POOL_PHYS_BASE;
+	mali_pool_va = ml_io_map_unmappable((vm_offset_t)mali_pool_pa, MALI_POOL_BYTES, VM_WIMG_IO);
+	if (!mali_pool_va) {
+		hakios_say("mali: ml_io_map_unmappable(%#llx) failed\n", mali_pool_pa);
+		return false;
+	}
+	mali_io_zero((void *)mali_pool_va, MALI_POOL_BYTES);
+	mali_flush_range((const void *)mali_pool_va, MALI_POOL_BYTES);
+	mali_pt_used = 0;
+	return true;
+}
+
+static uint64_t *
+mali_alloc_pt_page(uint64_t *phys_out)
+{
+	if (!mali_pool_va || mali_pt_used >= MALI_PT_PAGES_LIMIT) {
+		return NULL;
+	}
+	uint64_t off = (uint64_t)mali_pt_used * MALI_PAGE_SIZE;
+	mali_pt_used++;
+	if (phys_out) {
+		*phys_out = mali_pool_pa + off;
+	}
+	return (uint64_t *)(mali_pool_va + off);
+}
+
+static bool
+mali_mmu_map_page(uint64_t *pgd, uint64_t va, uint64_t pa, uint64_t leaf_flags)
+{
+	uint64_t *tbl = pgd;
+
+	for (int lvl = 0; lvl < 3; lvl++) {
+		unsigned idx = (unsigned)((va >> (39 - lvl * 9)) & 0x1ffU);
+		uint64_t pte = tbl[idx];
+		if ((pte & 3ULL) == 0ULL) {
+			uint64_t next_pa = 0;
+			uint64_t *next = mali_alloc_pt_page(&next_pa);
+			if (!next) {
+				return false;
+			}
+			tbl[idx] = (next_pa & ~0xfffULL) | 0x403ULL;
+			mali_flush_range(&tbl[idx], sizeof(uint64_t));
+			tbl = next;
+		} else {
+			uint64_t next_pa = pte & 0x0000fffffffff000ULL;
+			tbl = (uint64_t *)(mali_pool_va + (next_pa - mali_pool_pa));
+		}
+	}
+	unsigned idx3 = (unsigned)((va >> 12) & 0x1ffU);
+	tbl[idx3] = (pa & 0x0000fffffffff000ULL) | leaf_flags;
+	mali_flush_range(&tbl[idx3], sizeof(uint64_t));
+	return true;
+}
+
+static bool
+csf_seg_layout(uint32_t va_start, uint64_t *sec_off_out, uint64_t *flags_out)
+{
+	switch (va_start) {
+	case 0x000000U:
+		*sec_off_out = 0x00000ULL;
+		*flags_out = 0x4d7ULL | (1ULL << 54); /* RO + NC + SH + NX */
+		return true;
+	case 0x400000U:
+		*sec_off_out = 0x10000ULL;
+		*flags_out = 0x4c3ULL | (1ULL << 54); /* RO + WB + NX */
+		return true;
+	case 0x410000U:
+		*sec_off_out = 0x20000ULL;
+		*flags_out = 0x4c3ULL | (1ULL << 54); /* RO + WB + NX */
+		return true;
+	case 0x800000U:
+		*sec_off_out = 0x30000ULL;
+		*flags_out = 0x4d7ULL; /* RO + NC + SH + EXEC */
+		return true;
+	case 0xc00000U:
+		*sec_off_out = 0x50000ULL;
+		*flags_out = 0x4d7ULL | (1ULL << 54); /* RO + NC + SH + NX */
+		return true;
+	case 0x1000000U:
+		*sec_off_out = 0x60000ULL;
+		*flags_out = 0x4c3ULL | (1ULL << 54); /* RO + WB + NX */
+		return true;
+	case 0x2000000U:
+		*sec_off_out = 0xa0000ULL;
+		*flags_out = 0x443ULL | (1ULL << 54); /* RW + WB + NX */
+		return true;
+	case 0x4000000U:
+		*sec_off_out = 0xe0000ULL;
+		*flags_out = 0x65bULL | (1ULL << 54); /* shared RW + WB + SH + NX */
+		return true;
+	default:
+		return false;
+	}
+}
+
+static uint32_t
+csf_read_gpu_u32(uint64_t *pgd, uint64_t gpu_va, bool *ok_out)
+{
+	uint64_t pa = pgd[0] & 0x0000fffffffff000ULL;
+	unsigned idx[3] = {
+		(unsigned)((gpu_va >> 30) & 0x1ffU),
+		(unsigned)((gpu_va >> 21) & 0x1ffU),
+		(unsigned)((gpu_va >> 12) & 0x1ffU),
+	};
+	for (int lvl = 0; lvl < 3; lvl++) {
+		if (pa < mali_pool_pa || pa >= mali_pool_pa + MALI_POOL_BYTES) {
+			if (ok_out) {
+				*ok_out = false;
+			}
+			return 0U;
+		}
+		const volatile uint64_t *tbl = (const volatile uint64_t *)(mali_pool_va + (pa - mali_pool_pa));
+		uint64_t pte = tbl[idx[lvl]];
+		if ((pte & 3ULL) != 3ULL) {
+			if (ok_out) {
+				*ok_out = false;
+			}
+			return 0U;
+		}
+		pa = pte & 0x0000fffffffff000ULL;
+	}
+	if (pa < mali_pool_pa || pa >= mali_pool_pa + MALI_POOL_BYTES) {
+		if (ok_out) {
+			*ok_out = false;
+		}
+		return 0U;
+	}
+	if (ok_out) {
+		*ok_out = true;
+	}
+	return *(const volatile uint32_t *)(mali_pool_va + (pa - mali_pool_pa) + (gpu_va & 0xfffU));
+}
+
+static void
+csf_write_gpu_u32(uint64_t *pgd, uint64_t gpu_va, uint32_t val)
+{
+	uint64_t pa = pgd[0] & 0x0000fffffffff000ULL;
+	unsigned idx[3] = {
+		(unsigned)((gpu_va >> 30) & 0x1ffU),
+		(unsigned)((gpu_va >> 21) & 0x1ffU),
+		(unsigned)((gpu_va >> 12) & 0x1ffU),
+	};
+	for (int lvl = 0; lvl < 3; lvl++) {
+		if (pa < mali_pool_pa || pa >= mali_pool_pa + MALI_POOL_BYTES) {
+			return;
+		}
+		const volatile uint64_t *tbl = (const volatile uint64_t *)(mali_pool_va + (pa - mali_pool_pa));
+		uint64_t pte = tbl[idx[lvl]];
+		if ((pte & 3ULL) != 3ULL) {
+			return;
+		}
+		pa = pte & 0x0000fffffffff000ULL;
+	}
+	if (pa < mali_pool_pa || pa >= mali_pool_pa + MALI_POOL_BYTES) {
+		return;
+	}
+	*(volatile uint32_t *)(mali_pool_va + (pa - mali_pool_pa) + (gpu_va & 0xfffU)) = val;
+}
+
+static bool
+global_init_on_boot(vm_offset_t glb_in_va, vm_offset_t glb_out_va)
+{
+	volatile uint32_t *glb_in = (volatile uint32_t *)glb_in_va;
+	volatile uint32_t *glb_out = (volatile uint32_t *)glb_out_va;
+	uint32_t core_mask = rd(mali_base + MALI_SHADER_PRESENT_LO);
+
+	mali_flush_range((const void *)glb_out_va, PAGE_SIZE);
+	uint32_t ack0 = glb_out[0];
+	uint32_t req = (glb_in[0] & ~CSF_GLB_REQ_CFG_MASK) |
+	    ((ack0 & CSF_GLB_REQ_CFG_MASK) ^ CSF_GLB_REQ_CFG_MASK);
+
+	glb_in[0x18U / 4U] = core_mask;                               /* GLB_ALLOC_EN_LO */
+	glb_in[0x1cU / 4U] = 0U;                                      /* GLB_ALLOC_EN_HI */
+	glb_in[0x14U / 4U] = 0x0013d620U;                             /* GLB_PWROFF_TIMER: 100ms @ 13MHz */
+	glb_in[0x88U / 4U] = (glb_in[0x88U / 4U] & ~1U) | 1U;         /* GLB_PWROFF_TIMER_CONFIG no_modifier=1 */
+	glb_in[0x10U / 4U] = 0x00002710U;                             /* GLB_PROGRESS_TIMER: 10000 */
+	glb_in[0x84U / 4U] = glb_in[0x84U / 4U] & ~(1U << 9);         /* GLB_IDLE_TIMER_CONFIG SLEEP_ON_IDLE=0 */
+	glb_in[0x90U / 4U] = 0x03197500U;                             /* GLB_EVICTION_TIMER: 4000ms @ 13MHz */
+	glb_in[0x94U / 4U] = (glb_in[0x94U / 4U] & ~1U) | 1U;         /* GLB_EVICTION_TIMER_CONFIG no_modifier=1 */
+	glb_in[0x04U / 4U] = CSF_GLB_ACK_IRQ_MASK;                    /* GLB_ACK_IRQ_MASK */
+	glb_in[0x00U / 4U] = req;                                     /* GLB_REQ */
+	mali_flush_range((const void *)glb_in_va, PAGE_SIZE);
+	__asm__ volatile("dsb sy; isb" ::: "memory");
+
+	wr(mali_base + MALI_CSF_KERNEL_DB0, 1U);
+
+	/* Measured ~62 us; 10 ms budget */
+	uint32_t ack = 0;
+	bool ack_ok = false;
+	for (unsigned i = 0; i < 1000; i++) {
+		mali_flush_range((const void *)glb_out_va, 64U);
+		ack = glb_out[0];
+		if ((ack & CSF_GLB_REQ_CFG_MASK) == (req & CSF_GLB_REQ_CFG_MASK)) {
+			ack_ok = true;
+			break;
+		}
+		sleep_us(10);
+	}
+
+	if (!ack_ok) {
+		hakios_say("mali: global_init timeout req=%#x ack=%#x\n", req, ack);
+		dump_error_state("global_init");
+		return false;
+	}
+
+	hakios_say("mali: global_init ACK=%#x MCU_STATUS=%u TILER_READY=%#x SHADER_READY=%#x\n",
+	    ack, rd(mali_base + MALI_MCU_STATUS),
+	    rd(mali_base + MALI_TILER_READY_LO), rd(mali_base + MALI_SHADER_READY_LO));
+	return true;
+}
+
+static void
+csf_c1_discovery(uint64_t *pgd, vm_offset_t shared_iface_va, vm_offset_t glb_out_va)
+{
+	const volatile uint32_t *sh = (const volatile uint32_t *)shared_iface_va;
+	const volatile uint32_t *glb_out = (const volatile uint32_t *)glb_out_va;
+
+	uint32_t mcu_sta = rd(mali_base + MALI_MCU_STATUS);
+	uint32_t glb_ver = sh[0x00U / 4U];
+	uint32_t glb_ack = glb_out[0x00U / 4U];
+	uint32_t glb_fatal = glb_out[0x10U / 4U];
+	hakios_say("mali: c1 entry MCU_STATUS=%u GLB_VERSION=%#x GLB_ACK=%#x GLB_FATAL_STATUS=%#x\n",
+	    mcu_sta, glb_ver, glb_ack, glb_fatal);
+	if (mcu_sta != 1U || glb_ack != 0x0001000eU || glb_fatal != 0U) {
+		hakios_say("mali: c1 aborted: entry criteria not met\n");
+		return;
+	}
+
+	uint32_t glb_feat = sh[0x04U / 4U];
+	uint32_t glb_in_va32 = sh[0x08U / 4U];
+	uint32_t glb_out_va32 = sh[0x0cU / 4U];
+	uint32_t grp_num = sh[0x10U / 4U];
+	uint32_t grp_stride = sh[0x14U / 4U];
+	uint32_t prfcnt_sz = sh[0x18U / 4U];
+	uint32_t instr_feat = sh[0x1cU / 4U];
+	hakios_say("mali: c1 glb ver=%#x feat=%#x in_va=%#x out_va=%#x grp_num=%u grp_stride=%#x prfcnt=%#x instr=%#x\n",
+	    glb_ver, glb_feat, glb_in_va32, glb_out_va32, grp_num, grp_stride, prfcnt_sz, instr_feat);
+
+	if (grp_num == 0U || grp_num > 31U) {
+		hakios_say("mali: c1 invalid grp_num=%u\n", grp_num);
+		return;
+	}
+
+	for (uint32_t i = 0; i < grp_num; i++) {
+		uint64_t gva = 0x4000000ULL + 0x1000ULL + (uint64_t)i * grp_stride;
+		bool ok = true;
+		uint32_t g_feat = csf_read_gpu_u32(pgd, gva + 0x00U, &ok);
+		uint32_t g_in = csf_read_gpu_u32(pgd, gva + 0x04U, &ok);
+		uint32_t g_out = csf_read_gpu_u32(pgd, gva + 0x08U, &ok);
+		uint32_t g_susp = csf_read_gpu_u32(pgd, gva + 0x0cU, &ok);
+		uint32_t g_protm = csf_read_gpu_u32(pgd, gva + 0x10U, &ok);
+		uint32_t s_num = csf_read_gpu_u32(pgd, gva + 0x14U, &ok);
+		uint32_t s_stride = csf_read_gpu_u32(pgd, gva + 0x18U, &ok);
+		hakios_say("mali: c1 grp[%u] ok=%u feat=%#x in=%#x out=%#x susp=%#x protm=%#x s_num=%u s_stride=%#x\n",
+		    i, ok ? 1U : 0U, g_feat, g_in, g_out, g_susp, g_protm, s_num, s_stride);
+		if (!ok) {
+			break;
+		}
+		uint32_t s_lim = s_num <= 32U ? s_num : 32U;
+		for (uint32_t j = 0; j < s_lim; j++) {
+			uint64_t sva = gva + 0x40ULL + (uint64_t)j * s_stride;
+			bool sok = true;
+			uint32_t s_feat = csf_read_gpu_u32(pgd, sva + 0x00U, &sok);
+			uint32_t s_in = csf_read_gpu_u32(pgd, sva + 0x04U, &sok);
+			uint32_t s_out = csf_read_gpu_u32(pgd, sva + 0x08U, &sok);
+			hakios_say("mali: c1 grp[%u].cs[%u] ok=%u feat=%#x in=%#x out=%#x\n",
+			    i, j, sok ? 1U : 0U, s_feat, s_in, s_out);
+			if (!sok) {
+				break;
+			}
+		}
+	}
+
+	hakios_say("mali: c1 exit MCU_STATUS=%u GLB_FATAL_STATUS=%#x gpu_fault=%#x as0_fault=%#x\n",
+	    rd(mali_base + MALI_MCU_STATUS), glb_out[0x10U / 4U],
+	    rd(mali_base + MALI_GPU_FAULTSTATUS), rd(mali_base + MALI_AS_FAULTSTATUS));
+}
+
+#define CSF_FWLOG_DATA_VA    0x9000000ULL
+#define CSF_FWLOG_PTRS_VA    0x9011000ULL
+#define CSF_FWLOG_POOL_BASE  290U
+#define CSF_FWLOG_PAGES      17U
+#define CSF_FWLOG_SIZE_BYTES (CSF_FWLOG_PAGES * 0x1000U)
+
+#define CSF_TL_DATA_VA       0x9020000ULL
+#define CSF_TL_PTRS_VA       0x9030000ULL
+#define CSF_TL_POOL_BASE     308U
+#define CSF_TL_PAGES         16U
+#define CSF_TL_SIZE_BYTES    (CSF_TL_PAGES * 0x1000U)
+
+static uint32_t
+csf_dump_fwlog(uint64_t *pgd, const char *tag, uint32_t from_off)
+{
+	bool ok = true;
+	uint32_t ins = csf_read_gpu_u32(pgd, CSF_FWLOG_PTRS_VA, &ok);
+	uint32_t ext = csf_read_gpu_u32(pgd, CSF_FWLOG_PTRS_VA + 0x40ULL, &ok);
+	hakios_say("mali: fwlog[%s] ins=%#x ext=%#x from=%#x desc=(%#x %#x %#x %#x verb=%#x en=%#x)\n",
+	    tag, ins, ext, from_off,
+	    csf_read_gpu_u32(pgd, 0x410034ULL, &ok),
+	    csf_read_gpu_u32(pgd, 0x410038ULL, &ok),
+	    csf_read_gpu_u32(pgd, 0x41003cULL, &ok),
+	    csf_read_gpu_u32(pgd, 0x410040ULL, &ok),
+	    csf_read_gpu_u32(pgd, 0x411604ULL, &ok),
+	    csf_read_gpu_u32(pgd, 0x411608ULL, &ok));
+
+	if (ins >= CSF_FWLOG_SIZE_BYTES || from_off >= CSF_FWLOG_SIZE_BYTES) {
+		return ins;
+	}
+	uint32_t len = (ins >= from_off) ? (ins - from_off) : (CSF_FWLOG_SIZE_BYTES - from_off + ins);
+	if (len == 0U) {
+		return ins;
+	}
+
+	char line[161];
+	uint32_t lpos = 0;
+	uint32_t cur_word_off = ~0U;
+	uint32_t cur_word = 0U;
+	for (uint32_t i = 0; i < len; i++) {
+		uint32_t pos = (from_off + i) % CSF_FWLOG_SIZE_BYTES;
+		uint32_t woff = pos & ~3U;
+		if (woff != cur_word_off) {
+			cur_word = csf_read_gpu_u32(pgd, CSF_FWLOG_DATA_VA + woff, &ok);
+			cur_word_off = woff;
+		}
+		uint8_t ch = (uint8_t)((cur_word >> ((pos & 3U) * 8U)) & 0xffU);
+		if (ch == '\n' || ch == '\0') {
+			if (lpos > 0U) {
+				line[lpos] = '\0';
+				hakios_say("mali: fwlog[%s] | %s\n", tag, line);
+				lpos = 0U;
+			}
+		} else {
+			if (lpos >= sizeof(line) - 1U) {
+				line[lpos] = '\0';
+				hakios_say("mali: fwlog[%s] | %s\n", tag, line);
+				lpos = 0U;
+			}
+			line[lpos++] = (ch >= 0x20U && ch <= 0x7eU) ? (char)ch : '.';
+		}
+	}
+	if (lpos > 0U) {
+		line[lpos] = '\0';
+		hakios_say("mali: fwlog[%s] | %s\n", tag, line);
+	}
+	return ins;
+}
+
+#if 1 /* v14 stall diagnostic: suspend-buffer dump */
+static void
+v12_dump_susp_buf(const char *tag, const volatile uint32_t *susp_cpu, uint32_t total_words, bool full_dump)
+{
+	mali_flush_range((const void *)susp_cpu, 7U * MALI_PAGE_SIZE);
+	__asm__ volatile("dsb sy; isb" ::: "memory");
+	uint32_t nz = 0;
+	for (uint32_t i = 0; i < total_words; i++) {
+		if (susp_cpu[i] != 0U) {
+			nz++;
+		}
+	}
+	hakios_say("mali: %s nz=%u/%u\n", tag, nz, total_words);
+	if (!full_dump) {
+		__asm__ volatile("dsb sy" ::: "memory");
+		return;
+	}
+	for (uint32_t i = 0; i < total_words; i++) {
+		if (susp_cpu[i] != 0U) {
+			hakios_say("mali: v12 susp off=%#x val=%#x\n", i * 4U, susp_cpu[i]);
+		}
+	}
+	/* Hex dump +-64 bytes around each cluster of non-zero words */
+	uint32_t total_bytes = total_words * 4U;
+	uint32_t i = 0;
+	while (i < total_words) {
+		if (susp_cpu[i] == 0U) {
+			i++;
+			continue;
+		}
+		uint32_t first_off = i * 4U;
+		uint32_t last_off = first_off;
+		uint32_t j = i + 1U;
+		while (j < total_words && (j * 4U) <= last_off + 128U) {
+			if (susp_cpu[j] != 0U) {
+				last_off = j * 4U;
+			}
+			j++;
+		}
+		uint32_t c_start = (first_off >= 64U) ? ((first_off - 64U) & ~15U) : 0U;
+		uint32_t c_end = (last_off + 68U + 15U) & ~15U;
+		if (c_end > total_bytes) {
+			c_end = total_bytes;
+		}
+		hakios_say("mali: v12 cluster [%#x..%#x)\n", c_start, c_end);
+		for (uint32_t off = c_start; off < c_end; off += 16U) {
+			uint32_t w = off / 4U;
+			hakios_say("mali: v12 cl +%04x: %08x %08x %08x %08x\n",
+			    off, susp_cpu[w], susp_cpu[w + 1U], susp_cpu[w + 2U], susp_cpu[w + 3U]);
+		}
+		i = j;
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+static bool
+v11_phase2_suspend(uint64_t *pgd, uint64_t csg_in_va, uint64_t csg_out_va, uint64_t cs_out_va,
+    volatile uint32_t *glb_in, const volatile uint32_t *glb_out)
+{
+	bool ok = true;
+	hakios_say("mali: v11b phase2 SUSPEND start\n");
+	uint32_t p2_csg_in0 = csf_read_gpu_u32(pgd, csg_in_va + 0x00U, &ok);
+	uint32_t p2_csg_ack_prev = csf_read_gpu_u32(pgd, csg_out_va + 0x00U, &ok);
+	uint32_t susp_req = (p2_csg_in0 & ~0x7U) | 2U;
+	csf_write_gpu_u32(pgd, csg_in_va + 0x00U, susp_req);
+	glb_in[0x08U / 4U] = glb_out[0x08U / 4U] ^ 1U;
+	__asm__ volatile("dsb sy; isb" ::: "memory");
+	wr(mali_base + MALI_CSF_KERNEL_DB0, 1U);
+	hakios_say("mali: v11 p2 susp_req=%#x ack_start=%#x\n", susp_req, p2_csg_ack_prev);
+
+	bool susp_ack_ok = false;
+	uint32_t susp_ack_final = p2_csg_ack_prev;
+	uint64_t deadline = now_us() + 1000000ULL;
+	for (unsigned i = 0; i < 100U && now_us() < deadline; i++) {
+		sleep_us(10000);
+		uint32_t ack = csf_read_gpu_u32(pgd, csg_out_va + 0x00U, &ok);
+		if (ack != p2_csg_ack_prev) {
+			hakios_say("mali: v11 p2 t=%ums CSG_ACK %#x -> %#x\n",
+			    (i + 1U) * 10U, p2_csg_ack_prev, ack);
+			p2_csg_ack_prev = ack;
+		}
+		susp_ack_final = ack;
+		if ((ack & 0x7U) == 2U) {
+			susp_ack_ok = true;
+			break;
+		}
+	}
+	if (!susp_ack_ok) {
+		hakios_say("mali: TIMEOUT phase2_suspend last_ack=%#x\n", susp_ack_final);
+	}
+
+	/* STATUS_UPDATE after suspend ACK/timeout (<= 500 iters, 50 ms deadline) */
+	uint32_t su2_req = csf_read_gpu_u32(pgd, csg_in_va + 0x00U, &ok) ^ 0x20U;
+	csf_write_gpu_u32(pgd, csg_in_va + 0x00U, su2_req);
+	glb_in[0x08U / 4U] = glb_out[0x08U / 4U] ^ 1U;
+	__asm__ volatile("dsb sy; isb" ::: "memory");
+	wr(mali_base + MALI_CSF_KERNEL_DB0, 1U);
+	bool su2_ok = false;
+	uint32_t su2_ack = 0;
+	deadline = now_us() + 50000ULL;
+	for (unsigned i = 0; i < 500U && now_us() < deadline; i++) {
+		su2_ack = csf_read_gpu_u32(pgd, csg_out_va + 0x00U, &ok);
+		if ((su2_ack & 0x20U) == (su2_req & 0x20U)) {
+			su2_ok = true;
+			break;
+		}
+		sleep_us(100);
+	}
+	if (!su2_ok) {
+		hakios_say("mali: TIMEOUT phase2_status_update last_ack=%#x\n", su2_ack);
+	}
+	hakios_say("mali: v11 p2 susp_ok=%u ack=%#x csg_out 00=%#x 04=%#x 08=%#x 0c=%#x 10=%#x 14=%#x 18=%#x 1c=%#x 20=%#x 24=%#x\n",
+	    susp_ack_ok ? 1U : 0U, susp_ack_final,
+	    csf_read_gpu_u32(pgd, csg_out_va + 0x00U, &ok),
+	    csf_read_gpu_u32(pgd, csg_out_va + 0x04U, &ok),
+	    csf_read_gpu_u32(pgd, csg_out_va + 0x08U, &ok),
+	    csf_read_gpu_u32(pgd, csg_out_va + 0x0cU, &ok),
+	    csf_read_gpu_u32(pgd, csg_out_va + 0x10U, &ok),
+	    csf_read_gpu_u32(pgd, csg_out_va + 0x14U, &ok),
+	    csf_read_gpu_u32(pgd, csg_out_va + 0x18U, &ok),
+	    csf_read_gpu_u32(pgd, csg_out_va + 0x1cU, &ok),
+	    csf_read_gpu_u32(pgd, csg_out_va + 0x20U, &ok),
+	    csf_read_gpu_u32(pgd, csg_out_va + 0x24U, &ok));
+	hakios_say("mali: v11 p2 cs_out 00=%#x cmd=%#llx wait=%#x req_res=%#x sb=%#x blocked=%u fault=%#x fatal=%#x\n",
+	    csf_read_gpu_u32(pgd, cs_out_va + 0x00U, &ok),
+	    ((uint64_t)csf_read_gpu_u32(pgd, cs_out_va + 0x44U, &ok) << 32) |
+	        csf_read_gpu_u32(pgd, cs_out_va + 0x40U, &ok),
+	    csf_read_gpu_u32(pgd, cs_out_va + 0x48U, &ok),
+	    csf_read_gpu_u32(pgd, cs_out_va + 0x4cU, &ok),
+	    csf_read_gpu_u32(pgd, cs_out_va + 0x58U, &ok),
+	    csf_read_gpu_u32(pgd, cs_out_va + 0x5cU, &ok),
+	    csf_read_gpu_u32(pgd, cs_out_va + 0x80U, &ok),
+	    csf_read_gpu_u32(pgd, cs_out_va + 0x84U, &ok));
+	__asm__ volatile("dsb sy" ::: "memory");
+	return susp_ack_ok;
+}
+#endif
+
+#if 1 /* suspend/resume harness: H1e active */
+static void
+v11_phase4_resume(uint64_t *pgd, uint64_t csg_in_va, uint64_t csg_out_va, uint64_t uout_gpu_va,
+    volatile uint32_t *glb_in, const volatile uint32_t *glb_out, uint32_t c4_insert)
+{
+	bool ok = true;
+	hakios_say("mali: v11b phase4 RESUME start\n");
+	/* C5 H1n: CSG_REQ_STATE_RESUME (3), not START (1): kbase program_csg_slot picks RESUME for suspended groups */
+	uint32_t res_req = (csf_read_gpu_u32(pgd, csg_in_va + 0x00U, &ok) & ~0x7U) | 3U;
+	csf_write_gpu_u32(pgd, csg_in_va + 0x00U, res_req);
+	glb_in[0x08U / 4U] = glb_out[0x08U / 4U] ^ 1U;
+	__asm__ volatile("dsb sy; isb" ::: "memory");
+	wr(mali_base + MALI_CSF_KERNEL_DB0, 1U);
+
+	bool res_ok = false;
+	uint32_t res_ack = 0;
+	uint64_t deadline = now_us() + 100000ULL;
+	for (unsigned i = 0; i < 500U && now_us() < deadline; i++) {
+		res_ack = csf_read_gpu_u32(pgd, csg_out_va + 0x00U, &ok);
+		if ((res_ack & 0x7U) == 3U) {
+			res_ok = true;
+			break;
+		}
+		sleep_us(200);
+	}
+	hakios_say("mali: c5 h1n resume req=%#x ack=%#x ok=%d\n", res_req, res_ack, (int)res_ok);
+	if (!res_ok) {
+		hakios_say("mali: TIMEOUT phase4_resume last_ack=%#x\n", res_ack);
+		return;
+	}
+  {
+    bool ok2 = true;
+    uint32_t lo = csf_read_gpu_u32(pgd, 0x8020100U, &ok2);
+    uint32_t hi = csf_read_gpu_u32(pgd, 0x8020104U, &ok2);
+    hakios_say("mali: c5 h1f post-ack out=%#llx\n", ((uint64_t)hi << 32) | lo);
+  }
+
+	uint32_t p4_csg_dback = csf_read_gpu_u32(pgd, csg_out_va + 0x08U, &ok);
+	csf_write_gpu_u32(pgd, csg_in_va + 0x08U, p4_csg_dback ^ 1U);
+	__asm__ volatile("dsb sy; isb" ::: "memory");
+	wr(mali_base + 0x90000U, 1U);
+
+	uint64_t p4_extract = 0;
+	uint32_t p4_sh_seen = 0;
+	deadline = now_us() + 500000ULL;
+	for (unsigned i = 0; i < 50U && now_us() < deadline; i++) {
+		sleep_us(10000);
+		p4_sh_seen |= rd(mali_base + MALI_SHADER_READY_LO);
+		p4_extract = ((uint64_t)csf_read_gpu_u32(pgd, uout_gpu_va + 0x04U, &ok) << 32) |
+		    csf_read_gpu_u32(pgd, uout_gpu_va + 0x00U, &ok);
+		if (p4_extract == (uint64_t)c4_insert) {
+			break;
+		}
+	}
+	if (p4_extract != (uint64_t)c4_insert) {
+		hakios_say("mali: TIMEOUT phase4_kick last_extract=%#llx\n", p4_extract);
+	}
+	uint32_t p4_ep_cur = csf_read_gpu_u32(pgd, csg_out_va + 0x10U, &ok);
+	hakios_say("mali: v11 p4 res_req=%#x res_ack=%#x extract=%#llx ep_cur=%#x sh_seen=%#x sh_now=%#x\n",
+	    res_req, res_ack, p4_extract, p4_ep_cur, p4_sh_seen, rd(mali_base + MALI_SHADER_READY_LO));
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+#endif
+
+static void
+csf_setup_shader_page(volatile uint8_t *cpu, uint64_t gpu_va, uint64_t out_va, uint64_t magic)
+{
+	volatile uint64_t *bin = (volatile uint64_t *)(cpu + 0x000U);
+	bin[0] = 0x0091c00000000080ULL; /* MOV.i32 r0, u0 (out_va lo) */
+	bin[1] = 0x0091c10000000081ULL; /* MOV.i32 r1, u1 (out_va hi) */
+	bin[2] = 0x0091c20000000082ULL; /* MOV.i32 r2, u2 (magic lo) */
+	bin[3] = 0x0091c30000000083ULL; /* MOV.i32 r3, u3 (magic hi) */
+	bin[4] = 0x0061420428000000ULL; /* STORE.i64.slot0 @r0:r1, r2:r3, offset:0 */
+	bin[5] = 0x0800c00000000000ULL; /* NOP.wait0 */
+	bin[6] = 0x7800c00000000000ULL; /* NOP.end */
+
+	/* Shader Program Descriptor (32B @ +0x100) */
+	volatile uint32_t *spd = (volatile uint32_t *)(cpu + 0x100U);
+	spd[0] = (8U << 0) | (1U << 4) | (2U << 30); /* Type=Shader(8), Stage=Compute(1), RegAlloc=32(2) */
+	spd[1] = (1U << 16);                         /* Preload=0, Max Warps=1 */
+	spd[2] = (uint32_t)(gpu_va + 0x000U);
+	spd[3] = (uint32_t)((gpu_va + 0x000U) >> 32);
+	spd[4] = spd[5] = spd[6] = spd[7] = 0U;
+
+	/* Local Storage / TSD (32B @ +0x140) */
+	volatile uint32_t *tsd = (volatile uint32_t *)(cpu + 0x140U);
+	tsd[0] = 0U;    /* TLS Size = 0 */
+	tsd[1] = 0x1fU; /* WLS Instances = No Workgroup Mem (log2(0x80000000) = 31) */
+	for (unsigned i = 2; i < 8U; i++) {
+		tsd[i] = 0U;
+	}
+
+	/* FAU / Push Uniforms (16B @ +0x180): u0:u1 = out_va, u2:u3 = magic */
+	volatile uint64_t *fau = (volatile uint64_t *)(cpu + 0x180U);
+	fau[0] = out_va;
+	fau[1] = magic;
+	mali_flush_range((const void *)cpu, MALI_PAGE_SIZE);
+}
+
+static unsigned
+csf_emit_compute_job(volatile uint64_t *ring_cpu, unsigned idx, uint64_t c4_gpu_va, uint32_t fau_off)
+{
+	ring_cpu[idx++] = (34ULL << 56) | 1ULL;                                              /* REQ_RESOURCE Compute=1 */
+	ring_cpu[idx++] = (28ULL << 56) | (0ULL << 32) | 3ULL;                               /* SET_STATE_IMM32 SB_SEL_EP=3 */
+	ring_cpu[idx++] = (1ULL << 56)  | (0ULL << 48) | 0ULL;                               /* MOVE48 r0:r1, SRT=0 */
+	ring_cpu[idx++] = (2ULL << 56)  | (8ULL << 48) | (uint32_t)(c4_gpu_va + fau_off);    /* MOVE32 r8, FAU_LO */
+	ring_cpu[idx++] = (2ULL << 56)  | (9ULL << 48) | (2U << 24);                         /* MOVE32 r9, FAU_HI (2 slots) */
+	ring_cpu[idx++] = (1ULL << 56)  | (16ULL << 48) | (c4_gpu_va + 0x100U);              /* MOVE48 r16:r17, SPD */
+	ring_cpu[idx++] = (1ULL << 56)  | (24ULL << 48) | (c4_gpu_va + 0x140U);              /* MOVE48 r24:r25, TSD */
+	ring_cpu[idx++] = (2ULL << 56)  | (32ULL << 48) | 0ULL;                              /* MOVE32 r32, GLOBAL_ATTR_OFF=0 */
+	ring_cpu[idx++] = (2ULL << 56)  | (33ULL << 48) | 0ULL;                              /* MOVE32 r33, WG_SIZE=(1,1,1) */
+	ring_cpu[idx++] = (2ULL << 56)  | (34ULL << 48) | 0ULL;                              /* MOVE32 r34, JOB_OFFSET_X=0 */
+	ring_cpu[idx++] = (2ULL << 56)  | (35ULL << 48) | 0ULL;                              /* MOVE32 r35, JOB_OFFSET_Y=0 */
+	ring_cpu[idx++] = (2ULL << 56)  | (36ULL << 48) | 0ULL;                              /* MOVE32 r36, JOB_OFFSET_Z=0 */
+	ring_cpu[idx++] = (2ULL << 56)  | (37ULL << 48) | 1ULL;                              /* MOVE32 r37, JOB_SIZE_X=1 */
+	ring_cpu[idx++] = (2ULL << 56)  | (38ULL << 48) | 1ULL;                              /* MOVE32 r38, JOB_SIZE_Y=1 */
+	ring_cpu[idx++] = (2ULL << 56)  | (39ULL << 48) | 1ULL;                              /* MOVE32 r39, JOB_SIZE_Z=1 */
+	ring_cpu[idx++] = (4ULL << 56)  | (4ULL << 16) | 1ULL;                               /* RUN_COMPUTE inc=1, axis=X, ep_limit=4 */
+	ring_cpu[idx++] = (3ULL << 56)  | (0x8ULL << 16);                                    /* WAIT sb_mask=bit3 */
+	return idx;
+}
+
+/* C5 H2c: Mesa-style completion signal after the job's WAIT */
+static unsigned
+csf_emit_h2c_tail(volatile uint64_t *ring_cpu, unsigned idx, uint64_t sync_gpu_va)
+{
+	ring_cpu[idx++] = (28ULL << 56) | (2ULL << 32) | 3ULL;                               /* SET_STATE_IMM32 SB_SEL_DEFERRED=3 */
+	ring_cpu[idx++] = (1ULL << 56)  | (0ULL << 48) | sync_gpu_va;                        /* MOVE48 r0:r1, sync object */
+	ring_cpu[idx++] = (1ULL << 56)  | (2ULL << 48) | 1ULL;                               /* MOVE48 r2:r3, 1 */
+	ring_cpu[idx++] = 0x2500000200000000ULL;                                             /* C5 H2f: SYNC_ADD32 [r0:r1] += r2, scope System, defer-immediate; SYNC_ADD64 gave fatal 0x3349 in every form, libmali emits only SYNC_ADD32 */
+	return idx;
+}
+
+static void
+csf_c2_bind_queue(uint64_t *pgd, uint64_t pgd_pa, vm_offset_t glb_in_va, vm_offset_t glb_out_va)
+{
+	uint32_t fwlog_pre_ins = csf_dump_fwlog(pgd, "pre", 0U);
+	/* csg_reg[0] inside MCU_SHARED (immediately after section [8] 0x4000000..0x4010000) */
+	const uint64_t csg_reg_base = 0x4010000ULL;
+	const uint64_t susp_gpu_va  = csg_reg_base + 0x0000ULL; /* 7 pages: 0x4010000..0x4016fff */
+	const uint64_t protm_gpu_va = csg_reg_base + 0x7000ULL; /* 7 pages: 0x4017000..0x401dfff */
+	const uint64_t uin_gpu_va   = csg_reg_base + 0xe000ULL; /* 1 page:  0x401e000 (CS_USER_INPUT) */
+	const uint64_t uout_gpu_va  = csg_reg_base + 0xf000ULL; /* 1 page:  0x401f000 (CS_USER_OUTPUT) */
+	const uint64_t ring_gpu_va  = 0x8010000ULL;             /* 16 pages (64 KiB) */
+	const uint64_t scratch_gpu_va = 0x8020000ULL;           /* 1 page (C3/C4 scratch) */
+	const uint64_t c4_gpu_va    = 0x8021000ULL;             /* 1 page (C4 job 1 shader + descs, EXEC) */
+	const uint64_t c4_2_gpu_va  = 0x8022000ULL;             /* 1 page (C5 H1c job 2 shader + descs, EXEC) */
+	const uint64_t leaf_rw_sh   = 0x65bULL | (1ULL << 54); /* RW + WB + SH + NX */
+	const uint64_t leaf_rwx_sh  = 0x65bULL;                 /* RW + WB + SH + EXEC */
+	const uint64_t leaf_ring_nc = 0x4d7ULL | (1ULL << 54); /* RO + NC + SH + NX */
+
+	uint32_t pool_idx = 256U;
+	for (uint32_t i = 0; i < 7U; i++, pool_idx++) {
+		uint64_t pa = mali_pool_pa + (uint64_t)pool_idx * MALI_PAGE_SIZE;
+		if (!mali_mmu_map_page(pgd, susp_gpu_va + (uint64_t)i * MALI_PAGE_SIZE, pa, leaf_rw_sh)) {
+			hakios_say("mali: c2 map susp failed\n");
+			return;
+		}
+	}
+	uint32_t ring_pool_idx = pool_idx;
+	for (uint32_t i = 0; i < 16U; i++, pool_idx++) {
+		uint64_t pa = mali_pool_pa + (uint64_t)pool_idx * MALI_PAGE_SIZE;
+		if (!mali_mmu_map_page(pgd, ring_gpu_va + (uint64_t)i * MALI_PAGE_SIZE, pa, leaf_ring_nc)) {
+			hakios_say("mali: c2 map ring failed\n");
+			return;
+		}
+	}
+	uint64_t uin_pa = mali_pool_pa + (uint64_t)pool_idx++ * MALI_PAGE_SIZE;
+	uint64_t uout_pa = mali_pool_pa + (uint64_t)pool_idx++ * MALI_PAGE_SIZE;
+	uint64_t protm_zero_pa = mali_pool_pa + (uint64_t)pool_idx++ * MALI_PAGE_SIZE;
+	uint32_t scratch_pool_idx = pool_idx++;
+	uint64_t scratch_pa = mali_pool_pa + (uint64_t)scratch_pool_idx * MALI_PAGE_SIZE;
+	uint32_t c4_pool_idx = pool_idx++;
+	uint64_t c4_pa = mali_pool_pa + (uint64_t)c4_pool_idx * MALI_PAGE_SIZE;
+	uint32_t c4_2_pool_idx = pool_idx++;
+	uint64_t c4_2_pa = mali_pool_pa + (uint64_t)c4_2_pool_idx * MALI_PAGE_SIZE;
+	for (uint32_t i = 0; i < 7U; i++) {
+		if (!mali_mmu_map_page(pgd, protm_gpu_va + (uint64_t)i * MALI_PAGE_SIZE, protm_zero_pa, leaf_rw_sh)) {
+			hakios_say("mali: c2 map protm failed\n");
+			return;
+		}
+	}
+	if (!mali_mmu_map_page(pgd, uin_gpu_va, uin_pa, leaf_rw_sh) ||
+	    !mali_mmu_map_page(pgd, uout_gpu_va, uout_pa, leaf_rw_sh) ||
+	    !mali_mmu_map_page(pgd, scratch_gpu_va, scratch_pa, leaf_rw_sh) ||
+	    !mali_mmu_map_page(pgd, c4_gpu_va, c4_pa, leaf_rwx_sh) ||
+	    !mali_mmu_map_page(pgd, c4_2_gpu_va, c4_2_pa, leaf_rwx_sh)) {
+		hakios_say("mali: c2 map user io/scratch/c4 failed\n");
+		return;
+	}
+
+	/* Flush live AS0 per r49 for [0x4010000,+64KiB) and [0x8000000,+256KiB) */
+	const uint64_t lock_ranges[2] = { 0x4010000ULL | 16ULL, 0x8000000ULL | 18ULL };
+	for (unsigned r = 0; r < 2U; r++) {
+		if (!wait_mask_clear(mali_base + MALI_AS_STATUS, 1U, 1000)) {
+			dump_error_state("c2_as_pre");
+			return;
+		}
+		wr64(mali_base + MALI_AS_LOCKADDR_LO, lock_ranges[r]);
+		__asm__ volatile("dsb sy; isb" ::: "memory");
+		wr(mali_base + MALI_AS_COMMAND, 2U); /* LOCK */
+		if (!wait_mask_clear(mali_base + MALI_AS_STATUS, 1U, 10000)) {
+			dump_error_state("c2_as_lock");
+			return;
+		}
+		wr(mali_base + MALI_AS_COMMAND, 5U); /* FLUSH_MEM */
+		if (!wait_mask_clear(mali_base + MALI_AS_STATUS, 1U, 10000)) {
+			dump_error_state("c2_as_flush_mem");
+			return;
+		}
+		wr(mali_base + MALI_AS_COMMAND, 3U); /* UNLOCK */
+		if (!wait_mask_clear(mali_base + MALI_AS_STATUS, 1U, 10000)) {
+			dump_error_state("c2_as_unlock");
+			return;
+		}
+	}
+	wr(mali_base + MALI_MMU_IRQ_CLEAR, 0xffffffffU);
+	__asm__ volatile("dsb sy; isb" ::: "memory");
+
+	/* Group 0 / CS 0 VAs from Stage C1 discovery */
+	const uint64_t csg_in_va  = 0x4003000ULL;
+	const uint64_t csg_out_va = 0x4007000ULL;
+	const uint64_t cs_in_va   = 0x4003400ULL;
+	const uint64_t cs_out_va  = 0x4007200ULL;
+	uint32_t core_mask = rd(mali_base + MALI_SHADER_PRESENT_LO);
+
+	/* 1. Program CS[0] input (per r49 program_cs) */
+	csf_write_gpu_u32(pgd, cs_in_va + 0x10U, (uint32_t)ring_gpu_va);         /* CS_BASE_LO */
+	csf_write_gpu_u32(pgd, cs_in_va + 0x14U, (uint32_t)(ring_gpu_va >> 32)); /* CS_BASE_HI */
+	csf_write_gpu_u32(pgd, cs_in_va + 0x18U, 0x10000U);                      /* CS_SIZE (64 KiB) */
+	csf_write_gpu_u32(pgd, cs_in_va + 0x30U, (uint32_t)uin_gpu_va);          /* CS_USER_INPUT_LO */
+	csf_write_gpu_u32(pgd, cs_in_va + 0x34U, (uint32_t)(uin_gpu_va >> 32));  /* CS_USER_INPUT_HI */
+	csf_write_gpu_u32(pgd, cs_in_va + 0x38U, (uint32_t)uout_gpu_va);         /* CS_USER_OUTPUT_LO */
+	csf_write_gpu_u32(pgd, cs_in_va + 0x3cU, (uint32_t)(uout_gpu_va >> 32)); /* CS_USER_OUTPUT_HI */
+	csf_write_gpu_u32(pgd, cs_in_va + 0x04U, (1U << 8) | 0U);                /* CS_CONFIG: user_db=1, prio=0 */
+	csf_write_gpu_u32(pgd, cs_in_va + 0x40U, 0U);
+	csf_write_gpu_u32(pgd, cs_in_va + 0x44U, 0U);
+	csf_write_gpu_u32(pgd, cs_in_va + 0x48U, 0U);
+	csf_write_gpu_u32(pgd, cs_in_va + 0x4cU, 0U);
+	csf_write_gpu_u32(pgd, cs_in_va + 0x50U, 0U);
+	csf_write_gpu_u32(pgd, cs_in_va + 0x54U, 0U);
+	csf_write_gpu_u32(pgd, cs_in_va + 0x0cU, 0xffffffffU);                   /* CS_ACK_IRQ_MASK */
+
+	bool ok = true;
+	uint32_t cs_ack0 = csf_read_gpu_u32(pgd, cs_out_va + 0x00U, &ok);
+	uint32_t cs_req = (cs_ack0 & 0x80000000U) | 0x1500U | 1U;                /* START + IDLE_ENABLE */
+	csf_write_gpu_u32(pgd, cs_in_va + 0x00U, cs_req);                        /* CS_REQ */
+
+	/* Ring CS[0] kernel doorbell via CSG_DB_REQ (toggle bit 0 vs CSG_DB_ACK) */
+	uint32_t csg_db_ack0 = csf_read_gpu_u32(pgd, csg_out_va + 0x08U, &ok);
+	csf_write_gpu_u32(pgd, csg_in_va + 0x08U, csg_db_ack0 ^ 1U);           /* CSG_DB_REQ */
+
+	/* 2. Program CSG[0] input (per r49 program_csg_slot) */
+	csf_write_gpu_u32(pgd, csg_in_va + 0x20U, core_mask);                    /* CSG_ALLOW_COMPUTE_LO */
+	csf_write_gpu_u32(pgd, csg_in_va + 0x24U, 0U);                           /* CSG_ALLOW_COMPUTE_HI */
+	csf_write_gpu_u32(pgd, csg_in_va + 0x28U, core_mask);                    /* CSG_ALLOW_FRAGMENT_LO */
+	csf_write_gpu_u32(pgd, csg_in_va + 0x2cU, 0U);                           /* CSG_ALLOW_FRAGMENT_HI */
+	csf_write_gpu_u32(pgd, csg_in_va + 0x30U, 1U);                           /* CSG_ALLOW_OTHER (tiler) */
+	csf_write_gpu_u32(pgd, csg_in_va + 0x34U, 0x00010101U);                  /* CSG_EP_REQ: comp=1, frag=1, tiler=1 */
+	csf_write_gpu_u32(pgd, csg_in_va + 0x54U, 1U);                           /* CSG_UID (non-zero per r49) */
+	csf_write_gpu_u32(pgd, csg_in_va + 0x50U, 0U);                           /* CSG_CONFIG: AS0 */
+	csf_write_gpu_u32(pgd, csg_in_va + 0x40U, (uint32_t)susp_gpu_va);        /* CSG_SUSPEND_BUF_LO */
+	csf_write_gpu_u32(pgd, csg_in_va + 0x44U, (uint32_t)(susp_gpu_va >> 32));
+	csf_write_gpu_u32(pgd, csg_in_va + 0x48U, (uint32_t)protm_gpu_va);       /* CSG_PROTM_SUSPEND_BUF_LO */
+	csf_write_gpu_u32(pgd, csg_in_va + 0x4cU, (uint32_t)(protm_gpu_va >> 32));
+	csf_write_gpu_u32(pgd, csg_in_va + 0x04U, 0xffffffffU);                  /* CSG_ACK_IRQ_MASK */
+
+	uint32_t csg_ack0 = csf_read_gpu_u32(pgd, csg_out_va + 0x00U, &ok);
+	uint32_t csg_req = ((csg_ack0 & 0x10U) ^ 0x10U) | 1U;                    /* toggle EP_CFG (bit 4) + STATE=START (1) */
+	csf_write_gpu_u32(pgd, csg_in_va + 0x00U, csg_req);                      /* CSG_REQ */
+
+	/* 3. Ring CSG slot 0 doorbell via GLB_DB_REQ (GLB input + 0x08) + DB0 */
+	volatile uint32_t *glb_in = (volatile uint32_t *)glb_in_va;
+	const volatile uint32_t *glb_out = (const volatile uint32_t *)glb_out_va;
+	uint32_t glb_db_ack0 = glb_out[0x08U / 4U];
+	hakios_say("mali: c2 pre-db GLB_DB_ACK=%#x CSG_IN:", glb_db_ack0);
+	for (uint32_t off = 0; off <= 0x64U; off += 4U) {
+		if (off == 0x00U || off == 0x04U || off == 0x08U || (off >= 0x20U && off <= 0x64U)) {
+			hakios_say(" %02x=%#x", off, csf_read_gpu_u32(pgd, csg_in_va + off, &ok));
+		}
+	}
+	hakios_say("\n");
+	hakios_say("mali: c2 pre-db CS_IN:");
+	for (uint32_t off = 0; off <= 0x50U; off += 4U) {
+		hakios_say(" %02x=%#x", off, csf_read_gpu_u32(pgd, cs_in_va + off, &ok));
+	}
+	hakios_say("\n");
+
+	glb_in[0x08U / 4U] = glb_db_ack0 ^ 1U;                                   /* GLB_DB_REQ slot 0 */
+	__asm__ volatile("dsb sy; isb" ::: "memory");
+	wr(mali_base + MALI_CSF_KERNEL_DB0, 1U);
+
+	/* 4. Wait for CSG_ACK & CS_ACK (100ms budget) */
+	uint32_t csg_ack = 0, cs_ack = 0;
+	bool c2_ok = false;
+	for (unsigned i = 0; i < 10000; i++) {
+		csg_ack = csf_read_gpu_u32(pgd, csg_out_va + 0x00U, &ok);
+		cs_ack = csf_read_gpu_u32(pgd, cs_out_va + 0x00U, &ok);
+		if ((csg_ack & 0x17U) == (csg_req & 0x17U) && (cs_ack & 0x7U) == 1U) {
+			c2_ok = true;
+			break;
+		}
+		sleep_us(10);
+	}
+	uint32_t glb_db_ack1 = glb_out[0x08U / 4U];
+	hakios_say("mali: c2 post-db GLB_DB_ACK=%#x CSG_OUT(00=%#x 08=%#x 0c=%#x 10=%#x 14=%#x 1c=%#x) CS_OUT(00=%#x 40=%#x 44=%#x 48=%#x)\n",
+	    glb_db_ack1,
+	    csf_read_gpu_u32(pgd, csg_out_va + 0x00U, &ok),
+	    csf_read_gpu_u32(pgd, csg_out_va + 0x08U, &ok),
+	    csf_read_gpu_u32(pgd, csg_out_va + 0x0cU, &ok),
+	    csf_read_gpu_u32(pgd, csg_out_va + 0x10U, &ok),
+	    csf_read_gpu_u32(pgd, csg_out_va + 0x14U, &ok),
+	    csf_read_gpu_u32(pgd, csg_out_va + 0x1cU, &ok),
+	    csf_read_gpu_u32(pgd, cs_out_va + 0x00U, &ok),
+	    csf_read_gpu_u32(pgd, cs_out_va + 0x40U, &ok),
+	    csf_read_gpu_u32(pgd, cs_out_va + 0x44U, &ok),
+	    csf_read_gpu_u32(pgd, cs_out_va + 0x48U, &ok));
+
+	uint32_t cs_fault = csf_read_gpu_u32(pgd, cs_out_va + 0x80U, &ok);
+	uint32_t cs_fatal = csf_read_gpu_u32(pgd, cs_out_va + 0x84U, &ok);
+	uint32_t ep_cur = csf_read_gpu_u32(pgd, csg_out_va + 0x10U, &ok);
+	uint32_t ep_req = csf_read_gpu_u32(pgd, csg_out_va + 0x14U, &ok);
+	uint32_t as0_fault = rd(mali_base + MALI_AS_FAULTSTATUS);
+	uint64_t as0_faddr = ((uint64_t)rd(mali_base + MALI_AS_FAULTADDR_HI) << 32) |
+	    rd(mali_base + MALI_AS_FAULTADDR_LO);
+	sleep_us(2000);
+	uint32_t as0_fault2 = rd(mali_base + MALI_AS_FAULTSTATUS);
+	uint64_t as0_faddr2 = ((uint64_t)rd(mali_base + MALI_AS_FAULTADDR_HI) << 32) |
+	    rd(mali_base + MALI_AS_FAULTADDR_LO);
+	const char *region = "none";
+	if (as0_fault != 0U) {
+		if (as0_faddr >= susp_gpu_va && as0_faddr < susp_gpu_va + 7ULL * MALI_PAGE_SIZE) {
+			region = "suspend";
+		} else if (as0_faddr >= protm_gpu_va && as0_faddr < protm_gpu_va + 7ULL * MALI_PAGE_SIZE) {
+			region = "protm-susp";
+		} else if (as0_faddr >= ring_gpu_va && as0_faddr < ring_gpu_va + 16ULL * MALI_PAGE_SIZE) {
+			region = "ring";
+		} else if (as0_faddr >= uin_gpu_va && as0_faddr < uin_gpu_va + MALI_PAGE_SIZE) {
+			region = "user-in";
+		} else if (as0_faddr >= uout_gpu_va && as0_faddr < uout_gpu_va + MALI_PAGE_SIZE) {
+			region = "user-out";
+		} else {
+			region = "other";
+		}
+	}
+	hakios_say("mali: c2 bind ok=%u CSG_REQ=%#x CSG_ACK=%#x CS_REQ=%#x CS_ACK=%#x ep=(%#x/%#x) fault=%#x fatal=%#x\n",
+	    c2_ok ? 1U : 0U, csg_req, csg_ack, cs_req, cs_ack, ep_cur, ep_req, cs_fault, cs_fatal);
+	hakios_say("mali: c2 status MCU_STATUS=%u GLB_FATAL_STATUS=%#x SHADER_READY=%#x TILER_READY=%#x gpu_fault=%#x as0_fault=(%#x->%#x) faddr=(%#llx->%#llx)(%s)\n",
+	    rd(mali_base + MALI_MCU_STATUS), glb_out[0x10U / 4U],
+	    rd(mali_base + MALI_SHADER_READY_LO), rd(mali_base + MALI_TILER_READY_LO),
+	    rd(mali_base + MALI_GPU_FAULTSTATUS), as0_fault, as0_fault2, as0_faddr, as0_faddr2, region);
+
+	if (!c2_ok) {
+		return;
+	}
+
+	/* Stage C4 v14: skip C3, run C4 as FIRST submit at offset 0x00 on fresh NC ring page */
+	volatile uint64_t *ring_cpu = (volatile uint64_t *)(mali_pool_va + (uint64_t)ring_pool_idx * MALI_PAGE_SIZE);
+	volatile uint64_t *scratch_cpu = (volatile uint64_t *)(mali_pool_va + (uint64_t)scratch_pool_idx * MALI_PAGE_SIZE);
+	scratch_cpu[0] = 0ULL;
+
+	/* Stage C4 v8: readback CSG_IN + CS_IN after bind, then C4 compute + fwlog */
+	hakios_say("mali: c4 rb CSG_IN:");
+	for (uint32_t off = 0; off <= 0x64U; off += 4U) {
+		if (off == 0x00U || off == 0x04U || off == 0x08U || (off >= 0x20U && off <= 0x64U)) {
+			hakios_say(" %02x=%#x", off, csf_read_gpu_u32(pgd, csg_in_va + off, &ok));
+		}
+	}
+	hakios_say("\n");
+	hakios_say("mali: c4 rb CS_IN:");
+	for (uint32_t off = 0; off <= 0x54U; off += 4U) {
+		hakios_say(" %02x=%#x", off, csf_read_gpu_u32(pgd, cs_in_va + off, &ok));
+	}
+	hakios_say("\n");
+
+	/* Stage C4: minimal Valhall compute shader (STORE.i64 @r0:r1 <- r2:r3) */
+	volatile uint8_t *c4_cpu = (volatile uint8_t *)(mali_pool_va + (uint64_t)c4_pool_idx * MALI_PAGE_SIZE);
+	const uint64_t c4_out_gpu_va = scratch_gpu_va + 0x100ULL;
+	const uint64_t c4_sync_gpu_va = scratch_gpu_va + 0x108ULL;
+	const uint64_t c4_magic = 0x1337beefdeadc0deULL;
+	csf_setup_shader_page(c4_cpu, c4_gpu_va, c4_out_gpu_va, c4_magic);
+	scratch_cpu[0x100U / 8U] = 0ULL;
+	scratch_cpu[0x108U / 8U] = 0ULL;
+	scratch_cpu[0x110U / 8U] = 0ULL;
+	mali_flush_range((const void *)scratch_cpu, MALI_PAGE_SIZE);
+
+	/* Write 17 CS instructions at ring_cpu[0..16] (offset 0x00..0x88; v16 base) */
+	unsigned idx = csf_emit_compute_job(ring_cpu, 0U, c4_gpu_va, 0x180U);
+	idx = csf_emit_h2c_tail(ring_cpu, idx, c4_sync_gpu_va);
+	const uint32_t c4_insert = idx * 8U; /* (17 + 4) * 8 = 0xA8 */
+	for (unsigned ri = 17U; ri < idx; ri++) {
+		hakios_say("mali: c5 h2c ring +%02x: %016llx\n", ri * 8U, ring_cpu[ri]);
+	}
+	mali_flush_range((const void *)ring_cpu, MALI_PAGE_SIZE);
+	__asm__ volatile("dsb sy; isb" ::: "memory");
+
+	csf_write_gpu_u32(pgd, uin_gpu_va + 0x00U, c4_insert);
+	csf_write_gpu_u32(pgd, uin_gpu_va + 0x04U, 0U);
+	__asm__ volatile("dsb sy; isb" ::: "memory");
+	uint32_t csg_dback0 = csf_read_gpu_u32(pgd, csg_out_va + 0x08U, &ok);
+	csf_write_gpu_u32(pgd, csg_in_va + 0x08U, csg_dback0 ^ 1U);
+	glb_in[0x08U / 4U] = glb_out[0x08U / 4U] ^ 1U;
+	__asm__ volatile("dsb sy; isb" ::: "memory");
+	wr(mali_base + MALI_CSF_KERNEL_DB0, 1U);
+
+	uint64_t c4_extract = 0;
+	uint32_t c4_shader_seen = 0;
+	uint64_t c4_deadline = now_us() + 2000000ULL;
+	for (unsigned i = 0; i < 1000U && now_us() < c4_deadline; i++) {
+		uint32_t sr = rd(mali_base + MALI_SHADER_READY_LO);
+		if (sr != 0U) {
+			c4_shader_seen |= sr;
+		}
+		c4_extract = ((uint64_t)csf_read_gpu_u32(pgd, uout_gpu_va + 0x04U, &ok) << 32) |
+		    csf_read_gpu_u32(pgd, uout_gpu_va + 0x00U, &ok);
+		if (c4_extract == (uint64_t)c4_insert) {
+			break;
+		}
+		sleep_us(2000);
+	}
+
+	if (c4_extract != (uint64_t)c4_insert) {
+		/* Trigger CSG_STATUS_UPDATE (bit 5 = 0x20) so FW populates cs_out.status_* and csg_out */
+		uint32_t su_req = csf_read_gpu_u32(pgd, csg_in_va + 0x00U, &ok) ^ 0x20U;
+		csf_write_gpu_u32(pgd, csg_in_va + 0x00U, su_req);
+		glb_in[0x08U / 4U] = glb_out[0x08U / 4U] ^ 1U;
+		__asm__ volatile("dsb sy; isb" ::: "memory");
+		wr(mali_base + MALI_CSF_KERNEL_DB0, 1U);
+		for (unsigned i = 0; i < 5000; i++) {
+			uint32_t su_ack = csf_read_gpu_u32(pgd, csg_out_va + 0x00U, &ok);
+			if ((su_ack & 0x20U) == (su_req & 0x20U)) {
+				break;
+			}
+			sleep_us(10);
+		}
+	}
+
+	/* C5 H2c: deferred SYNC_ADD64 may land after extract advances; bounded poll */
+	uint64_t c4_sync_val = 0;
+	unsigned h2c_iters = 0;
+	{
+		uint64_t h2c_deadline = now_us() + 20000ULL;
+		for (; h2c_iters < 100U && now_us() < h2c_deadline; h2c_iters++) {
+			mali_flush_range((const void *)scratch_cpu, MALI_PAGE_SIZE);
+			__asm__ volatile("dsb sy; isb" ::: "memory");
+			c4_sync_val = scratch_cpu[0x108U / 8U];
+			if (c4_sync_val != 0ULL) {
+				break;
+			}
+			sleep_us(200);
+		}
+	}
+	mali_flush_range((const void *)scratch_cpu, MALI_PAGE_SIZE);
+	__asm__ volatile("dsb sy; isb" ::: "memory");
+	uint64_t c4_out_val = scratch_cpu[0x100U / 8U];
+	uint32_t c4_cs_fault = csf_read_gpu_u32(pgd, cs_out_va + 0x80U, &ok);
+	uint32_t c4_cs_fatal = csf_read_gpu_u32(pgd, cs_out_va + 0x84U, &ok);
+	uint64_t c4_cmd_ptr = ((uint64_t)csf_read_gpu_u32(pgd, cs_out_va + 0x44U, &ok) << 32) |
+	    csf_read_gpu_u32(pgd, cs_out_va + 0x40U, &ok);
+	uint32_t c4_st_wait = csf_read_gpu_u32(pgd, cs_out_va + 0x48U, &ok);
+	uint32_t c4_st_res  = csf_read_gpu_u32(pgd, cs_out_va + 0x4cU, &ok);
+	uint32_t c4_st_sb   = csf_read_gpu_u32(pgd, cs_out_va + 0x58U, &ok);
+	uint32_t c4_st_blk  = csf_read_gpu_u32(pgd, cs_out_va + 0x5cU, &ok);
+	uint32_t c4_as0_fault = rd(mali_base + MALI_AS_FAULTSTATUS);
+	uint64_t c4_as0_faddr = ((uint64_t)rd(mali_base + MALI_AS_FAULTADDR_HI) << 32) |
+	    rd(mali_base + MALI_AS_FAULTADDR_LO);
+	hakios_say("mali: c4 csg_out 00=%#x 04=%#x 08=%#x 0c=%#x 10=%#x 14=%#x 18=%#x 1c=%#x 20=%#x 24=%#x\n",
+	    csf_read_gpu_u32(pgd, csg_out_va + 0x00U, &ok),
+	    csf_read_gpu_u32(pgd, csg_out_va + 0x04U, &ok),
+	    csf_read_gpu_u32(pgd, csg_out_va + 0x08U, &ok),
+	    csf_read_gpu_u32(pgd, csg_out_va + 0x0cU, &ok),
+	    csf_read_gpu_u32(pgd, csg_out_va + 0x10U, &ok),
+	    csf_read_gpu_u32(pgd, csg_out_va + 0x14U, &ok),
+	    csf_read_gpu_u32(pgd, csg_out_va + 0x18U, &ok),
+	    csf_read_gpu_u32(pgd, csg_out_va + 0x1cU, &ok),
+	    csf_read_gpu_u32(pgd, csg_out_va + 0x20U, &ok),
+	    csf_read_gpu_u32(pgd, csg_out_va + 0x24U, &ok));
+	hakios_say("mali: c4 glb_out 00=%#x 04=%#x 08=%#x 0c=%#x 10=%#x 14=%#x 18=%#x 1c=%#x 20=%#x 24=%#x 28=%#x 2c=%#x\n",
+	    glb_out[0x00U / 4U], glb_out[0x04U / 4U], glb_out[0x08U / 4U], glb_out[0x0cU / 4U],
+	    glb_out[0x10U / 4U], glb_out[0x14U / 4U], glb_out[0x18U / 4U], glb_out[0x1cU / 4U],
+	    glb_out[0x20U / 4U], glb_out[0x24U / 4U], glb_out[0x28U / 4U], glb_out[0x2cU / 4U]);
+	hakios_say("mali: c4 pwr L2_RDY=%#x TILER_RDY=%#x SH_RDY=%#x SH_TRANS=%#x SH_ACTIVE=%#x\n",
+	    rd(mali_base + 0x0160U), rd(mali_base + MALI_TILER_READY_LO),
+	    rd(mali_base + MALI_SHADER_READY_LO), rd(mali_base + 0x01c0U), rd(mali_base + 0x0200U));
+	hakios_say("mali: c4 cs_out cmd=%#llx wait=%#x req_res=%#x sb=%#x blocked=%u\n",
+	    c4_cmd_ptr, c4_st_wait, c4_st_res, c4_st_sb, c4_st_blk);
+	hakios_say("mali: c4 ok=%u insert=%#x extract=%#llx out=%#llx sync=%#llx SHADER_READY=(seen=%#x now=%#x) fault=%#x fatal=%#x MCU_STATUS=%u as0_fault=%#x faddr=%#llx\n",
+	    (c4_extract == (uint64_t)c4_insert && c4_out_val == c4_magic && c4_shader_seen != 0U) ? 1U : 0U,
+	    c4_insert, c4_extract, c4_out_val, c4_sync_val,
+	    c4_shader_seen, rd(mali_base + MALI_SHADER_READY_LO),
+	    c4_cs_fault, c4_cs_fatal, rd(mali_base + MALI_MCU_STATUS),
+	    c4_as0_fault, c4_as0_faddr);
+	hakios_say("mali: c5 h2c fatal_info=%#x:%#x fault_info=%#x:%#x\n",
+	    csf_read_gpu_u32(pgd, cs_out_va + 0x94U, &ok), csf_read_gpu_u32(pgd, cs_out_va + 0x90U, &ok),   /* CS_FATAL_INFO */
+	    csf_read_gpu_u32(pgd, cs_out_va + 0x8cU, &ok), csf_read_gpu_u32(pgd, cs_out_va + 0x88U, &ok));  /* CS_FAULT_INFO */
+	hakios_say("mali: c5 h2c ok=%u sync=%#llx iters=%u insert=%#x extract=%#llx out=%#llx fault=%#x fatal=%#x\n",
+	    (c4_sync_val == 1ULL && c4_extract == (uint64_t)c4_insert && c4_out_val == c4_magic &&
+	    c4_cs_fault == 0U && c4_cs_fatal == 0U) ? 1U : 0U,
+	    c4_sync_val, h2c_iters, c4_insert, c4_extract, c4_out_val, c4_cs_fault, c4_cs_fatal);
+	(void)csf_dump_fwlog(pgd, "post", fwlog_pre_ins);
+
+	uint32_t tl_ins = csf_read_gpu_u32(pgd, CSF_TL_PTRS_VA, &ok);
+	uint32_t tl_ext = csf_read_gpu_u32(pgd, CSF_TL_PTRS_VA + 0x40ULL, &ok);
+	hakios_say("mali: timeline ins=%#x ext=%#x desc=(%#x %#x %#x %#x en=%#x)\n",
+	    tl_ins, tl_ext,
+	    csf_read_gpu_u32(pgd, 0x41006cULL, &ok),
+	    csf_read_gpu_u32(pgd, 0x410070ULL, &ok),
+	    csf_read_gpu_u32(pgd, 0x410074ULL, &ok),
+	    csf_read_gpu_u32(pgd, 0x410078ULL, &ok),
+	    csf_read_gpu_u32(pgd, 0x411610ULL, &ok));
+	uint32_t tl_dump = tl_ins;
+	if (tl_dump > 256U) {
+		tl_dump = 256U;
+	}
+	for (uint32_t off = 0; off < tl_dump; off += 16U) {
+		uint32_t w0 = csf_read_gpu_u32(pgd, CSF_TL_DATA_VA + off + 0U, &ok);
+		uint32_t w1 = csf_read_gpu_u32(pgd, CSF_TL_DATA_VA + off + 4U, &ok);
+		uint32_t w2 = csf_read_gpu_u32(pgd, CSF_TL_DATA_VA + off + 8U, &ok);
+		uint32_t w3 = csf_read_gpu_u32(pgd, CSF_TL_DATA_VA + off + 12U, &ok);
+		char ascii[17];
+		uint32_t ws[4] = { w0, w1, w2, w3 };
+		for (unsigned wi = 0; wi < 4U; wi++) {
+			for (unsigned bi = 0; bi < 4U; bi++) {
+				uint8_t ch = (uint8_t)((ws[wi] >> (bi * 8U)) & 0xffU);
+				ascii[wi * 4U + bi] = (ch >= 0x20U && ch <= 0x7eU) ? (char)ch : '.';
+			}
+		}
+		ascii[16] = '\0';
+		hakios_say("mali: timeline +%03x: %08x %08x %08x %08x | %s\n",
+		    off, w0, w1, w2, w3, ascii);
+	}
+
+	if (c4_extract != (uint64_t)c4_insert) {
+		const volatile uint32_t *susp_cpu = (const volatile uint32_t *)(mali_pool_va + 256U * MALI_PAGE_SIZE);
+		const uint32_t susp_total_words = 7U * (MALI_PAGE_SIZE / 4U);
+		hakios_say("mali: c4 stall -> phase1 susp_pre\n");
+		v12_dump_susp_buf("h1c p1", susp_cpu, susp_total_words, false);
+		(void)v11_phase2_suspend(pgd, csg_in_va, csg_out_va, cs_out_va, glb_in, glb_out);
+		hakios_say("mali: c4 stall -> phase3 susp_post\n");
+		v12_dump_susp_buf("h1c p3", susp_cpu, susp_total_words, true);
+		return;
+	}
+
+	/* C5 H1c: Job 2 on same CS0/ring using fresh descriptor page c4_2_gpu_va (0x8022000) */
+	volatile uint8_t *c4_2_cpu = (volatile uint8_t *)(mali_pool_va + (uint64_t)c4_2_pool_idx * MALI_PAGE_SIZE);
+	const uint64_t c4_2_out_gpu_va = scratch_gpu_va + 0x110ULL;
+	const uint64_t c4_2_magic = 0xcafebabe12345678ULL;
+	csf_setup_shader_page(c4_2_cpu, c4_2_gpu_va, c4_2_out_gpu_va, c4_2_magic);
+
+	/* Zero BOTH out @0x8020100 and out2 @0x8020110, flush cacheline, and verify readback == 0 */
+	scratch_cpu[0x100U / 8U] = 0ULL;
+	scratch_cpu[0x110U / 8U] = 0ULL;
+	mali_flush_range((const void *)scratch_cpu, MALI_PAGE_SIZE);
+	__asm__ volatile("dsb sy; isb" ::: "memory");
+	uint64_t h1c_rb1 = scratch_cpu[0x100U / 8U];
+	uint64_t h1c_rb2 = scratch_cpu[0x110U / 8U];
+	hakios_say("mali: c5 h1c pre-kick zero readback out=%#llx out2=%#llx\n", h1c_rb1, h1c_rb2);
+
+  /* C5 H1h: rewrite job 1 FAU magic (replay vs stale-line discriminator) */
+  csf_setup_shader_page(c4_cpu, c4_gpu_va, c4_out_gpu_va, 0x1111111122222222ULL);
+  hakios_say("mali: c5 h1h fau1 magic -> 0x1111111122222222\n");
+	/* C5 H1e: suspend/resume between jobs (flush CP prefetch) */
+	(void)v11_phase2_suspend(pgd, csg_in_va, csg_out_va, cs_out_va, glb_in, glb_out);
+#if 0 /* C5 H1n: H1m/H1l disabled (H1l writes CSG STATE=START) */
+  /* C5 H1m: halt CSG slot to IDLE before reprogram (kbase evict) */
+  {
+    uint32_t h1m_v = csf_read_gpu_u32(pgd, csg_in_va + 0x00U, &ok);
+    uint32_t h1m_ack = 0;
+    int h1m_i;
+    uint64_t h1m_deadline;
+    csf_write_gpu_u32(pgd, csg_in_va + 0x00U, h1m_v & ~0x7U);
+    wr(mali_base + 0x80000U, 0x02010000U);
+    __asm__ volatile("dsb sy; isb" ::: "memory");
+    h1m_deadline = now_us() + 50000ULL;
+    for (h1m_i = 0; h1m_i < 200 && now_us() < h1m_deadline; h1m_i++) {
+      h1m_ack = csf_read_gpu_u32(pgd, csg_out_va + 0x00U, &ok);
+      if ((h1m_ack & 0x7U) == 0U) break;
+      sleep_us(100);
+    }
+    hakios_say("mali: c5 h1m halt ack=%#x iters=%d\n", h1m_ack, h1m_i);
+  }
+  /* C5 H1l: kbase-faithful restore: program_cs + program_csg tail */
+  {
+    uint32_t h1l_v;
+    csf_write_gpu_u32(pgd, cs_in_va + 0x10U, (uint32_t)ring_gpu_va);
+    csf_write_gpu_u32(pgd, cs_in_va + 0x14U, (uint32_t)(ring_gpu_va >> 32));
+    csf_write_gpu_u32(pgd, cs_in_va + 0x18U, 0x10000U);
+    csf_write_gpu_u32(pgd, cs_in_va + 0x30U, (uint32_t)uin_gpu_va);
+    csf_write_gpu_u32(pgd, cs_in_va + 0x34U, (uint32_t)(uin_gpu_va >> 32));
+    csf_write_gpu_u32(pgd, cs_in_va + 0x38U, (uint32_t)uout_gpu_va);
+    csf_write_gpu_u32(pgd, cs_in_va + 0x3cU, (uint32_t)(uout_gpu_va >> 32));
+    csf_write_gpu_u32(pgd, cs_in_va + 0x04U, (1U << 8) | 0U);
+    csf_write_gpu_u32(pgd, cs_in_va + 0x40U, 0U);
+    csf_write_gpu_u32(pgd, cs_in_va + 0x44U, 0U);
+    csf_write_gpu_u32(pgd, cs_in_va + 0x48U, 0U);
+    csf_write_gpu_u32(pgd, cs_in_va + 0x4cU, 0U);
+    csf_write_gpu_u32(pgd, cs_in_va + 0x50U, 0U);
+    csf_write_gpu_u32(pgd, cs_in_va + 0x54U, 0U);
+    csf_write_gpu_u32(pgd, cs_in_va + 0x0cU, 0xffffffffU);
+    h1l_v = csf_read_gpu_u32(pgd, cs_in_va + 0x00U, &ok);
+    csf_write_gpu_u32(pgd, cs_in_va + 0x00U, h1l_v | 0x1500U);
+    wr(mali_base + 0x80000U, 0x03010000U);
+    h1l_v = csf_read_gpu_u32(pgd, cs_in_va + 0x00U, &ok);
+    csf_write_gpu_u32(pgd, cs_in_va + 0x00U, (h1l_v & ~0x7U) | 1U);
+    csf_write_gpu_u32(pgd, csg_in_va + 0x20U, core_mask);
+    csf_write_gpu_u32(pgd, csg_in_va + 0x24U, 0U);
+    csf_write_gpu_u32(pgd, csg_in_va + 0x28U, core_mask);
+    csf_write_gpu_u32(pgd, csg_in_va + 0x2cU, 0U);
+    csf_write_gpu_u32(pgd, csg_in_va + 0x30U, 1U);
+    csf_write_gpu_u32(pgd, csg_in_va + 0x34U, 0x00010101U);
+    csf_write_gpu_u32(pgd, csg_in_va + 0x54U, 1U);
+    csf_write_gpu_u32(pgd, csg_in_va + 0x50U, 0U);
+    csf_write_gpu_u32(pgd, csg_in_va + 0x40U, (uint32_t)susp_gpu_va);
+    csf_write_gpu_u32(pgd, csg_in_va + 0x44U, (uint32_t)(susp_gpu_va >> 32));
+    csf_write_gpu_u32(pgd, csg_in_va + 0x48U, (uint32_t)protm_gpu_va);
+    csf_write_gpu_u32(pgd, csg_in_va + 0x4cU, (uint32_t)(protm_gpu_va >> 32));
+    csf_write_gpu_u32(pgd, csg_in_va + 0x04U, 0xffffffffU);
+    wr(mali_base + 0x80000U, 0x02020000U);
+    h1l_v = csf_read_gpu_u32(pgd, csg_in_va + 0x00U, &ok);
+    csf_write_gpu_u32(pgd, csg_in_va + 0x00U, h1l_v ^ 0x10U);
+    wr(mali_base + 0x80000U, 0x02010000U);
+    h1l_v = csf_read_gpu_u32(pgd, csg_in_va + 0x00U, &ok);
+    csf_write_gpu_u32(pgd, csg_in_va + 0x00U, (h1l_v & ~0x7U) | 1U);
+    __asm__ volatile("dsb sy; isb" ::: "memory");
+    hakios_say("mali: c5 h1l kbase restore done\n");
+  }
+#endif
+  v12_dump_susp_buf("h1i mid", (const volatile uint32_t *)(mali_pool_va + 256U * MALI_PAGE_SIZE), 7U * (MALI_PAGE_SIZE / 4U), true);
+	v11_phase4_resume(pgd, csg_in_va, csg_out_va, uout_gpu_va, glb_in, glb_out, c4_insert);
+#if 0 /* C5 H1n: H1j disabled (writes CS_REQ START after resume) */
+  /* C5 H1j: re-program CS0 after resume (kbase restore handshake) */
+  {
+	csf_write_gpu_u32(pgd, cs_in_va + 0x10U, (uint32_t)ring_gpu_va);         /* CS_BASE_LO */
+	csf_write_gpu_u32(pgd, cs_in_va + 0x14U, (uint32_t)(ring_gpu_va >> 32)); /* CS_BASE_HI */
+	csf_write_gpu_u32(pgd, cs_in_va + 0x18U, 0x10000U);                      /* CS_SIZE (64 KiB) */
+	csf_write_gpu_u32(pgd, cs_in_va + 0x30U, (uint32_t)uin_gpu_va);          /* CS_USER_INPUT_LO */
+	csf_write_gpu_u32(pgd, cs_in_va + 0x34U, (uint32_t)(uin_gpu_va >> 32));  /* CS_USER_INPUT_HI */
+	csf_write_gpu_u32(pgd, cs_in_va + 0x38U, (uint32_t)uout_gpu_va);         /* CS_USER_OUTPUT_LO */
+	csf_write_gpu_u32(pgd, cs_in_va + 0x3cU, (uint32_t)(uout_gpu_va >> 32)); /* CS_USER_OUTPUT_HI */
+	csf_write_gpu_u32(pgd, cs_in_va + 0x04U, (1U << 8) | 0U);                /* CS_CONFIG: user_db=1, prio=0 */
+	csf_write_gpu_u32(pgd, cs_in_va + 0x40U, 0U);
+	csf_write_gpu_u32(pgd, cs_in_va + 0x44U, 0U);
+	csf_write_gpu_u32(pgd, cs_in_va + 0x48U, 0U);
+	csf_write_gpu_u32(pgd, cs_in_va + 0x4cU, 0U);
+	csf_write_gpu_u32(pgd, cs_in_va + 0x50U, 0U);
+	csf_write_gpu_u32(pgd, cs_in_va + 0x54U, 0U);
+	csf_write_gpu_u32(pgd, cs_in_va + 0x0cU, 0xffffffffU);                   /* CS_ACK_IRQ_MASK */
+
+	bool ok = true;
+	uint32_t cs_ack0 = csf_read_gpu_u32(pgd, cs_out_va + 0x00U, &ok);
+	uint32_t cs_req = (cs_ack0 & 0x80000000U) | 0x1500U | 1U;                /* START + IDLE_ENABLE */
+	csf_write_gpu_u32(pgd, cs_in_va + 0x00U, cs_req);                        /* CS_REQ */
+    __asm__ volatile("dsb sy; isb" ::: "memory");
+    hakios_say("mali: c5 h1j cs0 reprogrammed\n");
+  }
+#endif
+  /* C5 H1f: post-resume replay check (before job 2 emit) */
+  {
+    bool ok3 = true;
+    uint64_t h1f_out = 0, h1f_out2 = 0;
+    for (unsigned i = 0; i < 10U; i++) {
+      sleep_us(10000);
+      h1f_out = ((uint64_t)csf_read_gpu_u32(pgd, 0x8020104U, &ok3) << 32) | csf_read_gpu_u32(pgd, 0x8020100U, &ok3);
+      h1f_out2 = ((uint64_t)csf_read_gpu_u32(pgd, 0x8020114U, &ok3) << 32) | csf_read_gpu_u32(pgd, 0x8020110U, &ok3);
+      if (h1f_out != 0ULL || h1f_out2 != 0ULL) {
+        break;
+      }
+    }
+    hakios_say("mali: c5 h1f post-resume out=%#llx out2=%#llx\n", h1f_out, h1f_out2);
+  }
+	unsigned h1_idx = csf_emit_compute_job(ring_cpu, idx, c4_2_gpu_va, 0x180U);
+	const uint32_t h1_insert = h1_idx * 8U; /* 34 * 8 = 0x110 */
+	mali_flush_range((const void *)ring_cpu, MALI_PAGE_SIZE);
+	__asm__ volatile("dsb sy; isb" ::: "memory");
+	for (unsigned ri = idx; ri < h1_idx; ri++) {
+		hakios_say("mali: c5 h1d ring +%02x: %016llx\n", ri * 8U, ring_cpu[ri]);
+	}
+
+	/* Re-kick CS0 via CS_USER_INPUT + CSG_DB + GLB_DB + KERNEL_DB0 + USER_DB1 */
+	csf_write_gpu_u32(pgd, uin_gpu_va + 0x00U, h1_insert);
+	csf_write_gpu_u32(pgd, uin_gpu_va + 0x04U, 0U);
+	__asm__ volatile("dsb sy; isb" ::: "memory");
+  {
+    sleep_us(20000);
+    mali_flush_range((const void *)scratch_cpu, MALI_PAGE_SIZE);
+    __asm__ volatile("dsb sy; isb" ::: "memory");
+    hakios_say("mali: c5 h1g p1-insert out=%#llx out2=%#llx ext=%#llx\n", scratch_cpu[0x100U / 8U], scratch_cpu[0x110U / 8U], ((uint64_t)csf_read_gpu_u32(pgd, uout_gpu_va + 0x04U, &ok) << 32) | csf_read_gpu_u32(pgd, uout_gpu_va + 0x00U, &ok));
+  }
+	csg_dback0 = csf_read_gpu_u32(pgd, csg_out_va + 0x08U, &ok);
+	csf_write_gpu_u32(pgd, csg_in_va + 0x08U, csg_dback0 ^ 1U);
+	glb_in[0x08U / 4U] = glb_out[0x08U / 4U] ^ 1U;
+	__asm__ volatile("dsb sy; isb" ::: "memory");
+  {
+    sleep_us(20000);
+    mali_flush_range((const void *)scratch_cpu, MALI_PAGE_SIZE);
+    __asm__ volatile("dsb sy; isb" ::: "memory");
+    hakios_say("mali: c5 h1g p2-dbreq out=%#llx out2=%#llx ext=%#llx\n", scratch_cpu[0x100U / 8U], scratch_cpu[0x110U / 8U], ((uint64_t)csf_read_gpu_u32(pgd, uout_gpu_va + 0x04U, &ok) << 32) | csf_read_gpu_u32(pgd, uout_gpu_va + 0x00U, &ok));
+  }
+	wr(mali_base + MALI_CSF_KERNEL_DB0, 1U);
+  {
+    sleep_us(20000);
+    mali_flush_range((const void *)scratch_cpu, MALI_PAGE_SIZE);
+    __asm__ volatile("dsb sy; isb" ::: "memory");
+    hakios_say("mali: c5 h1g p3-db0 out=%#llx out2=%#llx ext=%#llx\n", scratch_cpu[0x100U / 8U], scratch_cpu[0x110U / 8U], ((uint64_t)csf_read_gpu_u32(pgd, uout_gpu_va + 0x04U, &ok) << 32) | csf_read_gpu_u32(pgd, uout_gpu_va + 0x00U, &ok));
+  }
+	wr(mali_base + 0x90000U, 1U); /* USER_DB1 */
+
+	uint64_t h1_extract = 0;
+	uint64_t h1_deadline = now_us() + 2000000ULL;
+	for (unsigned i = 0; i < 1000U && now_us() < h1_deadline; i++) {
+		h1_extract = ((uint64_t)csf_read_gpu_u32(pgd, uout_gpu_va + 0x04U, &ok) << 32) |
+		    csf_read_gpu_u32(pgd, uout_gpu_va + 0x00U, &ok);
+		if (h1_extract == (uint64_t)h1_insert) {
+			break;
+		}
+		sleep_us(2000);
+	}
+
+	/* Poll out, out2, SH_ACTIVE, SH_TRANS up to 100ms in 10ms steps */
+	uint64_t h1_out1 = 0ULL;
+	uint64_t h1_out2 = 0ULL;
+	for (unsigned s = 0; s < 10U; s++) {
+		sleep_us(10000);
+		mali_flush_range((const void *)scratch_cpu, MALI_PAGE_SIZE);
+		__asm__ volatile("dsb sy; isb" ::: "memory");
+		h1_out1 = scratch_cpu[0x100U / 8U];
+		h1_out2 = scratch_cpu[0x110U / 8U];
+		hakios_say("mali: c5 h1c poll +%ums out=%#llx out2=%#llx SH_RDY=%#x SH_TRANS=%#x SH_ACTIVE=%#x\n",
+		    (s + 1U) * 10U, h1_out1, h1_out2,
+		    rd(mali_base + MALI_SHADER_READY_LO), rd(mali_base + 0x01c0U), rd(mali_base + 0x0200U));
+		if (h1_out1 != 0ULL || h1_out2 != 0ULL) {
+			break;
+		}
+	}
+
+	uint32_t h1_su_req = csf_read_gpu_u32(pgd, csg_in_va + 0x00U, &ok) ^ 0x20U;
+	csf_write_gpu_u32(pgd, csg_in_va + 0x00U, h1_su_req);
+	glb_in[0x08U / 4U] = glb_out[0x08U / 4U] ^ 1U;
+	__asm__ volatile("dsb sy; isb" ::: "memory");
+	wr(mali_base + MALI_CSF_KERNEL_DB0, 1U);
+	uint64_t h1_su_deadline = now_us() + 50000ULL;
+	for (unsigned i = 0; i < 500U && now_us() < h1_su_deadline; i++) {
+		uint32_t su_ack = csf_read_gpu_u32(pgd, csg_out_va + 0x00U, &ok);
+		if ((su_ack & 0x20U) == (h1_su_req & 0x20U)) {
+			break;
+		}
+		sleep_us(100);
+	}
+
+	uint64_t h1_cmd_ptr = ((uint64_t)csf_read_gpu_u32(pgd, cs_out_va + 0x44U, &ok) << 32) |
+	    csf_read_gpu_u32(pgd, cs_out_va + 0x40U, &ok);
+	uint32_t h1_st_wait = csf_read_gpu_u32(pgd, cs_out_va + 0x48U, &ok);
+	uint32_t h1_st_res  = csf_read_gpu_u32(pgd, cs_out_va + 0x4cU, &ok);
+	uint32_t h1_st_sb   = csf_read_gpu_u32(pgd, cs_out_va + 0x58U, &ok);
+	uint32_t h1_st_blk  = csf_read_gpu_u32(pgd, cs_out_va + 0x5cU, &ok);
+	uint32_t h1_cs_fault = csf_read_gpu_u32(pgd, cs_out_va + 0x80U, &ok);
+	uint32_t h1_cs_fatal = csf_read_gpu_u32(pgd, cs_out_va + 0x84U, &ok);
+	uint32_t h1_as0_fault = rd(mali_base + MALI_AS_FAULTSTATUS);
+	uint64_t h1_as0_faddr = ((uint64_t)rd(mali_base + MALI_AS_FAULTADDR_HI) << 32) |
+	    rd(mali_base + MALI_AS_FAULTADDR_LO);
+	hakios_say("mali: c5 h1d cs_out cmd=%#llx wait=%#x req_res=%#x sb=%#x blocked=%u\n",
+	    h1_cmd_ptr, h1_st_wait, h1_st_res, h1_st_sb, h1_st_blk);
+	hakios_say("mali: c5 h1d ok=%u insert=%#x extract=%#llx out=%#llx out2=%#llx fault=%#x fatal=%#x as0_fault=%#x faddr=%#llx\n",
+	    (h1_extract == (uint64_t)h1_insert && h1_out1 == 0ULL && h1_out2 == c4_2_magic && h1_cs_fatal == 0U) ? 1U : 0U,
+	    h1_insert, h1_extract, h1_out1, h1_out2, h1_cs_fault, h1_cs_fatal, h1_as0_fault, h1_as0_faddr);
+	hakios_say("mali: c5 h2c post-c5 sync=%#llx (1 = no job-1 replay)\n", scratch_cpu[0x108U / 8U]);
+
+	const volatile uint32_t *susp_cpu = (const volatile uint32_t *)(mali_pool_va + 256U * MALI_PAGE_SIZE);
+	const uint32_t susp_total_words = 7U * (MALI_PAGE_SIZE / 4U);
+	v12_dump_susp_buf("h1d p1", susp_cpu, susp_total_words, false);
+	(void)v11_phase2_suspend(pgd, csg_in_va, csg_out_va, cs_out_va, glb_in, glb_out);
+	v12_dump_susp_buf("h1d p3", susp_cpu, susp_total_words, true);
+}
+
+static void
+boot_csf_mcu(void)
+{
+	uint64_t fw_size = 0;
+	const uint8_t *fw = hakios_image_file("fw", "mali_csffw.bin", &fw_size, NULL);
+
+	if (!fw || fw_size < 20) {
+		hakios_say("mali: no fw/mali_csffw.bin in ramdisk (fw=%p size=%llu)\n", fw, fw_size);
+		return;
+	}
+
+	uint32_t magic = *(const uint32_t *)(fw + 0);
+	uint32_t hdr_end = *(const uint32_t *)(fw + 16);
+	if (magic != 0xc3f13a6eU || hdr_end > fw_size) {
+		hakios_say("mali: bad csffw header magic=%#x hdr_end=%#x size=%llu\n",
+		    magic, hdr_end, fw_size);
+		return;
+	}
+
+	/* Put MFG_SMMU (0x48600000, ARM SMMUv3) into bypass with ABORT=0 */
+	uint32_t smmu_cr0 = rd(mfg_smmu + SMMU_CR0);
+	uint32_t smmu_gbpa = rd(mfg_smmu + SMMU_GBPA);
+	if (smmu_cr0 & 1U) {
+		wr(mfg_smmu + SMMU_CR0, smmu_cr0 & ~1U);
+		if (!wait_mask_clear(mfg_smmu + SMMU_CR0ACK, 1U, 10000)) {
+			hakios_say("mali: smmu cr0 disable timeout (%#x)\n", rd(mfg_smmu + SMMU_CR0ACK));
+			return;
+		}
+	}
+	if (smmu_gbpa & (1U << 20)) {
+		wr(mfg_smmu + SMMU_GBPA, (1U << 31) | (smmu_gbpa & ~(1U << 20)));
+		if (!wait_mask_clear(mfg_smmu + SMMU_GBPA, 1U << 31, 10000)) {
+			hakios_say("mali: smmu gbpa update timeout (%#x)\n", rd(mfg_smmu + SMMU_GBPA));
+			return;
+		}
+	}
+
+	/* Coherency = ACE_LITE (0); preserve reset L2_CONFIG */
+	wr(mali_base + MALI_COHERENCY_ENABLE, 0U);
+
+	/* Power on L2 cache */
+	wr64(mali_base + MALI_L2_PWRON_LO, 1ULL);
+	bool l2_ok = false;
+	for (unsigned i = 0; i < 10000; i++) {
+		if (rd(mali_base + MALI_L2_READY_LO) & 1U) {
+			l2_ok = true;
+			break;
+		}
+		sleep_us(10);
+	}
+	if (!l2_ok) {
+		hakios_say("mali: L2_READY timeout (%#x)\n", rd(mali_base + MALI_L2_READY_LO));
+		dump_error_state("l2_pwron");
+		return;
+	}
+
+	if (!mali_pool_init()) {
+		hakios_say("mali: failed to alloc contiguous WCOMB pool\n");
+		return;
+	}
+
+	uint64_t pgd_pa = 0;
+	uint64_t *pgd = mali_alloc_pt_page(&pgd_pa);
+	if (!pgd) {
+		hakios_say("mali: failed to alloc MMU PGD\n");
+		return;
+	}
+	uint8_t *fw_block = (uint8_t *)(mali_pool_va + MALI_PT_PAGES_LIMIT * MALI_PAGE_SIZE);
+	uint64_t fw_block_pa = mali_pool_pa + MALI_PT_PAGES_LIMIT * MALI_PAGE_SIZE;
+	hakios_say("mali: pool base=%#llx size=%#llx pgd_pa=%#llx fw_pa=%#llx\n",
+	    mali_pool_pa, (unsigned long long)MALI_POOL_BYTES, pgd_pa, fw_block_pa);
+
+	vm_offset_t shared_iface_va = 0, glb_in_va = 0, glb_out_va = 0, fw_log_va = 0;
+	uint32_t off = 20;
+	unsigned mapped_segs = 0, mapped_pages = 0;
+	while (off + 4 <= hdr_end) {
+		uint32_t ehdr = *(const uint32_t *)(fw + off);
+		if (ehdr == 0) {
+			break;
+		}
+		uint32_t etype = ehdr & 0xffU;
+		uint32_t esize = (ehdr >> 8) & 0xfffffU;
+		if (esize < 4 || off + esize > hdr_end) {
+			break;
+		}
+		if (etype == 0 && esize >= 32) {
+			const uint32_t *w = (const uint32_t *)(fw + off + 4);
+			uint32_t flags = w[0];
+			uint32_t va_start = w[1];
+			uint32_t va_end = w[2];
+			uint32_t data_start = w[3];
+			uint32_t data_end = w[4];
+			if (flags & CSF_FW_FLAG_PROTECTED) {
+				off += esize;
+				continue;
+			}
+			uint64_t sec_off_pa = 0, leaf_flags = 0;
+			if (!csf_seg_layout(va_start, &sec_off_pa, &leaf_flags)) {
+				hakios_say("mali: unexpected csffw segment va=%#x\n", va_start);
+				return;
+			}
+			for (uint64_t va = va_start & ~0xfffULL; va < va_end; va += MALI_PAGE_SIZE) {
+				uint64_t page_off = va - (va_start & ~0xfffULL);
+				uint64_t fw_off = sec_off_pa + page_off;
+				if (fw_off >= MALI_FW_BLOCK_PAGES * MALI_PAGE_SIZE) {
+					hakios_say("mali: fw_off %#llx exceeds 240-page block\n", fw_off);
+					return;
+				}
+				uint8_t *page = fw_block + fw_off;
+				uint64_t pa = fw_block_pa + fw_off;
+				if (data_end > data_start && data_end <= fw_size) {
+					uint64_t seg_off = va - va_start;
+					uint64_t total_data = (uint64_t)(data_end - data_start);
+					if (seg_off < total_data) {
+						uint64_t n = total_data - seg_off;
+						if (n > MALI_PAGE_SIZE) {
+							n = MALI_PAGE_SIZE;
+						}
+						mali_io_copy(page, fw + data_start + seg_off, n);
+					}
+				}
+				if (!mali_mmu_map_page(pgd, va, pa, leaf_flags)) {
+					hakios_say("mali: MMU map failed va=%#llx\n", va);
+					return;
+				}
+				if (va == 0x4000000ULL) {
+					shared_iface_va = (vm_offset_t)page;
+				} else if (va == 0x4002000ULL) {
+					glb_in_va = (vm_offset_t)page;
+				} else if (va == 0x4006000ULL) {
+					glb_out_va = (vm_offset_t)page;
+				} else if (va == 0x411000ULL) {
+					fw_log_va = (vm_offset_t)page;
+				}
+				mapped_pages++;
+			}
+			mapped_segs++;
+		}
+		off += esize;
+	}
+	if (mapped_segs == 0 || !shared_iface_va || !glb_in_va || !glb_out_va) {
+		hakios_say("mali: incomplete csffw map segs=%u shared=(%#lx,%#lx,%#lx)\n",
+		    mapped_segs, (unsigned long)shared_iface_va,
+		    (unsigned long)glb_in_va, (unsigned long)glb_out_va);
+		return;
+	}
+
+	/* Map 17 fwlog data pages + 1 ptrs page into AS0 (GPU RW) and patch descriptor + verbosity before AUTO */
+	const uint64_t fwlog_leaf_rw = 0x65bULL | (1ULL << 54); /* RW + WB + SH + NX */
+	for (uint32_t i = 0; i < CSF_FWLOG_PAGES; i++) {
+		uint64_t pa = mali_pool_pa + (uint64_t)(CSF_FWLOG_POOL_BASE + i) * MALI_PAGE_SIZE;
+		if (!mali_mmu_map_page(pgd, CSF_FWLOG_DATA_VA + (uint64_t)i * MALI_PAGE_SIZE, pa, fwlog_leaf_rw)) {
+			hakios_say("mali: fwlog data map failed\n");
+			return;
+		}
+	}
+	if (!mali_mmu_map_page(pgd, CSF_FWLOG_PTRS_VA,
+	    mali_pool_pa + (uint64_t)(CSF_FWLOG_POOL_BASE + CSF_FWLOG_PAGES) * MALI_PAGE_SIZE, fwlog_leaf_rw)) {
+		hakios_say("mali: fwlog ptrs map failed\n");
+		return;
+	}
+	csf_write_gpu_u32(pgd, CSF_FWLOG_PTRS_VA, 0U);
+	csf_write_gpu_u32(pgd, CSF_FWLOG_PTRS_VA + 0x40ULL, 0U);
+	csf_write_gpu_u32(pgd, 0x410034ULL, CSF_FWLOG_SIZE_BYTES);
+	csf_write_gpu_u32(pgd, 0x410038ULL, (uint32_t)CSF_FWLOG_PTRS_VA);
+	csf_write_gpu_u32(pgd, 0x41003cULL, (uint32_t)(CSF_FWLOG_PTRS_VA + 0x40ULL));
+	csf_write_gpu_u32(pgd, 0x410040ULL, (uint32_t)CSF_FWLOG_DATA_VA);
+	csf_write_gpu_u32(pgd, 0x411604ULL, 3U); /* Log verbosity = 3 */
+	csf_write_gpu_u32(pgd, 0x411608ULL, 0x1ffffU);
+
+	/* Map 16 timeline data pages (0x9020000) + 1 ptrs page (0x9030000) and patch 0x41006c..0x410078, 0x411610 */
+	for (uint32_t i = 0; i < CSF_TL_PAGES; i++) {
+		uint64_t pa = mali_pool_pa + (uint64_t)(CSF_TL_POOL_BASE + i) * MALI_PAGE_SIZE;
+		if (!mali_mmu_map_page(pgd, CSF_TL_DATA_VA + (uint64_t)i * MALI_PAGE_SIZE, pa, fwlog_leaf_rw)) {
+			hakios_say("mali: timeline data map failed\n");
+			return;
+		}
+	}
+	if (!mali_mmu_map_page(pgd, CSF_TL_PTRS_VA,
+	    mali_pool_pa + (uint64_t)(CSF_TL_POOL_BASE + CSF_TL_PAGES) * MALI_PAGE_SIZE, fwlog_leaf_rw)) {
+		hakios_say("mali: timeline ptrs map failed\n");
+		return;
+	}
+	csf_write_gpu_u32(pgd, CSF_TL_PTRS_VA, 0U);
+	csf_write_gpu_u32(pgd, CSF_TL_PTRS_VA + 0x40ULL, 0U);
+	csf_write_gpu_u32(pgd, 0x41006cULL, CSF_TL_SIZE_BYTES);
+	csf_write_gpu_u32(pgd, 0x410070ULL, (uint32_t)CSF_TL_PTRS_VA);
+	csf_write_gpu_u32(pgd, 0x410074ULL, (uint32_t)(CSF_TL_PTRS_VA + 0x40ULL));
+	csf_write_gpu_u32(pgd, 0x410078ULL, (uint32_t)CSF_TL_DATA_VA);
+	csf_write_gpu_u32(pgd, 0x411610ULL, 0xffffffffU);
+
+	/* First dc civac pass over the pool (PT + FW + trace pages) */
+	*(volatile uint32_t *)glb_in_va = 0U;
+	mali_flush_range((const void *)mali_pool_va, (size_t)MALI_POOL_BYTES);
+	__asm__ volatile("dsb sy; isb" ::: "memory");
+
+	/* Program AS0 simply as in probe: registers -> UPDATE */
+	if (!wait_mask_clear(mali_base + MALI_AS_STATUS, 1U, 1000)) {
+		dump_error_state("as0_pre_update");
+		return;
+	}
+	wr64(mali_base + MALI_AS_TRANSCFG_LO, 0x62000006ULL);
+	wr64(mali_base + MALI_AS_TRANSTAB_LO, pgd_pa);
+	wr64(mali_base + MALI_AS_MEMATTR_LO, 0x00084c8d888d8f88ULL);
+	__asm__ volatile("dsb sy; isb" ::: "memory");
+	wr(mali_base + MALI_AS_COMMAND, 1U); /* UPDATE */
+	if (!wait_mask_clear(mali_base + MALI_AS_STATUS, 1U, 10000)) {
+		dump_error_state("as0_update");
+		return;
+	}
+
+	/* Flush GPU caches, clear IRQs, and start MCU (AUTO) */
+	wr(mali_base + MALI_GPU_IRQ_CLEAR, 1U << 17);
+	wr(mali_base + MALI_GPU_COMMAND, 0x3304U);
+	for (unsigned i = 0; i < 1000; i++) {
+		if (rd(mali_base + MALI_GPU_IRQ_RAWSTAT) & (1U << 17)) {
+			break;
+		}
+		sleep_us(10);
+	}
+
+	wr(mali_base + MALI_GPU_IRQ_CLEAR, 0xffffffffU);
+	wr(mali_base + MALI_MMU_IRQ_CLEAR, 0xffffffffU);
+	__asm__ volatile("dsb sy; isb" ::: "memory");
+
+	wr(mali_base + MALI_MCU_CONTROL, 2U); /* AUTO */
+
+	uint32_t glb_ver = 0, mcu_sta = 0;
+	for (unsigned i = 0; i < 1000; i++) {
+		mali_flush_range((const void *)shared_iface_va, 64U);
+		glb_ver = *(volatile uint32_t *)(shared_iface_va + 0x00U);
+		mcu_sta = rd(mali_base + MALI_MCU_STATUS);
+		if (glb_ver == CSF_GLB_VERSION_EXP || mcu_sta == 3U) {
+			break;
+		}
+		sleep_us(100);
+	}
+
+	if (glb_ver != CSF_GLB_VERSION_EXP || mcu_sta != 1U) {
+		hakios_say("mali: mcu boot failed segs=%u pages=%u glb_ver=%#x\n",
+		    mapped_segs, mapped_pages, glb_ver);
+		dump_error_state("mcu_boot");
+		return;
+	}
+
+	hakios_say("mali: mcu booted segs=%u pages=%u GLB_VERSION=%#x MCU_STATUS=%u\n",
+	    mapped_segs, mapped_pages, glb_ver, mcu_sta);
+	if (global_init_on_boot(glb_in_va, glb_out_va)) {
+		csf_c1_discovery(pgd, shared_iface_va, glb_out_va);
+		csf_c2_bind_queue(pgd, pgd_pa, glb_in_va, glb_out_va);
+	}
+}
+
+static bool
+ensure_gpu_powered_for_reset(void)
+{
+	if (rd(mali_base + MALI_GPU_ID) != 0U) {
+		return true;
+	}
+	uint32_t magic = rd(mbox0_sram + MBOX0_GPR13_OFF);
+	int32_t ret = -1;
+	if (!send_gpufreq_ipi(magic, GPUFREQ_CMD_POWER_CTRL, 1U, &ret) || ret < 0) {
+		hakios_say("mali: pre-reset power_ctrl(1) failed ret=%d 0x504=%#x 0x9a4=%#x\n",
+		    ret, rd(mfg_rpc + MFG0_PWR_CON), rd(mfg_rpc + MFG_RPC_STATUS));
+		return false;
+	}
+	hakios_say("mali: pre-reset power_ctrl(1) ret=%d GPU_ID=%#x\n",
+	    ret, rd(mali_base + MALI_GPU_ID));
+	return rd(mali_base + MALI_GPU_ID) != 0U;
+}
+
+static void
+mali_thread(__unused void *parameter, __unused wait_result_t result)
+{
+	look();
+	if (level >= 2 && wake_gpueb(false)) {
+		if (level >= 3 && ensure_gpu_powered_for_reset()) {
+			uint32_t magic = rd(mbox0_sram + MBOX0_GPR13_OFF);
+			int32_t ret7 = -1;
+			if (send_gpufreq_ipi(magic, GPUFREQ_CMD_ACTIVE_CTRL, 1U, &ret7) && ret7 >= 0) {
+				if (wake_gpueb(true) && soft_reset_gpu() && send_gpufreq_power_cycle()) {
+					uint32_t pwr_con = rd(mfg_rpc + MFG0_PWR_CON);
+					if (mfg0_powered(pwr_con)) {
+						uint32_t gpu_id = rd(mali_base + MALI_GPU_ID);
+						uint32_t shaders = rd(mali_base + MALI_SHADER_PRESENT_LO);
+						uint32_t l2 = rd(mali_base + MALI_L2_PRESENT_LO);
+						hakios_say("mali: powered GPU_ID=%#x SHADER_PRESENT=%#x L2_PRESENT=%#x\n",
+						    gpu_id, shaders, l2);
+						if (gpu_id != 0U) {
+							boot_csf_mcu();
+						}
+					} else {
+						hakios_say("mali: mfg0 off after power_ctrl: 0x504=%#x 0x9a4=%#x\n",
+						    pwr_con, rd(mfg_rpc + MFG_RPC_STATUS));
+					}
+				}
+			} else {
+				hakios_say("mali: pre-sleep cmd7 failed ret=%d\n", ret7);
+			}
+		}
+	}
+	hakios_say("mali: done\n");
+	thread_terminate(current_thread());
+}
+
+void
+hakios_mali_init(void)
+{
+	thread_t thread;
+
+	if (!PE_parse_boot_argn("mali", &level, sizeof(level)) || level == 0) {
+		return;
+	}
+	if (!hakios_board_has(HAKIOS_HAS_GPU_MALI)) {
+		hakios_say("mali: disabled: this board's board.dts does not list \"gpu-mali\"\n");
+		level = 0;
+		return;
+	}
+
+	mali_base = ml_io_map(MALI_PHYS_BASE, MALI_SIZE);
+	mfg_smmu = ml_io_map(MFG_SMMU_PHYS_BASE, MFG_SMMU_SIZE);
+	mfg_rpc = ml_io_map(MFG_RPC_PHYS_BASE, MFG_RPC_SIZE);
+	clk_cfg_6 = ml_io_map(CLK_CFG_6_PHYS_BASE, CLK_CFG_6_SIZE);
+	mbox0_sram = ml_io_map(MBOX0_SRAM_PHYS_BASE, MBOX0_SRAM_SIZE);
+	mbox0_reg = ml_io_map(MBOX0_REG_PHYS_BASE, MBOX0_REG_SIZE);
+	mapped = true;
+
+	if (kernel_thread_start(mali_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+	}
+}
+
+void
+hakios_mali_quiesce(void)
+{
+	(void)mapped;
+}

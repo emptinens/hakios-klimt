@@ -66,6 +66,8 @@ enum {
 	HAKIOS_HAS_TOUCH_FT5X06    = 1u << 21,  /* a FocalTech controller of the FT5x06 register family (FT5x06, FT5x46,
 	                                         * FT6x36 ...) on I2C, wired as touch-i2c { } says (board/ft5x06.c) */
 	HAKIOS_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
+	HAKIOS_HAS_GPU_MALI     = 1u << 22,     /* ARM Mali Valhall / Immortalis GPU behind MediaTek GPUEB (board/mali.c, mali=1..2) */
+	HAKIOS_HAS_TOUCH_GOODIX_MTK = 1u << 23, /* Goodix GT9916 on MediaTek SPI6/GPIO (board/goodix_mtk.c, touchscreen=1) */
 };
 
 /* how the panel's light is set (bsd/dev/board/backlight.c) */

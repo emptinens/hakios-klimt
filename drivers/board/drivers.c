@@ -32,6 +32,8 @@ extern void hakios_backlight_init(void);        /* bsd/dev/board/backlight.c */
 extern void hakios_thermal_init(void);          /* bsd/dev/board/thermal.c */
 extern void hakios_imu_init(void);              /* bsd/dev/board/imu.c */
 extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */
+extern void hakios_mali_init(void);             /* bsd/dev/board/mali.c */
+extern void hakios_goodix_mtk_init(void);       /* bsd/dev/board/goodix_mtk.c */
 
 /* The touch screen: the driver of the controller this board has, if it lists one. */
 static void
@@ -56,6 +58,12 @@ touch_controller_init(void)
 			hakios_goodix_init();
 		} else {
 			hakios_say("touch: this board's Goodix touch screen has no driver in this kernel (CONFIG_TOUCH_GOODIX)\n");
+		}
+	} else if (hakios_board_has(HAKIOS_HAS_TOUCH_GOODIX_MTK)) {
+		if (CONFIG_TOUCH_GOODIX_MTK) {
+			hakios_goodix_mtk_init();
+		} else {
+			hakios_say("touch: this board's MediaTek Goodix touch screen has no driver in this kernel (CONFIG_TOUCH_GOODIX_MTK)\n");
 		}
 	} else if (PE_parse_boot_argn("touchscreen", &asked, sizeof(asked)) && asked != 0) {
 		/* boot-arg touchscreen=1 asks for the touch screen; read here only to say that this board has none */
@@ -105,6 +113,9 @@ hakios_drivers_init(void)
 	hakios_net_init();             /* en0, if something carries its frames */
 	if (CONFIG_ADRENO_A6XX) {
 		hakios_adreno_init();  /* boot-arg adreno=N: the GPU */
+	}
+	if (CONFIG_MALI_VALHALL) {
+		hakios_mali_init();    /* boot-arg mali=N: Mali Valhall / Immortalis GPU */
 	}
 	if (CONFIG_BACKLIGHT) {
 		hakios_backlight_init();  /* boot-arg backlight=N: the panel's light, hw.backlight.* */

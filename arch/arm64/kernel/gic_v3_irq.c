@@ -554,6 +554,8 @@ gic_v3_irq_cpu_init(void)
 	}
 
 	/* Virtual timer PPI (and those): Group 1 (IRQ), default priority, enabled */
+	gic_write32(gicr + GICR_ICACTIVER0, mine);
+	gic_write32(gicr + GICR_ICPENDR0, mine);
 	gic_write32(gicr + GICR_IGROUPR0, gic_read32(gicr + GICR_IGROUPR0) | mine);
 	gic_write32(gicr + GICR_IGRPMODR0, gic_read32(gicr + GICR_IGRPMODR0) & ~mine);
 	*(volatile uint8_t *)(gicr + GICR_IPRIORITYR(GIC_INTID_VTIMER)) = GIC_PRIORITY_DEFAULT;
@@ -577,6 +579,7 @@ gic_v3_irq_cpu_init(void)
 	__builtin_arm_wsr64("ICC_AP1R0_EL1", 0);
 	__builtin_arm_wsr64("ICC_PMR_EL1", 0xff);
 	__builtin_arm_wsr64("ICC_BPR1_EL1", 0);
+	__builtin_arm_wsr64("ICC_CTLR_EL1", __builtin_arm_rsr64("ICC_CTLR_EL1") & ~(1ULL << 1));
 	__builtin_arm_wsr64("ICC_IGRPEN1_EL1", 1);
 	__builtin_arm_isb(ISB_SY);
 

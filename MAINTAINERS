@@ -246,6 +246,11 @@ T:	workbench/loader_boot_test.sh
 T:	workbench/bench_test.py
 D:	arch/arm64/boot/README.md
 
+MALI IMMORTALIS GPU
+F:	drivers/board/mali.c
+T:	workbench/mali_driver_test.c
+K:	mali=
+
 MEASUREMENTS AND PERFORMANCE
 F:	drivers/board/cpufreq.c
 F:	drivers/board/cpufreq_hw.h

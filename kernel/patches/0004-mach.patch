@@ -155,7 +155,23 @@ diff --git a/osfmk/ipc/ipc_policy.c b/osfmk/ipc/ipc_policy.c
  #include <ipc/ipc_service_port.h>
  #include <ipc/port.h>
  
-@@ -2031,6 +2032,28 @@ ipc_sec_policy_configs_validate(void)
+@@ -1079,10 +1080,15 @@ ip_is_currently_immovable_send(ipc_port_t port)
+ 	return port_is_immovable_send;
+ }
+ 
++static bool ipc_legacy_mode = false;
++
+ /* requires: nothing locked, port is valid */
+ bool
+ ipc_can_stash_naked_send(ipc_port_t port)
+ {
++	if (ipc_legacy_mode) {
++		return true;
++	}
+ 	return !IP_VALID(port) || !ip_is_currently_immovable_send(port);
+ }
+ 
+@@ -2031,6 +2037,29 @@ ipc_sec_policy_configs_validate(void)
  STARTUP(TUNABLES, STARTUP_RANK_LAST, ipc_sec_policy_configs_validate);
  #endif /* DEVELOPMENT || DEBUG */
  
@@ -173,6 +189,7 @@ diff --git a/osfmk/ipc/ipc_policy.c b/osfmk/ipc/ipc_policy.c
 +	if (!PE_parse_boot_argn("ipc_legacy", &legacy, sizeof(legacy)) || legacy == 0) {
 +		return;
 +	}
++	ipc_legacy_mode = true;
 +	for (uint32_t i = IPC_SEC_POLICY_NONE + 1; i < IPC_SEC_POLICY_UNKNOWN; i++) {
 +		if (ipc_sec_policy_array[i].enforcement_mode == IPC_SEC_POLICY_MODE_ENFORCEMENT) {
 +			ipc_sec_policy_array[i].enforcement_mode = IPC_SEC_POLICY_MODE_DISABLED;
@@ -184,6 +201,15 @@ diff --git a/osfmk/ipc/ipc_policy.c b/osfmk/ipc/ipc_policy.c
  ipc_sec_policy_config_t*
  ipc_sec_policy_config_get(ipc_sec_policy_t p)
  {
+@@ -2255,7 +2284,7 @@ ipc_triage_policy_violation_and_expect_deny(
+ 		maybe_violating_port,
+ 		maybe_aux_data
+ 		);
+-	if (action != IPC_SEC_POLICY_VIOLATION_ACTION_DENY) {
++	if (!ipc_legacy_mode && action != IPC_SEC_POLICY_VIOLATION_ACTION_DENY) {
+ 		panic("Expected to deny after handling IPC security policy violation policy %d, but got %d", policy, action);
+ 	}
+ }
 diff --git a/osfmk/ipc/mach_port.c b/osfmk/ipc/mach_port.c
 --- a/osfmk/ipc/mach_port.c
 +++ b/osfmk/ipc/mach_port.c
@@ -331,6 +357,59 @@ diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
  
  	exception_info_t info = {
  		/*
+diff --git a/osfmk/kern/ipc_tt.c b/osfmk/kern/ipc_tt.c
+--- a/osfmk/kern/ipc_tt.c
++++ b/osfmk/kern/ipc_tt.c
+@@ -2273,6 +2273,49 @@ _kernelrpc_mach_ports_lookup3(
+ 	return KERN_SUCCESS;
+ }
+ 
++kern_return_t
++mach_ports_register(
++	task_t                  task,
++	mach_port_array_t       init_port_set,
++	mach_msg_type_number_t  init_port_setCnt)
++{
++	if (init_port_setCnt > TASK_PORT_REGISTER_MAX) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	ipc_port_t p1 = (init_port_setCnt > 0) ? init_port_set[0].port : IP_NULL;
++	ipc_port_t p2 = (init_port_setCnt > 1) ? init_port_set[1].port : IP_NULL;
++	ipc_port_t p3 = (init_port_setCnt > 2) ? init_port_set[2].port : IP_NULL;
++	kern_return_t kr = _kernelrpc_mach_ports_register3(task, p1, p2, p3);
++	if (kr == KERN_SUCCESS && init_port_set != NULL && init_port_setCnt > 0) {
++		mach_port_array_free(init_port_set, init_port_setCnt);
++	}
++	return kr;
++}
++
++kern_return_t
++mach_ports_lookup(
++	task_t                  task,
++	mach_port_array_t       *init_port_set,
++	mach_msg_type_number_t  *init_port_setCnt)
++{
++	mach_port_array_t ports = mach_port_array_alloc(TASK_PORT_REGISTER_MAX, Z_WAITOK | Z_ZERO);
++	if (ports == NULL) {
++		return KERN_RESOURCE_SHORTAGE;
++	}
++	ipc_port_t p1 = IP_NULL, p2 = IP_NULL, p3 = IP_NULL;
++	kern_return_t kr = _kernelrpc_mach_ports_lookup3(task, &p1, &p2, &p3);
++	if (kr != KERN_SUCCESS) {
++		mach_port_array_free(ports, TASK_PORT_REGISTER_MAX);
++		return kr;
++	}
++	ports[0].port = p1;
++	ports[1].port = p2;
++	ports[2].port = p3;
++	*init_port_set = ports;
++	*init_port_setCnt = TASK_PORT_REGISTER_MAX;
++	return KERN_SUCCESS;
++}
++
+ static kern_return_t
+ task_conversion_eval_internal(
+ 	task_t             caller,
 diff --git a/osfmk/kern/sched.h b/osfmk/kern/sched.h
 --- a/osfmk/kern/sched.h
 +++ b/osfmk/kern/sched.h
@@ -588,3 +667,24 @@ diff --git a/osfmk/kern/work_interval.h b/osfmk/kern/work_interval.h
  extern kern_return_t
  kern_work_interval_set_workload_id(mach_port_name_t port_name,
      struct kern_work_interval_workload_id_args *workload_id_args);
+diff --git a/osfmk/mach/task.defs b/osfmk/mach/task.defs
+--- a/osfmk/mach/task.defs
++++ b/osfmk/mach/task.defs
+@@ -132,7 +132,7 @@ task_threads(
+  *	Stash a handful of ports for the target task; child
+  *	tasks inherit this stash at task_create time.
+  */
+-#if LIBSYSCALL_INTERFACE
++#if 1
+ routine	mach_ports_register(
+ 		target_task	: task_t;
+ 		init_port_set	: mach_port_array_t =
+@@ -148,7 +148,7 @@ routine	_kernelrpc_mach_ports_register3(
+ /*
+  *	Retrieve the stashed ports for the target task.
+  */
+-#if LIBSYSCALL_INTERFACE
++#if 1
+ routine	mach_ports_lookup(
+ 		target_task	: task_t;
+ 	out	init_port_set	: mach_port_array_t =

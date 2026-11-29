@@ -526,6 +526,21 @@ def main():
         if name.endswith(('.symbols', '.atlas')):
             continue
         os.link(os.path.join(CACHE, name), os.path.join(WORK, CACHE_DIR, name))
+    # dyld on the root volume looks for the shared cache here. iOS 16.5 keeps the actual cache in the OS
+    # cryptex; that cryptex is represented as files under System/Cryptexes/OS in this combined image, so
+    # recreate the alias normally provided by the mounted cryptex. Without it launchd fails at exec with
+    # "Library not loaded: /usr/lib/libSystem.B.dylib" and "no dyld cache".
+    if not minimal:
+        cache_alias = os.path.join(WORK, 'System/Library/Caches/com.apple.dyld')
+        cache_main = os.path.join(WORK, CACHE_DIR, 'dyld_shared_cache_arm64')
+        if not os.path.isfile(cache_main):
+            raise RuntimeError(f'mkimage26: no main dyld cache at {cache_main}')
+        if not os.path.lexists(cache_alias):
+            os.symlink('../../Cryptexes/OS/System/Library/Caches/com.apple.dyld', cache_alias)
+        if not os.path.islink(cache_alias):
+            raise RuntimeError(f'mkimage26: expected dyld cache alias to be a symlink: {cache_alias}')
+        if not os.path.isfile(os.path.join(cache_alias, 'dyld_shared_cache_arm64')):
+            raise RuntimeError(f'mkimage26: dyld cache alias does not resolve to its main cache: {cache_alias}')
     print(f'mkimage26: {len(chosen)} files ({stripped} arm64e Mach-Os rewritten by pacstrip), {lprojs} empty English '
           f'.lproj directories, cache from {CACHE}')
     subprocess.run([sys.executable, APFS, '-z', '-o', out[0], 'System=' + WORK], check=True)
