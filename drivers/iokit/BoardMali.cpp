@@ -212,6 +212,7 @@ HakiosMaliUserClient::start(IOService * provider)
 	}
 	gMaliOpen = true;
 	fOwner = true;
+	IOLog("mali-bo: CLIENT START this=%p\n", this);
 	IOLockUnlock(gMaliLock);
 	return true;
 }
@@ -220,6 +221,7 @@ HakiosMaliUserClient::start(IOService * provider)
 void
 HakiosMaliUserClient::releaseAll(void)
 {
+	IOLog("mali-bo: RELEASEALL this=%p\n", this);
 	if (fHeap) {
 		hakios_mali_heap_destroy();
 		fHeap = false;
@@ -234,6 +236,7 @@ HakiosMaliUserClient::releaseAll(void)
 	}
 	for (uint32_t i = 0; fBos != NULL && i < MALI_BOS; i++) {
 		if (fBos[i].memory != NULL) {
+			IOLog("mali-bo: FREEBO this=%p h=%u mem=%p\n", this, i + 1, fBos[i].memory);
 			fBos[i].memory->complete();
 			fBos[i].memory->release();
 			fBos[i].memory = NULL;
@@ -283,6 +286,8 @@ HakiosMaliUserClient::clientMemoryForType(UInt32 type, IOOptionBits * options, I
 		*options = kIOMapReadOnly;
 		ret = kIOReturnSuccess;
 	} else if (fOwner && type >= 1 && type <= MALI_BOS && fBos[type - 1].memory != NULL) {
+		IOLog("mali-bo: MAP type=%u mem=%p len=%llu this=%p\n", type, fBos[type - 1].memory,
+		    (unsigned long long) fBos[type - 1].memory->getLength(), this);
 		fBos[type - 1].memory->retain();
 		*memory = fBos[type - 1].memory;
 		*options = 0;
@@ -666,6 +671,8 @@ HakiosMaliUserClient::boCreate(struct drm_panthor_bo_create * r)
 	passing->release();
 	fBos[h].memory = memory;
 	fBos[h].size = size;
+	IOLog("mali-bo: CREATE this=%p h=%u mem=%p len=%llu\n", this, h + 1, memory,
+	    (unsigned long long) memory->getLength());
 	r->size = size;
 	r->handle = h + 1;
 	return kIOReturnSuccess;
@@ -935,6 +942,9 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 			ret = kIOReturnBadArgument;
 		} else {
 			/* (the caller unbinds it first; a page still in the GPU's VM would be the caller's own bug) */
+			IOLog("mali-bo: CLOSE this=%p h=%u mem=%p len=%llu\n", this, r.close.handle,
+			    fBos[r.close.handle - 1].memory,
+			    (unsigned long long) fBos[r.close.handle - 1].memory->getLength());
 			fBos[r.close.handle - 1].memory->complete();
 			fBos[r.close.handle - 1].memory->release();
 			fBos[r.close.handle - 1].memory = NULL;

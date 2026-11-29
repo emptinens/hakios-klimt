@@ -516,7 +516,7 @@ mali_inval_range(const void *va, size_t len)
  * table write is cleaned to memory.
  */
 #define MALI_AS_REG(as, off)    (MALI_AS0_BASE + 0x40U * (uint32_t)(as) + (off))
-#define MALI_VM_TABLES_MAX      32U
+#define MALI_VM_TABLES_MAX      256U    /* Mesa maps many buffers across its address space */
 
 struct mali_vm {
 	unsigned as;

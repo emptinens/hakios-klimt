@@ -1,0 +1,125 @@
+diff --git a/meson.build b/meson.build
+index 96695b5..bf7d066 100644
+--- a/meson.build
++++ b/meson.build
+@@ -823,7 +823,15 @@ else
+   # dependencies (such as vk-runtime) linking to it
+   dep_libdrm = null_dep
+ endif
+-if dep_libdrm.found()
++if host_machine.system() == 'darwin' and with_gallium_panfrost
++  # HakiOS: no DRM on this system. panfrost's requests go to the kernel's HakiosMali service through
++  # a stand-in for libdrm (src/darwin-drm-mali, built into panfrost's kmod library).
++  dep_libdrm = declare_dependency(
++    include_directories : include_directories('src/darwin-drm-mali'),
++    link_args : ['-framework', 'IOKit', '-framework', 'CoreFoundation'],
++  )
++  pre_args += '-DHAVE_LIBDRM'
++elif dep_libdrm.found()
+   pre_args += '-DHAVE_LIBDRM'
+   if with_dri_platform == 'drm' and with_dri
+     with_gallium_drisw_kms = true
+@@ -1068,6 +1076,8 @@ if with_gallium_rusticl or with_microsoft_clc
+ endif
+ 
+ with_gfx_compute = [
++  # HakiOS: hakios_pan_test drives Gallium's panfrost without any of Mesa's APIs
++  host_machine.system() == 'darwin' and with_gallium_panfrost,
+   with_any_opengl,
+   with_any_vk,
+   with_clc,
+diff --git a/src/gallium/drivers/panfrost/meson.build b/src/gallium/drivers/panfrost/meson.build
+index 9f32064..e1b85db 100644
+--- a/src/gallium/drivers/panfrost/meson.build
++++ b/src/gallium/drivers/panfrost/meson.build
+@@ -134,3 +134,16 @@ driver_panfrost = declare_dependency(
+   compile_args : compile_args_panfrost,
+   link_with : [libpanfrost, libpanfrostwinsys, libpanfrost_shared, libpanfrost_compiler, libpanfrost_decode, libpanfrost_lib],
+ )
++
++if host_machine.system() == 'darwin'
++  # HakiOS: Gallium's panfrost on the phone's Mali, through the HakiosMali service (src/darwin-drm-mali)
++  hakios_pan_test = executable(
++    'hakios_pan_test',
++    files('../../../darwin-drm-mali/hakios_pan_test.c'),
++    include_directories : panfrost_includes,
++    c_args : [compile_args_panfrost],
++    dependencies : [driver_panfrost, panfrost_deps, idep_nir, idep_mesautil, idep_xmlconfig, dep_libdrm],
++    link_with : [libgallium],
++    build_by_default : false,
++  )
++endif
+diff --git a/src/panfrost/lib/kmod/meson.build b/src/panfrost/lib/kmod/meson.build
+index 20ee6db..6663921 100644
+--- a/src/panfrost/lib/kmod/meson.build
++++ b/src/panfrost/lib/kmod/meson.build
+@@ -6,9 +6,12 @@ libpankmod_lib_link_with = []
+ libpankmod_lib_inc = []
+ libpankmod_lib_code = [
+   'pan_kmod.c',
+-  'panfrost_kmod.c',
+   'panthor_kmod.c',
+ ]
++if host_machine.system() != 'darwin'
++  # HakiOS: the JM backend needs eventfd/timerfd, and this GPU is panthor's
++  libpankmod_lib_code += ['panfrost_kmod.c']
++endif
+ 
+ if with_panfrost_vdrm
+   libpankmod_lib_inc += [inc_virtio_gpu, inc_virtio_vdrm, include_directories('virtio')]
+@@ -17,6 +20,10 @@ if with_panfrost_vdrm
+ endif
+ 
+ libpankmod_lib_files = files(libpankmod_lib_code)
++if host_machine.system() == 'darwin'
++  # HakiOS: libdrm's stand-in (the HakiosMali service)
++  libpankmod_lib_files += files('../../../darwin-drm-mali/darwin_drm_mali.c')
++endif
+ 
+ libpankmod_lib = static_library(
+   'pankmod_lib',
+diff --git a/src/panfrost/lib/kmod/pan_kmod.c b/src/panfrost/lib/kmod/pan_kmod.c
+index 141bb49..e5127f6 100644
+--- a/src/panfrost/lib/kmod/pan_kmod.c
++++ b/src/panfrost/lib/kmod/pan_kmod.c
+@@ -23,10 +23,12 @@ static const struct backend {
+    const char *name;
+    const struct pan_kmod_ops *ops;
+ } backends[] = {
++#ifndef __APPLE__ /* HakiOS: no JM backend on Darwin */
+    {
+       "panfrost",
+       &panfrost_kmod_ops,
+    },
++#endif
+    {
+       "panthor",
+       &panthor_kmod_ops,
+diff --git a/src/util/os_mman.h b/src/util/os_mman.h
+index 1567ee7..bc8c1be 100644
+--- a/src/util/os_mman.h
++++ b/src/util/os_mman.h
+@@ -59,6 +59,23 @@ extern "C" {
+ #  define os_munmap(addr, length) \
+              munmap(addr, length)
+ 
++#elif defined(__APPLE__) && defined(HAVE_LIBDRM)
++/* HakiOS: the GPU's buffers are the HakiosMali service's client memory (src/darwin-drm-mali) */
++void *hakios_drm_mmap(int fd, uint64_t offset, size_t size);
++int hakios_drm_is_device(int fd);
++static inline void *
++os_mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset)
++{
++   if (hakios_drm_is_device(fd))
++      return hakios_drm_mmap(fd, (uint64_t)offset, length);
++   return mmap(addr, length, prot, flags, fd, offset);
++}
++
++static inline int os_munmap(void *addr, size_t length)
++{
++   return munmap(addr, length);
++}
++
+ #else
+ /* assume large file support exists */
+ #  define os_mmap(addr, length, prot, flags, fd, offset) \
