@@ -140,6 +140,11 @@ public:
 	 * of two frames in one picture.
 	 */
 	volatile uint32_t               shownReading;
+	/*
+	 * The GPU (BoardMali) holds the pixels as buffers: how many. While it does, the CPU's cache lines of them are synced before
+	 * the CPU reads them (MiniIOSurfaceCPUSync), since the GPU wrote them to memory.
+	 */
+	uint32_t                        gpuShared;
 	struct minisurf_result          info;           /* addresses not filled in */
 	struct minisurf_plane           planes[MINISURF_MAX_PLANES];
 	OSDictionary *                  values;
@@ -212,6 +217,13 @@ extern "C" void MiniIOSurfaceVolatile(uint32_t * idle, uint64_t * idleBytes, uin
 void            MiniIOSurfaceClearKept(void);
 /* Wait, for so many milliseconds at most, until the GPU is done with a surface's pixels (BoardGPU.cpp). */
 bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);
+/* The GPU (BoardMali) takes a hold on a surface's pixels for each buffer it makes of them, and gives it back when that goes. */
+void            MiniIOSurfaceGPUHold(MiniIOSurface * surface);
+void            MiniIOSurfaceGPUDrop(MiniIOSurface * surface);
+/* Invalidate the CPU's cache lines of a GPU-held surface's pixels before a CPU reader looks (no-op for other surfaces). */
+void            MiniIOSurfaceCPUSync(MiniIOSurface * surface);
+/* Clean and invalidate `size` bytes of memory from `offset`, by physical address; the bytes done. */
+uint64_t        MiniIOSurfaceFlushPhys(IOMemoryDescriptor * memory, uint64_t offset, uint64_t size);
 MiniIOSurface * MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat);
 void            MiniIOSurfaceDrop(MiniIOSurface * surface);
 /* A Mach send right for the surface in the task (what IOSurfaceCreateMachPort gives); 0 on failure. */

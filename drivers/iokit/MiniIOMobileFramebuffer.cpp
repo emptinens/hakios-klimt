@@ -44,6 +44,18 @@ extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
 /* hakios: once user space owns the console the kernel's IOLog reaches no log we can read: say it in the loader's */
 #define IOLog(...) hakios_tl(__VA_ARGS__)
 
+extern "C" bool hakios_board_has(uint32_t feature);
+#define HAKIOS_HAS_GPU_MALI_BIT (1u << 22)      /* board.h's HAKIOS_HAS_GPU_MALI */
+
+/* This board has the Mali GPU and it is on (boot-arg mali, as mali.c reads it): its frames are drawn by BoardMali */
+static bool
+boardHasMali(void)
+{
+	uint32_t level = 0;
+
+	return hakios_board_has(HAKIOS_HAS_GPU_MALI_BIT) && PE_parse_boot_argn("mali", &level, sizeof(level)) && level != 0;
+}
+
 
 /* IOConnectCallMethod selectors of the framebuffer user client (Darwin 16.5) */
 enum {
@@ -472,6 +484,7 @@ public:
 	uint64_t        fSwapTime;              /* when the last swap was handed over */
 	uint32_t        fStatSwapsLate;         /* swaps that came more than a refresh and a quarter after the one before (and no pause) */
 	uint64_t        fStatWaiting;           /* how long frames waited for the GPU here */
+	uint64_t        fStatSync;              /* how long show() synced the GPU's pixels (MiniIOSurfaceCPUSync) */
 	struct {
 		uint32_t sid, drawn;
 	}               fShown[SHOWN_SLOTS];    /* show(): the GPU submission each surface was last shown after */
@@ -834,8 +847,13 @@ IOMobileFramebuffer::start(IOService * provider)
 	}
 
 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
-	/* for who draws with the GPU (userland/src/eagl.c): a frame need not be waited for before it is handed over */
-	setProperty("HakiosWaitsForGPU", kOSBooleanTrue);
+	/*
+	 * For who draws with the GPU (userland/src/eagl.c): a frame need not be waited for before it is handed over. Not on a board
+	 * with the Mali GPU (BoardMali): nothing here waits for its work, so the program waits for it (glFinish) before it hands over.
+	 */
+	if (!boardHasMali()) {
+		setProperty("HakiosWaitsForGPU", kOSBooleanTrue);
+	}
 	publishModes();
 	setName("disp0");
 	registerService();
@@ -1791,6 +1809,15 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		    swapWord(swap, SWAP_ID), fSwapsShown, swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)),
 		    swapWord(swap, SWAP_SURFACE(2)), swapWord(swap, SWAP_SURFACE(3)), set, swapWord(swap, SWAP_LAYERS_CLEARED));
 	}
+	/* the GPU's pixels are what it drew (BoardMali): the CPU's cache lines of them are synced before they are read here */
+	{
+		uint64_t synced = mach_absolute_time();
+
+		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+			MiniIOSurfaceCPUSync(surfaces[layer]);
+		}
+		fStatSync += mach_absolute_time() - synced;
+	}
 	fOver = false;
 	/* fb_yuv: the video layers first, under the rest (see gYUV) */
 	for (unsigned layer = 0; gYUV != 0 && layer < SWAP_LAYERS; layer++) {
@@ -1947,18 +1974,19 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	}
 	absolutetime_to_nanoseconds(mach_absolute_time() - fStatSince, &nanos);
 	if (nanos >= 5 * NSEC_PER_SEC) {
-		uint64_t drawing, waiting, beat;
+		uint64_t drawing, waiting, beat, sync;
 		unsigned different;
 
 		absolutetime_to_nanoseconds(fStatDrawing, &drawing);
 		absolutetime_to_nanoseconds(fStatWaiting, &waiting);
 		absolutetime_to_nanoseconds(fStatBeatWait, &beat);
+		absolutetime_to_nanoseconds(fStatSync, &sync);
 		IOLog("MiniIOMobileFramebuffer: %u frames in %llu ms (%llu a second), %llu us each in the driver, after %llu us "
 		    "waiting for the GPU and, %u of them, %llu us for the next refresh; %u swaps waited for the frame before, "
-		    "%u gave up; %u swaps came a refresh late themselves\n", fStatFrames, nanos / NSEC_PER_MSEC,
+		    "%u gave up; %u swaps came a refresh late themselves; sync %llu us\n", fStatFrames, nanos / NSEC_PER_MSEC,
 		    fStatFrames * NSEC_PER_SEC / nanos, drawing / fStatFrames / NSEC_PER_USEC,
 		    waiting / fStatFrames / NSEC_PER_USEC, fStatOnBeat, fStatOnBeat ? beat / fStatOnBeat / NSEC_PER_USEC : 0,
-		    fStatHeld, fStatLost, fStatSwapsLate);
+		    fStatHeld, fStatLost, fStatSwapsLate, sync / NSEC_PER_USEC);
 		IOLog("MiniIOMobileFramebuffer: %u swaps came before the GPU work of their surface, %u of them shown without it\n",
 		    fStatStale, fStatStaleShown);
 		if (surfaces[0] != NULL) {
@@ -2005,7 +2033,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		}
 		bzero(fStatSurfaces, sizeof(fStatSurfaces));
 		fStatHeld = fStatLost = fStatOnBeat = 0;
-		fStatWaiting = fStatBeatWait = 0;
+		fStatWaiting = fStatBeatWait = fStatSync = 0;
 		reportFrameTimes();
 		if (fDiff) {
 			IOLog("MiniIOMobileFramebuffer: %llu pixels of the panel changed a frame, all within %u,%u to %u,%u\n",

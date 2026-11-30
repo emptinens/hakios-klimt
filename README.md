@@ -16,10 +16,10 @@ XNU + iOS 16.5 on the Xiaomi 15T Pro, with its Mali-G925 GPU driven from scratch
 | | Part | State |
 | :---: | --- | --- |
 | ✅ | Boot | LK → shim → XNU → iOS 16.5 → SpringBoard |
-| ✅ | CPU | all 8 cores, GICv3 interrupts |
+| ✅ | CPU | 7 cores (one drives the display), FDVFS 2.0–2.6 GHz, GICv3 interrupts |
 | ✅ | Storage | system image read from UFS |
 | ✅ | Display | composited by the GPU (OpenGL ES, no vsync from the panel yet) |
-| 🟡 | Touch | Goodix, polled; touches do not reach the UI yet |
+| ✅ | Touch | Goodix, polled over bit-banged SPI, ~40 Hz |
 | 🟡 | GPU | driver, panthor UAPI, Mesa, OpenGL ES 3.1; CoreAnimation draws through it; Metal next |
 | 🟡 | Battery | level only |
 | ❌ | Audio | no sound |

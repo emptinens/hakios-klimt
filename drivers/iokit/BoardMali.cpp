@@ -42,17 +42,24 @@ void hakios_mali_vm_destroy(void);
 int hakios_mali_vm_map(uint64_t va, uint64_t pa, uint32_t flags);
 int hakios_mali_vm_unmap(uint64_t va);
 int hakios_mali_vm_flush(uint64_t va, uint64_t size);
-int hakios_mali_group_create(unsigned nqueues);
+int hakios_mali_group_create(unsigned nqueues, uint64_t compute_mask, uint64_t fragment_mask, uint32_t max_compute,
+    uint32_t max_fragment);
 void hakios_mali_group_destroy(void);
 int hakios_mali_group_submit(unsigned queue, uint64_t stream_va, uint32_t stream_size, uint32_t *seq_out);
 int hakios_mali_seq_done(unsigned queue, uint32_t seq);
 uint32_t hakios_mali_queue_fatal(unsigned queue);
-void hakios_mali_irq_sleep(uint32_t us);
-int hakios_mali_heap_create(uint32_t chunk_size, uint32_t chunks, uint64_t *ctx_va, uint64_t *first_chunk_va);
+int hakios_mali_irq_sleep(uint32_t us);
+int hakios_mali_heap_create(uint32_t chunk_size, uint32_t chunks, uint32_t max_chunks, uint64_t *ctx_va,
+    uint64_t *first_chunk_va);
 void hakios_mali_heap_destroy(void);
+uint32_t hakios_mali_seq_value(unsigned queue);
+void hakios_mali_poll(void);
+void hakios_mali_dump(unsigned queue, const char *why);
+void hakios_mali_hang(void);
+int hakios_mali_hung(void);
+uint64_t hakios_mali_cycles(void);
 void HakiosMaliStart(void);
 }
-extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 
 #define MALI_BOS                1024u
 #define MALI_BO_MAX             (512ull << 20)
@@ -64,6 +71,113 @@ extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 
 static IOLock * gMaliLock;
 static bool gMaliOpen;                  /* a client has the GPU (under gMaliLock) */
+
+/*
+ * HakiosMali: stat (under gMaliLock): what the GPU's side did since the last line. Every MALI_STAT_PERIOD while there are
+ * submissions, at most MALI_STAT_LINES lines. gpu_us: from a submission to a queue that was idle, to the completion of the
+ * last one submitted to it, as seen by a wait (best-effort: a completion nobody waited for is seen late, or not).
+ */
+#define MALI_STAT_LINES         24u
+#define MALI_STAT_PERIOD        (5ull * NSEC_PER_SEC)
+#define MALI_STAT_QUEUES        3u
+#define MALI_STAT_SHADER_READY  0x140u          /* SHADER_READY_LO */
+static struct {
+	uint32_t submits, cleans, waits;
+	uint64_t submitTicks, cleanTicks, cleanBytes, waitTicks, gpuTicks;
+	uint32_t shaders;                       /* SHADER_READY, ORed while jobs were pending */
+	uint64_t since;                         /* when the period's first submission was made (0: none yet) */
+	uint32_t lines;
+	bool busy[MALI_STAT_QUEUES];
+	uint64_t busySince[MALI_STAT_QUEUES];
+	uint32_t busyLast[MALI_STAT_QUEUES];    /* the last sequence number submitted while busy */
+	uint64_t cycles, cyclesUs;              /* the GPU's cycle counter and the time, at the last line */
+	uint32_t subwaits, irqwakes;            /* submit waits that slept; sleeps ended by a job interrupt */
+	uint64_t subwaitTicks;
+} gStat;
+static bool gWaitSlept;                     /* (under gMaliLock) set by waitFences when it slept */
+
+static uint64_t
+statUs(uint64_t ticks)
+{
+	uint64_t ns = 0;
+
+	absolutetime_to_nanoseconds(ticks, &ns);
+	return ns / 1000;
+}
+
+static void
+statPrint(void)
+{
+	/* the GPU's clock since the last line: two counter reads (MHz = cycles per microsecond) */
+	uint64_t cycles = hakios_mali_cycles(), us = statUs(mach_absolute_time());
+	uint32_t mhz = gStat.cyclesUs != 0 && us > gStat.cyclesUs && cycles >= gStat.cycles ?
+	    (uint32_t) ((cycles - gStat.cycles) / (us - gStat.cyclesUs)) : 0;
+
+	gStat.cycles = cycles;
+	gStat.cyclesUs = us;
+	if (gStat.lines < MALI_STAT_LINES) {
+		gStat.lines++;
+		IOLog("HakiosMali: stat submits=%u submit_us=%u cleans=%u clean_kb=%u clean_us=%u waits=%u wait_us=%u gpu_us=%u "
+		    "shaders=%#x cyc=%uMHz subwait=%u subwait_us=%u irqwakes=%u\n", gStat.submits,
+		    gStat.submits ? (uint32_t) (statUs(gStat.submitTicks) / gStat.submits) : 0,
+		    gStat.cleans, (uint32_t) (gStat.cleanBytes / 1024), (uint32_t) statUs(gStat.cleanTicks), gStat.waits,
+		    (uint32_t) statUs(gStat.waitTicks), (uint32_t) statUs(gStat.gpuTicks), gStat.shaders, mhz, gStat.subwaits,
+		    (uint32_t) statUs(gStat.subwaitTicks), gStat.irqwakes);
+	}
+	gStat.subwaits = gStat.irqwakes = 0;
+	gStat.subwaitTicks = 0;
+	gStat.submits = gStat.cleans = gStat.waits = 0;
+	gStat.submitTicks = gStat.cleanTicks = gStat.cleanBytes = gStat.waitTicks = gStat.gpuTicks = 0;
+	gStat.shaders = 0;
+	gStat.since = 0;
+}
+
+/* a submission (its request began at `began`) is done; prints the period's line when it is due */
+static void
+statSubmitted(uint64_t began)
+{
+	uint64_t now = mach_absolute_time();
+
+	if (gStat.since == 0) {
+		gStat.since = began;
+	}
+	gStat.submits++;
+	gStat.submitTicks += now - began;
+	if (statUs(now - gStat.since) >= MALI_STAT_PERIOD / 1000) {
+		statPrint();
+	}
+}
+
+/* a stream was submitted to queue q as sequence number seq: the queue is busy from here until seq is seen done */
+static void
+statQueued(unsigned q, uint32_t seq)
+{
+	if (q < MALI_STAT_QUEUES) {
+		if (!gStat.busy[q]) {
+			gStat.busy[q] = true;
+			gStat.busySince[q] = mach_absolute_time();
+		}
+		gStat.busyLast[q] = seq;
+	}
+}
+
+/* queue q's sequence number seq was seen done */
+static void
+statDone(unsigned q, uint32_t seq)
+{
+	if (q < MALI_STAT_QUEUES && gStat.busy[q] && (int32_t) (seq - gStat.busyLast[q]) >= 0) {
+		gStat.gpuTicks += mach_absolute_time() - gStat.busySince[q];
+		gStat.busy[q] = false;
+	}
+}
+
+/* a wait that slept, from `began` */
+static void
+statWaited(uint64_t began)
+{
+	gStat.waits++;
+	gStat.waitTicks += mach_absolute_time() - began;
+}
 
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 
@@ -121,6 +235,8 @@ struct mali_bo {
 	MiniIOSurface * surface;                /* the IOSurface this buffer is (held), or NULL */
 	IOMemoryDescriptor * phys;              /* descriptor whose getPhysicalSegment the GPU mapping uses; NULL means memory */
 	uint64_t physOffset;                    /* added to every offset passed to phys (0 for ordinary BOs) */
+	bool cleaned;                           /* a surface: its pixels were cleaned at least once since it was made as a buffer */
+	uint32_t cleanSeed;                     /* ... at the surface's CPU-write seed read then */
 };
 
 enum { FENCE_NONE = 0, FENCE_PENDING, FENCE_SIGNALED };
@@ -162,7 +278,7 @@ class HakiosMaliUserClient : public IOUserClient
 	void attach(struct mali_syncobj * s, uint64_t point, struct mali_fence f);
 	IOReturn waitFences(uint32_t n, const uint32_t * handles, const uint64_t * points, bool all, bool forSubmit,
 	    bool available, int64_t timeout_ns, uint32_t * first);
-	IOReturn syncOps(const struct drm_panthor_obj_array * a, bool wait, struct mali_fence signal);
+	IOReturn syncOps(const struct drm_panthor_obj_array * a, bool wait, struct mali_fence signal, int queue);
 
 	IOReturn devQuery(struct drm_panthor_dev_query * r);
 	IOReturn boCreate(struct drm_panthor_bo_create * r);
@@ -247,6 +363,9 @@ HakiosMaliUserClient::releaseAll(void)
 	}
 	for (uint32_t i = 0; fBos != NULL && i < MALI_BOS; i++) {
 		if (fBos[i].memory != NULL) {
+			if (fBos[i].surface != NULL) {
+				MiniIOSurfaceGPUDrop(fBos[i].surface);
+			}
 			fBos[i].memory->complete();
 			fBos[i].memory->release();
 			fBos[i].memory = NULL;
@@ -320,12 +439,18 @@ HakiosMaliUserClient::fenceDone(struct mali_fence * f)
 {
 	if (f->state == FENCE_PENDING && (!fGroup || f->queue >= fGroupQueues || hakios_mali_seq_done(f->queue, f->seq))) {
 		f->state = FENCE_SIGNALED;              /* (a fence of a group that is gone is over too) */
+		statDone(f->queue, f->seq);
 	}
 	return f->state == FENCE_SIGNALED;
 }
 
-/* (under gMaliLock) every IOSurface buffer's cache lines cleaned and invalidated (DC CIVAC by physical address): the
- * GPU is not coherent, and the CPU reads and writes surfaces through cached mappings */
+/*
+ * (under gMaliLock) before a submission: the cache lines of each surface the CPU may have written since its last clean
+ * are cleaned (DC CIVAC by physical address; the GPU is not coherent with this processor's caches). A surface is cleaned
+ * when it was never cleaned, or when its CPU-write seed has moved since (MiniIOSurface.h: at every write lock and every
+ * write unlock). The seed is read before the clean, so a write during it is seen by the next one. Writes that are not
+ * under a lock are not seen.
+ */
 void
 HakiosMaliUserClient::flushSurfaces(void)
 {
@@ -334,19 +459,19 @@ HakiosMaliUserClient::flushSurfaces(void)
 		if (bo->memory == NULL || bo->surface == NULL) {
 			continue;
 		}
-		IOMemoryDescriptor * pmem = bo->phys != NULL ? bo->phys : bo->memory;
-		for (uint64_t off = 0; off < bo->size;) {
-			IOByteCount len = 0;
-			addr64_t pa = pmem->getPhysicalSegment(bo->physOffset + off, &len, kIOMemoryMapperNone);
-			if (pa == 0 || len == 0) {
-				break;
-			}
-			if (len > bo->size - off) {
-				len = (IOByteCount) (bo->size - off);
-			}
-			flush_dcache64(pa, (unsigned) len, true);
-			off += len;
+		uint32_t seed = bo->surface->shared()->seed;
+		if (bo->cleaned && bo->cleanSeed == seed) {
+			continue;
 		}
+		IOMemoryDescriptor * pmem = bo->phys != NULL ? bo->phys : bo->memory;
+		uint64_t began = mach_absolute_time();
+		uint64_t done = MiniIOSurfaceFlushPhys(pmem, bo->physOffset, bo->size);
+
+		gStat.cleans++;
+		gStat.cleanBytes += done;
+		gStat.cleanTicks += mach_absolute_time() - began;
+		bo->cleaned = true;
+		bo->cleanSeed = seed;
 	}
 }
 
@@ -426,6 +551,47 @@ HakiosMaliUserClient::attach(struct mali_syncobj * s, uint64_t point, struct mal
 }
 
 /*
+ * The stall watch (under gMaliLock): the queue whose fence a wait is on, its done seqno and since when it has been
+ * that. Restarts whenever the seqno moves.
+ */
+static struct {
+	bool armed;
+	unsigned queue;
+	uint32_t done;
+	uint64_t since;
+	bool dumped;
+} gWatch;
+
+/*
+ * (under gMaliLock) a wait is on a fence of `queue` that has not moved: after 1 s the GPU's state is dumped once, after 3 s
+ * the group is hung (terminated; its fences are signaled and its submissions refused until it is destroyed).
+ */
+static void
+watchStall(unsigned queue)
+{
+	uint64_t now = mach_absolute_time();
+	uint32_t done = hakios_mali_seq_value(queue);
+	if (!gWatch.armed || gWatch.queue != queue || gWatch.done != done) {
+		gWatch.armed = true;
+		gWatch.queue = queue;
+		gWatch.done = done;
+		gWatch.since = now;
+		gWatch.dumped = false;
+		return;
+	}
+	uint64_t us = statUs(now - gWatch.since);
+	if (us > 1000000ull && !gWatch.dumped) {
+		gWatch.dumped = true;
+		hakios_mali_dump(queue, "fence waited 1 s");
+	}
+	if (us > 3000000ull && !hakios_mali_hung()) {
+		IOLog("HakiosMali: queue %u seqno %u stalled for 3 s\n", queue, done);
+		hakios_mali_hang();
+		IOLog("HakiosMali: group hung, terminated\n");
+	}
+}
+
+/*
  * (called with gMaliLock held; returns with it held) Wait until all (or one) of the fences are signaled,
  * sleeping without the lock. forSubmit: a point with no fence yet is waited for, not refused.
  */
@@ -433,12 +599,13 @@ IOReturn
 HakiosMaliUserClient::waitFences(uint32_t n, const uint32_t * handles, const uint64_t * points, bool all, bool forSubmit,
     bool available, int64_t timeout_ns, uint32_t * first)
 {
-	uint64_t deadline;
+	uint64_t deadline, slept = 0;
 	clock_interval_to_deadline((uint32_t) (timeout_ns > 0 ? (timeout_ns > 10000000000LL ? 10000000000LL : timeout_ns) / 1000 : 0),
 	    NSEC_PER_USEC, &deadline);
 	for (;;) {
 		uint32_t done = 0;
 		int32_t one = -1;
+		int32_t pendQ = -1;                     /* a pending fence's queue (for the stall watch) */
 		for (uint32_t i = 0; i < n; i++) {
 			struct mali_syncobj * s = syncobj(handles[i]);
 			struct mali_fence f;
@@ -449,6 +616,9 @@ HakiosMaliUserClient::waitFences(uint32_t n, const uint32_t * handles, const uin
 			pointFence(s, points ? points[i] : 0, &f, &have);
 			if (!have && !forSubmit && !available) {
 				return kIOReturnBadArgument;    /* Linux: -EINVAL for a point with no fence */
+			}
+			if (have && f.state == FENCE_PENDING && fGroup && f.queue < fGroupQueues && pendQ < 0) {
+				pendQ = (int32_t) f.queue;
 			}
 			if ((available && have) || (!available && have && fenceDone(&f))) {
 				done++;
@@ -461,24 +631,52 @@ HakiosMaliUserClient::waitFences(uint32_t n, const uint32_t * handles, const uin
 			if (first != NULL) {
 				*first = one < 0 ? 0 : (uint32_t) one;
 			}
-			flushSurfaces();
+			if (slept != 0) {
+				statWaited(slept);
+			}
 			return kIOReturnSuccess;
 		}
 		if (timeout_ns <= 0 || mach_absolute_time() >= deadline) {
+			if (slept != 0) {
+				statWaited(slept);
+			}
 			return kIOReturnTimeout;
 		}
+		uint64_t now = mach_absolute_time();
+		if (slept == 0) {
+			slept = now;
+		}
+		/* a short nap while the job is likely to be near, a longer one once it is not: never past the deadline */
+		uint64_t since = statUs(now - slept), left = deadline > now ? statUs(deadline - now) : 0;
+		uint32_t nap = since < 2000U ? 100U : (since < 5000U ? 250U : 2000U);
+		nap = left == 0 ? 1U : (nap > left ? (uint32_t)left : nap);
+		if (pendQ >= 0) {
+			watchStall((unsigned) pendQ);
+		}
+		hakios_mali_poll();                     /* TILER_OOM: a queue waiting for heap is given a chunk */
+		gStat.shaders |= hakios_mali_reg(MALI_STAT_SHADER_READY);
+		gWaitSlept = true;
 		IOLockUnlock(gMaliLock);
-		hakios_mali_irq_sleep(2000);
+		if (hakios_mali_irq_sleep(nap)) {
+			gStat.irqwakes++;
+		}
 		IOLockLock(gMaliLock);
 		if (!fOwner) {
+			if (slept != 0) {
+				statWaited(slept);
+			}
 			return kIOReturnNotOpen;
 		}
 	}
 }
 
-/* A request's sync ops: its WAITs waited for (the CPU waits: no GPU-side dependency yet), or its SIGNALs given `signal` */
+/*
+ * A request's sync ops: its WAITs waited for (the CPU waits: no GPU-side dependency yet), or its SIGNALs given `signal`.
+ * queue: the submission's queue (-1: not a submission). A WAIT on a fence still pending on that same queue is not waited
+ * for: the queue runs its streams in order, so the stream being submitted runs after it.
+ */
 IOReturn
-HakiosMaliUserClient::syncOps(const struct drm_panthor_obj_array * a, bool wait, struct mali_fence signal)
+HakiosMaliUserClient::syncOps(const struct drm_panthor_obj_array * a, bool wait, struct mali_fence signal, int queue)
 {
 	struct drm_panthor_sync_op ops[MALI_ARRAY_MAX];
 	IOReturn ret = copyArray(a, ops, sizeof(ops[0]), MALI_ARRAY_MAX);
@@ -493,7 +691,22 @@ HakiosMaliUserClient::syncOps(const struct drm_panthor_obj_array * a, bool wait,
 			return kIOReturnBadArgument;
 		}
 		if (wait && !isSignal) {
+			struct mali_fence pending;
+			bool have = false;
+			uint64_t began = mach_absolute_time();
+
+			if (queue >= 0) {
+				pointFence(syncobj(ops[i].handle), point, &pending, &have);
+				if (have && pending.state == FENCE_PENDING && pending.queue == (uint8_t) queue) {
+					continue;
+				}
+			}
+			gWaitSlept = false;
 			ret = waitFences(1, &ops[i].handle, &point, true, true, false, 10000000000LL, NULL);
+			if (queue >= 0 && gWaitSlept) {
+				gStat.subwaits++;
+				gStat.subwaitTicks += mach_absolute_time() - began;
+			}
 			if (ret != kIOReturnSuccess) {
 				return ret;
 			}
@@ -787,6 +1000,9 @@ HakiosMaliUserClient::surfaceBuffer(struct hakios_mali_surface * r)
 	fBos[h].surface = s;                    /* (the hold is kept until the buffer goes) */
 	fBos[h].phys = s->memory;               /* the GPU maps from the parent, at the sub-range's offset */
 	fBos[h].physOffset = PAGE_SIZE;
+	fBos[h].cleaned = false;
+	fBos[h].cleanSeed = 0;
+	MiniIOSurfaceGPUHold(s);
 	r->handle = h + 1;
 	return kIOReturnSuccess;
 }
@@ -808,7 +1024,7 @@ HakiosMaliUserClient::vmBind(struct drm_panthor_vm_bind * r)
 		struct drm_panthor_vm_bind_op * op = &ops[i];
 		uint32_t type = op->flags & DRM_PANTHOR_VM_BIND_OP_TYPE_MASK;
 
-		ret = syncOps(&op->syncs, true, signaled);
+		ret = syncOps(&op->syncs, true, signaled, -1);
 		if (ret != kIOReturnSuccess) {
 			return ret;
 		}
@@ -845,7 +1061,7 @@ HakiosMaliUserClient::vmBind(struct drm_panthor_vm_bind * r)
 		} else {
 			return kIOReturnUnsupported;
 		}
-		ret = syncOps(&op->syncs, false, signaled);     /* done synchronously: its signals are signaled */
+		ret = syncOps(&op->syncs, false, signaled, -1); /* done synchronously: its signals are signaled */
 		if (ret != kIOReturnSuccess) {
 			return ret;
 		}
@@ -868,9 +1084,12 @@ HakiosMaliUserClient::groupCreate(struct drm_panthor_group_create * r)
 	if (ret != kIOReturnSuccess) {
 		return ret;
 	}
-	if (hakios_mali_group_create(r->queues.count) != 0) {
+	if (hakios_mali_group_create(r->queues.count, r->compute_core_mask, r->fragment_core_mask, r->max_compute_cores,
+	    r->max_fragment_cores) != 0) {
 		return kIOReturnError;
 	}
+	bzero(gStat.busy, sizeof(gStat.busy));          /* (the new group's sequence numbers start again) */
+	gWatch.armed = false;
 	fGroup = true;
 	fGroupQueues = r->queues.count;
 	r->group_handle = 1;
@@ -885,17 +1104,21 @@ HakiosMaliUserClient::groupSubmit(struct drm_panthor_group_submit * r)
 	if (!fGroup || r->group_handle != 1) {
 		return kIOReturnBadArgument;
 	}
+	if (hakios_mali_hung()) {
+		return kIOReturnError;                  /* terminated by the hang watchdog: GET_STATE says TIMEDOUT */
+	}
 	IOReturn ret = copyArray(&r->queue_submits, qs, sizeof(qs[0]), 8);
 	if (ret != kIOReturnSuccess) {
 		return ret;
 	}
+	uint64_t began = mach_absolute_time();
 	flushSurfaces();
 	for (uint32_t i = 0; i < r->queue_submits.count; i++) {
 		struct mali_fence none = { FENCE_NONE, 0, 0 };
 		if (qs[i].queue_index >= fGroupQueues) {
 			return kIOReturnBadArgument;
 		}
-		ret = syncOps(&qs[i].syncs, true, none);
+		ret = syncOps(&qs[i].syncs, true, none, (int) qs[i].queue_index);
 		if (ret != kIOReturnSuccess) {
 			return ret;
 		}
@@ -906,12 +1129,25 @@ HakiosMaliUserClient::groupSubmit(struct drm_panthor_group_submit * r)
 		if (hakios_mali_group_submit(qs[i].queue_index, qs[i].stream_addr, qs[i].stream_size, &seq) != 0) {
 			return kIOReturnBadArgument;
 		}
+		statQueued(qs[i].queue_index, seq);
+		gStat.shaders |= hakios_mali_reg(MALI_STAT_SHADER_READY);
 		struct mali_fence f = { FENCE_PENDING, (uint8_t) qs[i].queue_index, seq };
-		ret = syncOps(&qs[i].syncs, false, f);
+		ret = syncOps(&qs[i].syncs, false, f, -1);
 		if (ret != kIOReturnSuccess) {
 			return ret;
 		}
+		/* the ring has 256 windows: no more than 200 jobs in flight (bounded: 2 s, then the job is let go on) */
+		for (uint32_t n = 0; n < 4000 && fGroup && !hakios_mali_seq_done(qs[i].queue_index, seq - 200); n++) {
+			hakios_mali_poll();
+			IOLockUnlock(gMaliLock);
+			hakios_mali_irq_sleep(500);
+			IOLockLock(gMaliLock);
+			if (!fOwner) {
+				return kIOReturnNotOpen;
+			}
+		}
 	}
+	statSubmitted(began);
 	return kIOReturnSuccess;
 }
 
@@ -924,7 +1160,7 @@ HakiosMaliUserClient::heapCreate(struct drm_panthor_tiler_heap_create * r)
 		}
 		return kIOReturnBadArgument;
 	}
-	if (hakios_mali_heap_create(r->chunk_size, r->initial_chunk_count, &r->tiler_heap_ctx_gpu_va,
+	if (hakios_mali_heap_create(r->chunk_size, r->initial_chunk_count, r->max_chunks, &r->tiler_heap_ctx_gpu_va,
 	    &r->first_heap_chunk_gpu_va) != 0) {
 		return kIOReturnNoMemory;
 	}
@@ -1046,6 +1282,9 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 					r.groupState.fatal_queues |= 1u << q;
 				}
 			}
+			if (hakios_mali_hung()) {
+				r.groupState.state |= DRM_PANTHOR_GROUP_STATE_TIMEDOUT;
+			}
 		}
 		break;
 	case HAKIOS_MALI_SEL(DRM_PANTHOR_TILER_HEAP_CREATE):
@@ -1064,6 +1303,9 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 			ret = kIOReturnBadArgument;
 		} else {
 			/* (the caller unbinds it first; a page still in the GPU's VM would be the caller's own bug) */
+			if (fBos[r.close.handle - 1].surface != NULL) {
+				MiniIOSurfaceGPUDrop(fBos[r.close.handle - 1].surface);
+			}
 			fBos[r.close.handle - 1].memory->complete();
 			fBos[r.close.handle - 1].memory->release();
 			fBos[r.close.handle - 1].memory = NULL;

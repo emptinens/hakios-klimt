@@ -33,6 +33,7 @@ extern void hakios_thermal_init(void);          /* bsd/dev/board/thermal.c */
 extern void hakios_imu_init(void);              /* bsd/dev/board/imu.c */
 extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */
 extern void hakios_mali_init(void);             /* bsd/dev/board/mali.c */
+extern void hakios_cpufreq_mtk_init(void);      /* bsd/dev/board/cpufreq_mtk.c */
 extern void hakios_goodix_mtk_init(void);       /* bsd/dev/board/goodix_mtk.c */
 
 /* The touch screen: the driver of the controller this board has, if it lists one. */
@@ -117,6 +118,7 @@ hakios_drivers_init(void)
 	if (CONFIG_MALI_VALHALL) {
 		hakios_mali_init();    /* boot-arg mali=N: Mali Valhall / Immortalis GPU */
 	}
+	hakios_cpufreq_mtk_init();     /* boot-arg cpu_opp=0 keeps it off: the MediaTek clusters' clock (klimt) */
 	if (CONFIG_BACKLIGHT) {
 		hakios_backlight_init();  /* boot-arg backlight=N: the panel's light, hw.backlight.* */
 	}

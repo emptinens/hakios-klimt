@@ -132,6 +132,7 @@ static vm_offset_t mfg_rpc;
 static vm_offset_t clk_cfg_6;
 static vm_offset_t mbox0_sram;
 static vm_offset_t mbox0_reg;
+static vm_offset_t mali_pll;
 
 static uint32_t level;
 static bool mapped;
@@ -284,20 +285,20 @@ wake_gpueb(bool require_lp)
 }
 
 static bool
-send_gpufreq_ipi(uint32_t magic, uint32_t cmd, uint32_t arg, int32_t *ret_out)
+send_gpufreq_ipi_words(uint32_t magic, uint32_t cmd, uint32_t w2, uint32_t w4, uint32_t w5, uint32_t w6, int32_t *ret_out)
 {
 	if (rd(mbox0_reg + MBOX0_RECV) & (1U << GPUFREQ_IPI_PIN)) {
 		wr(mbox0_reg + MBOX0_CLR, 1U << GPUFREQ_IPI_PIN);
 	}
 
-	/* Match mtk_gpufreq_wrapper.ko gpufreq_ipi_to_gpueb: 8 words, magic at [0], cmd at [1], arg at [4] */
+	/* Match mtk_gpufreq_wrapper.ko gpufreq_ipi_to_gpueb: 8 words, magic at [0], cmd at [1], args at [2], [4], [5], [6] */
 	wr(mbox0_sram + MBOX0_GPUFREQ_SLOT_OFF + 0x00U, magic);
 	wr(mbox0_sram + MBOX0_GPUFREQ_SLOT_OFF + 0x04U, cmd);
-	wr(mbox0_sram + MBOX0_GPUFREQ_SLOT_OFF + 0x08U, 0U);
+	wr(mbox0_sram + MBOX0_GPUFREQ_SLOT_OFF + 0x08U, w2);
 	wr(mbox0_sram + MBOX0_GPUFREQ_SLOT_OFF + 0x0cU, 0U);
-	wr(mbox0_sram + MBOX0_GPUFREQ_SLOT_OFF + 0x10U, arg);
-	wr(mbox0_sram + MBOX0_GPUFREQ_SLOT_OFF + 0x14U, 0U);
-	wr(mbox0_sram + MBOX0_GPUFREQ_SLOT_OFF + 0x18U, 0U);
+	wr(mbox0_sram + MBOX0_GPUFREQ_SLOT_OFF + 0x10U, w4);
+	wr(mbox0_sram + MBOX0_GPUFREQ_SLOT_OFF + 0x14U, w5);
+	wr(mbox0_sram + MBOX0_GPUFREQ_SLOT_OFF + 0x18U, w6);
 	wr(mbox0_sram + MBOX0_GPUFREQ_SLOT_OFF + 0x1cU, 0U);
 	__asm__ volatile("dsb sy" ::: "memory");
 
@@ -316,9 +317,136 @@ send_gpufreq_ipi(uint32_t magic, uint32_t cmd, uint32_t arg, int32_t *ret_out)
 		sleep_us(10);
 	}
 	hakios_say("mali: gpufreq cmd=%u arg=%u IPI timeout (send=%#x recv=%#x rpc_sta=%#x)\n",
-	    cmd, arg, rd(mbox0_reg + MBOX0_SEND), rd(mbox0_reg + MBOX0_RECV),
+	    cmd, w4, rd(mbox0_reg + MBOX0_SEND), rd(mbox0_reg + MBOX0_RECV),
 	    rd(mfg_rpc + MFG_RPC_STATUS));
 	return false;
+}
+
+static bool
+send_gpufreq_ipi(uint32_t magic, uint32_t cmd, uint32_t arg, int32_t *ret_out)
+{
+	return send_gpufreq_ipi_words(magic, cmd, 0U, arg, 0U, 0U, ret_out);
+}
+
+/*
+ * GPU frequency: the GPUEB commits an operating point (DUAL_COMMIT: the GPU's and the stacks' rows of its table, 1612 MHz
+ * at row 0, 26 MHz less a row, 49 rows; default row 30 = 832 MHz, boot-arg mali_opp, 255: none). INIT_SHARED_MEM first, with
+ * the GPUEB's shared block: 0xfc810000 (phone.dts "mblock-52-me_GPUEB_SHARED", no-map), which is outside the window XNU runs
+ * in (hakios-klimt/klimt_display.c: 0x90000000 or 0x202000000), so no page of XNU's is given to the GPUEB.
+ */
+#define MALI_PLL_PHYS_BASE      0x4b810000ULL
+#define MALI_PLL_SIZE           0x1000ULL
+#define MALI_PLL_GPU_CON1       0x00cU          /* 0x4b81000c: the GPU's PLL; the stacks' at 0x4b81040c and 0x4b81080c */
+#define MALI_PLL_STACK0_CON1    0x40cU
+#define MALI_PLL_STACK1_CON1    0x80cU
+#define GPUFREQ_CMD_INIT_SHARED_MEM 0U
+#define GPUFREQ_CMD_DUAL_COMMIT 9U
+#define GPUFREQ_SHARED_MEM_PA   0xfc810000ULL
+#define GPUFREQ_SHARED_MEM_SIZE 0x4000U
+#define MALI_OPP_DEFAULT        30U
+#define MALI_OPP_OFF            255U
+#define MALI_OPP_TOP_MHZ        1612U
+#define MALI_OPP_STEP_MHZ       26U
+#define MALI_OPP_ROWS           50U
+#define MALI_CYCLE_COUNT_START  0x103U          /* GPU_COMMAND TIME (3), payload ENABLE (1): as stock mali_kbase writes it */
+#define MALI_CYCLE_COUNT_LO     0x90U
+#define MALI_CYCLE_COUNT_HI     0x94U
+#define MALI_FREQ_IPI_NONE      (-9999)         /* a ret printed when the GPUEB did not answer */
+
+/* a PLL's CON1 as its frequency in kHz: PCW * 26 MHz / 2^14, then 2^post */
+static uint64_t
+mali_pll_khz(uint32_t con1)
+{
+	uint64_t pcw = con1 & 0x3fffffULL;
+	uint32_t post = (con1 >> 24) & 7U;
+
+	return ((pcw * 26ULL * 1000ULL) >> 14) >> post;
+}
+
+static void
+mali_pll_read(uint32_t khz[3])
+{
+	khz[0] = (uint32_t)mali_pll_khz(rd(mali_pll + MALI_PLL_GPU_CON1));
+	khz[1] = (uint32_t)mali_pll_khz(rd(mali_pll + MALI_PLL_STACK0_CON1));
+	khz[2] = (uint32_t)mali_pll_khz(rd(mali_pll + MALI_PLL_STACK1_CON1));
+}
+
+/* The GPU's cycle counter (64 bits: the high word read again, so the pair is whole; bounded) */
+uint64_t hakios_mali_cycles(void);
+uint64_t
+hakios_mali_cycles(void)
+{
+	for (unsigned i = 0; i < 4U; i++) {
+		uint32_t hi = rd(mali_base + MALI_CYCLE_COUNT_HI);
+		uint32_t lo = rd(mali_base + MALI_CYCLE_COUNT_LO);
+
+		if (rd(mali_base + MALI_CYCLE_COUNT_HI) == hi) {
+			return ((uint64_t)hi << 32) | lo;
+		}
+	}
+	return 0;
+}
+
+/* The GPU's clock in MHz over `us` microseconds (its cycle counter's rise per microsecond; 0 if it does not count) */
+static uint32_t
+mali_mhz_over(uint32_t us)
+{
+	uint64_t c0 = hakios_mali_cycles();
+	uint64_t t0 = now_us();
+
+	sleep_us(us);
+	uint64_t c1 = hakios_mali_cycles();
+	uint64_t t1 = now_us();
+	return t1 > t0 ? (uint32_t)((c1 - c0) / (t1 - t0)) : 0U;
+}
+
+/* The cycle counter is started if it does not count (one command, then it runs on) */
+static void
+mali_cycles_start(void)
+{
+	uint64_t c0 = hakios_mali_cycles();
+
+	sleep_us(100);
+	if (hakios_mali_cycles() == c0) {
+		wr(mali_base + MALI_GPU_COMMAND, MALI_CYCLE_COUNT_START);
+	}
+}
+
+/* Boot: the GPU's operating point (see above). Never stops the GPU path: every answer is logged and the boot goes on. */
+static void
+mali_freq_setup(uint32_t magic)
+{
+	uint32_t opp = MALI_OPP_DEFAULT, khz[3], after[3], mhz_before, mhz_after = 0, target, sum = 0;
+	int32_t ret = MALI_FREQ_IPI_NONE;
+	bool sent;
+
+	(void)PE_parse_boot_argn("mali_opp", &opp, sizeof(opp));
+	mali_pll_read(khz);
+	mali_cycles_start();
+	mhz_before = mali_mhz_over(5000U);
+	hakios_say("mali: freq before pll=(%u,%u,%u)kHz cyc=%uMHz\n", khz[0], khz[1], khz[2], mhz_before);
+	if (opp >= MALI_OPP_ROWS) {
+		hakios_say("mali: freq not changed (mali_opp=%u)\n", opp);
+		return;
+	}
+
+	sent = send_gpufreq_ipi_words(magic, GPUFREQ_CMD_INIT_SHARED_MEM, 0U, (uint32_t)GPUFREQ_SHARED_MEM_PA,
+	    (uint32_t)(GPUFREQ_SHARED_MEM_PA >> 32), GPUFREQ_SHARED_MEM_SIZE, &ret);
+	hakios_say("mali: freq init ret=%d\n", sent ? ret : MALI_FREQ_IPI_NONE);
+
+	ret = MALI_FREQ_IPI_NONE;
+	sent = send_gpufreq_ipi_words(magic, GPUFREQ_CMD_DUAL_COMMIT, 0U, opp, opp, 0U, &ret);
+	hakios_say("mali: freq commit idx=%u ret=%d\n", opp, sent ? ret : MALI_FREQ_IPI_NONE);
+
+	target = MALI_OPP_TOP_MHZ - MALI_OPP_STEP_MHZ * opp;
+	for (unsigned i = 0; i < 3U; i++) {
+		sum += mali_mhz_over(5000U);
+	}
+	mhz_after = sum / 3U;
+	mali_pll_read(after);
+	bool ok = mhz_after != 0U && mhz_after * 100U >= target * 85U && mhz_after * 100U <= target * 115U;
+	hakios_say("mali: freq after pll=(%u,%u,%u)kHz cyc=%uMHz target=%uMHz ok=%u\n", after[0], after[1], after[2],
+	    mhz_after, target, ok ? 1U : 0U);
 }
 
 static bool
@@ -1283,6 +1411,19 @@ mali_irq_wait(uint64_t *pgd, uint64_t timeout_us)
 #define CSF_G0_CS_OUT(csi)  (0x4007200ULL + (uint64_t)(csi) * 0x100ULL)
 #define CSF_USER_DB(n)      (MALI_CSF_KERNEL_DB0 + (uint32_t)(n) * 0x10000U)
 
+/*
+ * CS interface words not used before: TILER_OOM in CS_REQ/CS_ACK, heap_start/heap_end in CS input, the heap's
+ * stats and address in CS output (panthor_fw.h's layout; the ring, user I/O and fault words match it)
+ */
+#define CS_REQ_TILER_OOM        (1U << 26)
+#define CS_IN_HEAP_START        0x20U
+#define CS_IN_HEAP_END          0x28U
+#define CS_OUT_STATUS_WAIT      0x18U
+#define CS_OUT_HEAP_VT_START    0xc0U
+#define CS_OUT_HEAP_VT_END      0xc4U
+#define CS_OUT_HEAP_FRAG_END    0xccU
+#define CS_OUT_HEAP_ADDRESS     0xd0U
+
 /* Kernel doorbell for CS csi of group 0: CSG_DB_REQ bit toggle, GLB_DB_REQ slot 0, DB0 */
 static void
 csf_g0_ring_cs(uint64_t *pgd, uint64_t csg_in_va, uint64_t csg_out_va,
@@ -1499,7 +1640,8 @@ csf_c6_user_vm(uint64_t *pgd, volatile uint32_t *glb_in, const volatile uint32_t
 #define MALI_KVA_SYNC           0xffff00100000ULL       /* one page: queue q's seqno at +q * 8 */
 #define MALI_KVA_HEAP_CTX       0xffff00200000ULL       /* the tiler heap's context (one page) */
 #define MALI_KVA_HEAP_CHUNKS    0xffff01000000ULL       /* its chunks, one after the other */
-#define MALI_HEAP_CHUNKS_MAX    32U
+#define MALI_HEAP_CHUNKS_MAX    64U
+#define MALI_HEAP_BYTES_MAX     (128ULL << 20)  /* the heap's chunks, initial and grown */
 
 struct mali_api_queue {
 	volatile uint64_t *ring;
@@ -1526,6 +1668,10 @@ static struct {
 	void *heap_chunk[MALI_HEAP_CHUNKS_MAX];
 	unsigned heap_nchunks;
 	uint32_t heap_chunk_size;
+	uint32_t heap_max_chunks;
+	uint64_t heap_ptr;              /* heap_start/heap_end the firmware gets: the newest chunk, encoded */
+	bool hung;                      /* the group was terminated by the hang watchdog */
+	uint32_t oom_logged;
 } mali_api;
 
 int hakios_mali_ready(void);
@@ -1536,7 +1682,8 @@ void hakios_mali_vm_destroy(void);
 int hakios_mali_vm_map(uint64_t va, uint64_t pa, uint32_t flags);
 int hakios_mali_vm_unmap(uint64_t va);
 int hakios_mali_vm_flush(uint64_t va, uint64_t size);
-int hakios_mali_group_create(unsigned nqueues);
+int hakios_mali_group_create(unsigned nqueues, uint64_t compute_mask, uint64_t fragment_mask, uint32_t max_compute,
+    uint32_t max_fragment);
 void hakios_mali_group_destroy(void);
 int hakios_mali_group_submit(unsigned queue, uint64_t stream_va, uint32_t stream_size, uint32_t *seq_out);
 int hakios_mali_group_wait(unsigned queue, uint32_t seq, uint32_t timeout_ms, uint32_t *fatal_out);
@@ -1701,8 +1848,28 @@ mali_api_slot_terminate(void)
 	return ack & 0x7U;
 }
 
+/*
+ * The cores a group may use, as a mask within SHADER_PRESENT (the request's mask, or all of them if it has none of them):
+ * *count is how many of them it may use at once, the request's max (0: no limit) if fewer.
+ */
+static uint32_t
+mali_api_cores(uint64_t want, uint32_t present, uint32_t max, uint32_t *count)
+{
+	uint32_t mask = (uint32_t)want & present;
+
+	if (mask == 0) {
+		mask = present;
+	}
+	*count = (uint32_t)__builtin_popcount(mask);
+	if (max != 0 && max < *count) {
+		*count = max;
+	}
+	return mask;
+}
+
 int
-hakios_mali_group_create(unsigned nqueues)
+hakios_mali_group_create(unsigned nqueues, uint64_t compute_mask, uint64_t fragment_mask, uint32_t max_compute,
+    uint32_t max_fragment)
 {
 	uint64_t *pgd = mali_api.pgd;
 	bool ok = true;
@@ -1711,6 +1878,7 @@ hakios_mali_group_create(unsigned nqueues)
 	}
 	const uint64_t csg_in_va = 0x4003000ULL, csg_out_va = 0x4007000ULL;
 	const uint64_t leaf_rw = 0x65bULL | (1ULL << 54);
+	mali_api.hung = false;
 
 	/*
 	 * Slot 0 must not be running when a new group is started in it: a START on a running slot is not
@@ -1766,6 +1934,9 @@ hakios_mali_group_create(unsigned nqueues)
 		csf_write_gpu_u32(pgd, in + 0x10U, (uint32_t)ring_va);
 		csf_write_gpu_u32(pgd, in + 0x14U, (uint32_t)(ring_va >> 32));
 		csf_write_gpu_u32(pgd, in + 0x18U, MALI_API_RING_SIZE);
+		for (uint32_t off = CS_IN_HEAP_START; off < CS_IN_HEAP_END + 8U; off += 4U) {
+			csf_write_gpu_u32(pgd, in + off, 0U);   /* only the answer to a TILER_OOM sets them */
+		}
 		csf_write_gpu_u32(pgd, in + 0x30U, (uint32_t)mali_api.uin_va[q]);
 		csf_write_gpu_u32(pgd, in + 0x34U, (uint32_t)(mali_api.uin_va[q] >> 32));
 		csf_write_gpu_u32(pgd, in + 0x38U, (uint32_t)mali_api.uout_va[q]);
@@ -1775,16 +1946,21 @@ hakios_mali_group_create(unsigned nqueues)
 			csf_write_gpu_u32(pgd, in + off, 0U);
 		}
 		csf_write_gpu_u32(pgd, in + 0x0cU, 0xffffffffU);
-		csf_write_gpu_u32(pgd, in + 0x00U, (ack0 & 0x80000000U) | 0x1500U | 1U); /* START + IDLE_ENABLE */
+		csf_write_gpu_u32(pgd, in + 0x00U, (ack0 & (0x80000000U | CS_REQ_TILER_OOM)) | 0x1500U | 1U); /* START + IDLE_ENABLE */
 	}
 
-	uint32_t core_mask = rd(mali_base + MALI_SHADER_PRESENT_LO);
-	csf_write_gpu_u32(pgd, csg_in_va + 0x20U, core_mask);
+	uint32_t present = rd(mali_base + MALI_SHADER_PRESENT_LO);
+	uint32_t n_compute = 0, n_fragment = 0;
+	uint32_t allow_c = mali_api_cores(compute_mask, present, max_compute, &n_compute);
+	uint32_t allow_f = mali_api_cores(fragment_mask, present, max_fragment, &n_fragment);
+	/* CSG_EP_REQ: compute endpoints [7:0], fragment [15:8], tiler [19:16] (one), priority [31:28] (0) */
+	uint32_t ep_req = (n_compute & 0xffU) | ((n_fragment & 0xffU) << 8) | (1U << 16);
+	csf_write_gpu_u32(pgd, csg_in_va + 0x20U, allow_c);
 	csf_write_gpu_u32(pgd, csg_in_va + 0x24U, 0U);
-	csf_write_gpu_u32(pgd, csg_in_va + 0x28U, core_mask);
+	csf_write_gpu_u32(pgd, csg_in_va + 0x28U, allow_f);
 	csf_write_gpu_u32(pgd, csg_in_va + 0x2cU, 0U);
 	csf_write_gpu_u32(pgd, csg_in_va + 0x30U, 1U);
-	csf_write_gpu_u32(pgd, csg_in_va + 0x34U, 0x00010101U);
+	csf_write_gpu_u32(pgd, csg_in_va + 0x34U, ep_req);
 	csf_write_gpu_u32(pgd, csg_in_va + 0x54U, 3U);                         /* CSG_UID */
 	csf_write_gpu_u32(pgd, csg_in_va + 0x50U, 1U);                         /* AS1 */
 	csf_write_gpu_u32(pgd, csg_in_va + 0x40U, (uint32_t)mali_api.susp_va);
@@ -1804,7 +1980,8 @@ hakios_mali_group_create(unsigned nqueues)
 		if ((csg_ack & 0x17U) == (csg_req & 0x17U) && (cs_ack & 0x7U) == 1U) {
 			mali_api.group_live = true;
 			mali_api.nqueues = nqueues;
-			hakios_say("mali: api group up queues=%u\n", nqueues);
+			hakios_say("mali: api group up queues=%u ep_req=%#x allow_c=%#x allow_f=%#x\n", nqueues, ep_req, allow_c,
+			    allow_f);
 			return 0;
 		}
 		sleep_us(100);
@@ -1884,15 +2061,21 @@ hakios_mali_group_submit(unsigned queue, uint64_t stream_va, uint32_t stream_siz
 /* Has queue `queue` passed sequence number `seq`? Acknowledges group 0's CSG_IRQ_REQ on the way. */
 int hakios_mali_seq_done(unsigned queue, uint32_t seq);
 uint32_t hakios_mali_queue_fatal(unsigned queue);
-void hakios_mali_irq_sleep(uint32_t us);
-int hakios_mali_heap_create(uint32_t chunk_size, uint32_t chunks, uint64_t *ctx_va, uint64_t *first_chunk_va);
+int hakios_mali_irq_sleep(uint32_t us);
+int hakios_mali_heap_create(uint32_t chunk_size, uint32_t chunks, uint32_t max_chunks, uint64_t *ctx_va,
+    uint64_t *first_chunk_va);
 void hakios_mali_heap_destroy(void);
+uint32_t hakios_mali_seq_value(unsigned queue);
+void hakios_mali_poll(void);
+void hakios_mali_dump(unsigned queue, const char *why);
+void hakios_mali_hang(void);
+int hakios_mali_hung(void);
 
 int
 hakios_mali_seq_done(unsigned queue, uint32_t seq)
 {
 	bool ok = true;
-	if (!mali_api.group_live || queue >= mali_api.nqueues) {
+	if (!mali_api.group_live || queue >= mali_api.nqueues || mali_api.hung) {
 		return 1;                               /* nothing more will come: what waited on it is over */
 	}
 	uint32_t irq_req = csf_read_gpu_u32(mali_api.pgd, 0x4007000ULL + 0x0cU, &ok);
@@ -1913,13 +2096,16 @@ hakios_mali_queue_fatal(unsigned queue)
 	return csf_read_gpu_u32(mali_api.pgd, CSF_G0_CS_OUT(queue) + 0x84U, &ok);
 }
 
-/* Sleep until the next JOB interrupt or `us`, whichever first (without touching the GPU: no lock needed) */
-void
+/*
+ * Sleep until the next JOB interrupt or `us`, whichever first (without touching the GPU: no lock needed). Returns 1 when an
+ * interrupt ended it, 0 when the time ran out (or there is no interrupt).
+ */
+int
 hakios_mali_irq_sleep(uint32_t us)
 {
 	if (!mali_irq_attached) {
 		sleep_us(us);
-		return;
+		return 0;
 	}
 	uint32_t seen = __atomic_load_n(&mali_irq_job_count, __ATOMIC_ACQUIRE);
 	assert_wait_timeout((event_t)&mali_irq_event, THREAD_UNINT, us, NSEC_PER_USEC);
@@ -1928,22 +2114,27 @@ hakios_mali_irq_sleep(uint32_t us)
 	} else {
 		(void)thread_block(THREAD_CONTINUE_NULL);
 	}
+	return __atomic_load_n(&mali_irq_job_count, __ATOMIC_ACQUIRE) != seen ? 1 : 0;
 }
 
 /*
  * The tiler heap (panthor_heap.c's shape): a zeroed context page and `chunks` chunks in the user VM's
  * kernel half, linked through each chunk's first 8 bytes (next chunk's VA | its size >> 12), the last
- * made first. v2: the initial chunks only; the firmware's out-of-memory requests are not answered yet.
+ * made first. Later chunks come from hakios_mali_poll (TILER_OOM), up to max_chunks and 128 MB in all.
  */
 int
-hakios_mali_heap_create(uint32_t chunk_size, uint32_t chunks, uint64_t *ctx_va, uint64_t *first_chunk_va)
+hakios_mali_heap_create(uint32_t chunk_size, uint32_t chunks, uint32_t max_chunks, uint64_t *ctx_va,
+    uint64_t *first_chunk_va)
 {
 	const uint64_t leaf_rw = 0x65bULL | (1ULL << 54);
-	if (!mali_api.vm_live || mali_api.heap_live || chunks == 0 || chunks > MALI_HEAP_CHUNKS_MAX ||
-	    chunk_size < 0x40000U || chunk_size > 0x2000000U || (chunk_size & 0xfffU) != 0 ||
-	    (uint64_t)chunk_size * chunks > (64ULL << 20)) {
+	uint32_t cap = max_chunks < MALI_HEAP_CHUNKS_MAX ? max_chunks : MALI_HEAP_CHUNKS_MAX;
+	/* chunk size in [128k, 8M] (panthor's UAPI); the header keeps size >> 12 in 12 bits */
+	if (!mali_api.vm_live || mali_api.heap_live || chunks == 0 || chunks > cap ||
+	    chunk_size < 0x20000U || chunk_size > 0x800000U || (chunk_size & 0xfffU) != 0 ||
+	    (uint64_t)chunk_size * chunks > MALI_HEAP_BYTES_MAX) {
 		return -1;
 	}
+	mali_api.heap_max_chunks = cap;
 	mali_api.heap_ctx = mali_kmem_alloc(MALI_PAGE_SIZE);
 	if (mali_api.heap_ctx == NULL ||
 	    !mali_vm_map_kmem(&mali_api.vm, MALI_KVA_HEAP_CTX, mali_api.heap_ctx, MALI_PAGE_SIZE, leaf_rw)) {
@@ -1966,6 +2157,7 @@ hakios_mali_heap_create(uint32_t chunk_size, uint32_t chunks, uint64_t *ctx_va, 
 	(void)hakios_mali_vm_flush(MALI_KVA_HEAP_CTX, MALI_KVA_HEAP_CHUNKS + (uint64_t)chunks * chunk_size - MALI_KVA_HEAP_CTX);
 	*ctx_va = MALI_KVA_HEAP_CTX;
 	*first_chunk_va = prev;
+	mali_api.heap_ptr = (prev & ~0xfffULL) | (chunk_size >> 12);
 	mali_api.heap_live = true;
 	hakios_say("mali: api heap chunks=%u size=%#x first=%#llx\n", chunks, chunk_size, prev);
 	return 0;
@@ -1990,7 +2182,181 @@ hakios_mali_heap_destroy(void)
 	    mali_api.heap_chunk_size - MALI_KVA_HEAP_CTX);
 	kmem_free(kernel_map, (vm_offset_t)mali_api.heap_ctx, round_page(MALI_PAGE_SIZE));
 	mali_api.heap_nchunks = 0;
+	mali_api.heap_ptr = 0;
 	mali_api.heap_live = false;
+}
+
+/*
+ * One more chunk for the heap (panthor_heap_grow's shape: the chunk's header holds size >> 12 and no next, and its
+ * address goes to the firmware with the size in the low bits). Returns 0 when the limit is reached or the memory is
+ * not there; *idx_out is the chunk's index. Thread context only (it allocates and maps).
+ */
+static uint64_t
+mali_heap_grow(int *idx_out)
+{
+	*idx_out = -1;
+	if (!mali_api.heap_live || mali_api.heap_nchunks >= mali_api.heap_max_chunks ||
+	    (uint64_t)(mali_api.heap_nchunks + 1U) * mali_api.heap_chunk_size > MALI_HEAP_BYTES_MAX) {
+		return 0;
+	}
+	const uint32_t i = mali_api.heap_nchunks;
+	const uint32_t size = mali_api.heap_chunk_size;
+	const uint64_t va = MALI_KVA_HEAP_CHUNKS + (uint64_t)i * size;
+	const uint64_t leaf_rw = 0x65bULL | (1ULL << 54);
+	void *c = mali_kmem_alloc(size);
+	if (c == NULL) {
+		return 0;
+	}
+	if (!mali_vm_map_kmem(&mali_api.vm, va, c, size, leaf_rw)) {
+		kmem_free(kernel_map, (vm_offset_t)c, round_page(size));
+		return 0;
+	}
+	*(volatile uint64_t *)c = 0ULL;         /* no next chunk: the firmware links it in */
+	mali_flush_range(c, 64U);
+	(void)hakios_mali_vm_flush(va, size);
+	mali_api.heap_chunk[i] = c;
+	mali_api.heap_nchunks++;
+	*idx_out = (int)i;
+	mali_api.heap_ptr = (va & ~0xfffULL) | (size >> 12);
+	return mali_api.heap_ptr;
+}
+
+/*
+ * TILER_OOM (panthor's group_process_tiler_oom): a queue whose CS_REQ TILER_OOM differs from CS_ACK has run out of heap.
+ * It gets a chunk (or 0 at the limit) as heap_start = heap_end, then its request is acknowledged (CS_REQ takes CS_ACK's
+ * bit) and its doorbell rung. Called under gMaliLock in thread context (it may allocate); no interrupt context.
+ */
+void
+hakios_mali_poll(void)
+{
+	bool ok = true;
+	if (!mali_api.group_live || mali_api.hung) {
+		return;
+	}
+	for (unsigned q = 0; q < mali_api.nqueues; q++) {
+		const uint64_t in = CSF_G0_CS_IN(q), out = CSF_G0_CS_OUT(q);
+		uint32_t req = csf_read_gpu_u32(mali_api.pgd, in + 0x00U, &ok);
+		uint32_t ack = csf_read_gpu_u32(mali_api.pgd, out + 0x00U, &ok);
+		if (!ok || ((req ^ ack) & CS_REQ_TILER_OOM) == 0U) {
+			continue;
+		}
+		int idx = -1;
+		uint64_t ptr = mali_heap_grow(&idx);
+		csf_write_gpu_u32(mali_api.pgd, in + CS_IN_HEAP_START, (uint32_t)ptr);
+		csf_write_gpu_u32(mali_api.pgd, in + CS_IN_HEAP_START + 4U, (uint32_t)(ptr >> 32));
+		csf_write_gpu_u32(mali_api.pgd, in + CS_IN_HEAP_END, (uint32_t)ptr);
+		csf_write_gpu_u32(mali_api.pgd, in + CS_IN_HEAP_END + 4U, (uint32_t)(ptr >> 32));
+		csf_write_gpu_u32(mali_api.pgd, in + 0x00U, (req & ~CS_REQ_TILER_OOM) | (ack & CS_REQ_TILER_OOM));
+		csf_g0_ring_cs(mali_api.pgd, 0x4003000ULL, 0x4007000ULL, mali_api.glb_in, mali_api.glb_out, q);
+		if (mali_api.oom_logged < 8U) {
+			mali_api.oom_logged++;
+			uint32_t vt_start = csf_read_gpu_u32(mali_api.pgd, out + CS_OUT_HEAP_VT_START, &ok);
+			uint32_t vt_end = csf_read_gpu_u32(mali_api.pgd, out + CS_OUT_HEAP_VT_END, &ok);
+			uint32_t frag_end = csf_read_gpu_u32(mali_api.pgd, out + CS_OUT_HEAP_FRAG_END, &ok);
+			hakios_say("mali: tiler oom q=%u chunk=%d total=%u ptr=%#llx vt=%u..%u frag_end=%u\n", q, idx,
+			    mali_api.heap_nchunks, ptr, vt_start, vt_end, frag_end);
+		}
+	}
+}
+
+static unsigned mali_dumps;
+
+/* The queue's done sequence number (its CPU-side copy, as the waits read it) */
+uint32_t
+hakios_mali_seq_value(unsigned queue)
+{
+	if (!mali_api.group_live || queue >= mali_api.nqueues) {
+		return 0;
+	}
+	mali_inval_range((const void *)&mali_api.sync[queue * 2U], 4U);
+	return mali_api.sync[queue * 2U];
+}
+
+/*
+ * A stall's state: the group's and every queue's interface words, the GPU's fault and shader state, the heap. At most
+ * four per boot (each is a few dozen lines of the serial log).
+ */
+void
+hakios_mali_dump(unsigned queue, const char *why)
+{
+	if (mali_dumps >= 4U || !mali_api.group_live || queue >= mali_api.nqueues) {
+		return;
+	}
+	mali_dumps++;
+	uint64_t *pgd = mali_api.pgd;
+	bool ok = true;
+	const uint64_t csg_in = 0x4003000ULL, csg_out = 0x4007000ULL;
+	hakios_say("mali: DUMP %u (%s) stalled queue=%u seq last=%u done=%u hung=%u\n", mali_dumps, why, queue,
+	    mali_api.q[queue].seq, hakios_mali_seq_value(queue), mali_api.hung ? 1U : 0U);
+	for (unsigned q = 0; q < mali_api.nqueues; q++) {
+		const uint64_t in = CSF_G0_CS_IN(q), out = CSF_G0_CS_OUT(q), uo = mali_api.uout_va[q];
+		uint64_t extract = ((uint64_t)csf_read_gpu_u32(pgd, uo + 0x04U, &ok) << 32) |
+		    csf_read_gpu_u32(pgd, uo + 0x00U, &ok);
+		hakios_say("mali: DUMP cs%u insert=%#llx extract=%#llx seq=%u req=%#x ack=%#x status_wait=%#x\n", q,
+		    (unsigned long long)mali_api.q[q].insert, (unsigned long long)extract, mali_api.q[q].seq,
+		    csf_read_gpu_u32(pgd, in + 0x00U, &ok), csf_read_gpu_u32(pgd, out + 0x00U, &ok),
+		    csf_read_gpu_u32(pgd, out + CS_OUT_STATUS_WAIT, &ok));
+		hakios_say("mali: DUMP cs%u fault=%#x fatal=%#x fault_info=%#llx fatal_info=%#llx heap start=%#llx end=%#llx\n",
+		    q, csf_read_gpu_u32(pgd, out + 0x80U, &ok), csf_read_gpu_u32(pgd, out + 0x84U, &ok),
+		    (unsigned long long)(((uint64_t)csf_read_gpu_u32(pgd, out + 0x8cU, &ok) << 32) |
+		    csf_read_gpu_u32(pgd, out + 0x88U, &ok)),
+		    (unsigned long long)(((uint64_t)csf_read_gpu_u32(pgd, out + 0x94U, &ok) << 32) |
+		    csf_read_gpu_u32(pgd, out + 0x90U, &ok)),
+		    (unsigned long long)(((uint64_t)csf_read_gpu_u32(pgd, in + CS_IN_HEAP_START + 4U, &ok) << 32) |
+		    csf_read_gpu_u32(pgd, in + CS_IN_HEAP_START, &ok)),
+		    (unsigned long long)(((uint64_t)csf_read_gpu_u32(pgd, in + CS_IN_HEAP_END + 4U, &ok) << 32) |
+		    csf_read_gpu_u32(pgd, in + CS_IN_HEAP_END, &ok)));
+		hakios_say("mali: DUMP cs%u heap vt=%u..%u frag_end=%u addr=%#x\n", q,
+		    csf_read_gpu_u32(pgd, out + CS_OUT_HEAP_VT_START, &ok), csf_read_gpu_u32(pgd, out + CS_OUT_HEAP_VT_END, &ok),
+		    csf_read_gpu_u32(pgd, out + CS_OUT_HEAP_FRAG_END, &ok), csf_read_gpu_u32(pgd, out + CS_OUT_HEAP_ADDRESS, &ok));
+	}
+	hakios_say("mali: DUMP csg req=%#x ack=%#x state=%u ep cur=%#x req=%#x irq req=%#x ack=%#x db req=%#x ack=%#x\n",
+	    csf_read_gpu_u32(pgd, csg_in + 0x00U, &ok), csf_read_gpu_u32(pgd, csg_out + 0x00U, &ok),
+	    csf_read_gpu_u32(pgd, csg_out + 0x18U, &ok) & 0x7U, csf_read_gpu_u32(pgd, csg_out + 0x10U, &ok),
+	    csf_read_gpu_u32(pgd, csg_out + 0x14U, &ok), csf_read_gpu_u32(pgd, csg_out + 0x0cU, &ok),
+	    csf_read_gpu_u32(pgd, csg_in + 0x0cU, &ok), csf_read_gpu_u32(pgd, csg_in + 0x08U, &ok),
+	    csf_read_gpu_u32(pgd, csg_out + 0x08U, &ok));
+	hakios_say("mali: DUMP glb req=%#x ack=%#x db req=%#x ack=%#x\n", mali_api.glb_in[0], mali_api.glb_out[0],
+	    mali_api.glb_in[2], mali_api.glb_out[2]);
+	hakios_say("mali: DUMP gpu mcu=%#x fault=%#x(%#llx) shader_ready=%#x tiler_ready=%#x\n",
+	    rd(mali_base + MALI_MCU_STATUS), rd(mali_base + MALI_GPU_FAULTSTATUS),
+	    (unsigned long long)(((uint64_t)rd(mali_base + MALI_GPU_FAULTADDR_HI) << 32) | rd(mali_base + MALI_GPU_FAULTADDR_LO)),
+	    rd(mali_base + MALI_SHADER_READY_LO), rd(mali_base + MALI_TILER_READY_LO));
+	for (unsigned as = 0; as <= 1U; as++) {
+		hakios_say("mali: DUMP as%u fault=%#x(%#llx)\n", as, rd(mali_base + MALI_AS_REG(as, 0x1cU)),
+		    (unsigned long long)(((uint64_t)rd(mali_base + MALI_AS_REG(as, 0x24U)) << 32) |
+		    rd(mali_base + MALI_AS_REG(as, 0x20U))));
+	}
+	if (mali_api.heap_live) {
+		mali_inval_range(mali_api.heap_ctx, 64U);
+		const volatile uint64_t *ctx = (const volatile uint64_t *)mali_api.heap_ctx;
+		hakios_say("mali: DUMP heap ctx[64B]=%#llx %#llx %#llx %#llx %#llx %#llx %#llx %#llx chunks=%u size=%#x ptr=%#llx\n",
+		    (unsigned long long)ctx[0], (unsigned long long)ctx[1], (unsigned long long)ctx[2],
+		    (unsigned long long)ctx[3], (unsigned long long)ctx[4], (unsigned long long)ctx[5],
+		    (unsigned long long)ctx[6], (unsigned long long)ctx[7], mali_api.heap_nchunks, mali_api.heap_chunk_size,
+		    (unsigned long long)mali_api.heap_ptr);
+	}
+}
+
+/*
+ * The hang watchdog's action: the group's CSG is terminated, and from now on its fences are over (seq_done) and its
+ * submissions refused, until the group is destroyed and created again.
+ */
+void
+hakios_mali_hang(void)
+{
+	if (!mali_api.group_live || mali_api.hung) {
+		return;
+	}
+	uint32_t ended = mali_api_slot_terminate();
+	mali_api.hung = true;
+	hakios_say("mali: group hung, terminated (slot state %u)\n", ended);
+}
+
+int
+hakios_mali_hung(void)
+{
+	return mali_api.hung ? 1 : 0;
 }
 
 /* 0: seq reached; 1: timed out; 2: the queue took a fatal error (fatal_out) */
@@ -2709,6 +3075,8 @@ csf_c2_bind_queue(uint64_t *pgd, uint64_t pgd_pa, vm_offset_t glb_in_va, vm_offs
 
 	/* Hand slot 0, CS0..2's user I/O and AS1 to the HakiosMali service */
 	(void)v11_phase2_suspend(pgd, csg_in_va, csg_out_va, cs_out_va, glb_in, glb_out);
+	/* the GPU's frequency, with the group suspended and before the service takes it (never stops the path: see above) */
+	mali_freq_setup(rd(mbox0_sram + MBOX0_GPR13_OFF));
 	mali_api.pgd = pgd;
 	mali_api.glb_in = glb_in;
 	mali_api.glb_out = glb_out;
@@ -3061,6 +3429,7 @@ hakios_mali_init(void)
 	clk_cfg_6 = ml_io_map(CLK_CFG_6_PHYS_BASE, CLK_CFG_6_SIZE);
 	mbox0_sram = ml_io_map(MBOX0_SRAM_PHYS_BASE, MBOX0_SRAM_SIZE);
 	mbox0_reg = ml_io_map(MBOX0_REG_PHYS_BASE, MBOX0_REG_SIZE);
+	mali_pll = ml_io_map(MALI_PLL_PHYS_BASE, MALI_PLL_SIZE);
 	mapped = true;
 
 	if (kernel_thread_start(mali_thread, NULL, &thread) == KERN_SUCCESS) {

@@ -24,7 +24,7 @@
 // reserved as a GPU carveout (for Mali CSF PT/FW within the EMI MPU window),
 // leaving [0x202000000, 0x33fe00000) for XNU.
 #define KLIMT_SYSTEM_PHYS_BASE 0x202000000ULL
-#define KLIMT_SYSTEM_MEM_SIZE  0xBA000000ULL // 0xBC000000 - 0x2000000 (keeps upper bound unchanged)
+#define KLIMT_SYSTEM_MEM_SIZE  0x13DE00000ULL // 0x33fe00000 - 0x202000000: the window to the top of System RAM (5 GB, above 4 GB)
 #define PANIC_LOG_RESERVE 0x00100000ULL // 1 MiB
 #define PANIC_LOG_SIZE    0x00080000ULL // 512 KiB
 #define NVRAM_BANK_SIZE   0x00002000ULL // 8 KiB
@@ -227,7 +227,22 @@ static int64_t psci_cpu_on(uint64_t target_cpu, uint64_t entry_point, uint64_t c
 
 // Background display refresh loop on Core 3 (A720), leaving all big/prime cores for XNU
 void core1_refresh_loop(void) {
+    // Paced by the generic timer (120 Hz): the old busy loop's period followed the core's clock.
+    uint64_t freq, now, next;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+    const uint64_t period = (freq ? freq : 13000000ULL) / 120ULL;
+    __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(next));
     while (1) {
+        do {
+            __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(now));
+        } while ((int64_t)(now - next) < 0);
+        // A frame still on the wire is let finish (DSI_INTSTA bit 31: busy), for two periods at most.
+        const uint64_t limit = now + 2ULL * period;
+        while ((mmio_read32(DSI0_STATUS) & 0x80000000U) && (int64_t)(now - limit) < 0) {
+            __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(now));
+        }
+        next += period;
+        if ((int64_t)(now - next) >= 0) next = now + period;
         mmio_write32(0x1c010008ULL, 0x1971U);
         mmio_write32(0x32020020, 1);
         mmio_write32(0x32420020, 1);
@@ -237,10 +252,6 @@ void core1_refresh_loop(void) {
         dsb_sy();
         mmio_write32(DSI0_START, 1);
         dsb_sy();
-
-        for (volatile int d = 0; d < 400000; d++) {
-            __asm__ volatile("" ::: "memory");
-        }
     }
 }
 
@@ -581,6 +592,7 @@ void klimt_boot_entry(uint64_t fdt_ptr, uint64_t load_pa) {
     dt_prop_u64(&w, "dram-size", mem_size);
     dt_prop_u32(&w, "debug-enabled", 1);
     dt_prop_u32(&w, "display-scale", have_identity ? identity.scale : 3);
+    // Not the identity's 1125x2436: the system image lacks that screen's BoundingPathBitmap asset, SpringBoard aborts
     uint32_t dsize[2] = { FB_WIDTH, FB_HEIGHT };
     dt_prop(&w, "display-size", dsize, sizeof(dsize));
     dt_prop_u32(&w, "display-rotation", 0);
@@ -645,6 +657,12 @@ void klimt_boot_entry(uint64_t fdt_ptr, uint64_t load_pa) {
     dt_end(&w);
 
     dt_begin(&w, "options");
+    dt_end(&w);
+
+    /* MobileGestalt's HomeButtonType: the gesture, no home button (as run.c's buttons node) */
+    dt_begin(&w, "buttons");
+    dt_prop_u32(&w, "home-button-type", 2);
+    dt_prop_u32(&w, "opposed-power-vol-buttons", 1);
     dt_end(&w);
 
     dt_begin(&w, "pram");
@@ -729,7 +747,7 @@ void klimt_boot_entry(uint64_t fdt_ptr, uint64_t load_pa) {
     ba->deviceTreeP = dt_pa - slide; // Virtual address in kernel space
     ba->deviceTreeLength = dt_len;
 
-    const char *args = "-v debug=0x14e keepsyms=1 cpus=7 mali=3 touchscreen=1 loader_return_after=90 serial=0 rd=md0 cs_enforcement_disable=1 amfi_get_out_of_my_way=1 ipc_legacy=1 launchd_unsecure_cache=1 gl=1";
+    const char *args = "-v debug=0x14e keepsyms=1 cpus=7 mali=3 touchscreen=1 loader_return_after=90 serial=0 rd=md0 cs_enforcement_disable=1 amfi_get_out_of_my_way=1 ipc_legacy=1 launchd_unsecure_cache=1 gl=1 fb_hz=120";
     k_memcpy(ba->commandLine, args, k_strlen(args) + 1);
 
     ramoops_print_hex("[HAKIOS-KLIMT] boot_args built at: ", ba_pa);

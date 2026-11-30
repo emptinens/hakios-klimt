@@ -59,9 +59,14 @@
 #include <math.h>
 #include <sys/ioctl.h>
 #include <mach/mach_time.h>
+#include <mach-o/dyld.h>
+#include <objc/runtime.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -1228,4 +1233,97 @@ void *
 HakiosAudio_Create(__unused CFAllocatorRef allocator, CFUUIDRef type)
 {
 	return CFEqual(type, kAudioServerPlugInTypeUUID) ? &driver : NULL;
+}
+
+/* ---- CoreImage over EAGL, left out of mediaserverd ------------------------------------------------
+ *
+ * This bundle is loaded by the HAL inside mediaserverd, which also hosts CMCapture. Its renderer for the
+ * portrait filters (BWCoreImageFilterRenderer) makes a CIContext over an OpenGL ES context: the GL back end
+ * of CoreImage calls a NULL GL entry in CI::GLContext::init, and the daemon dies every five seconds, launchd
+ * restarting it. The renderer's own factory, +[BWCoreImageFilterRenderer context:err:], has the failure the
+ * renderer already handles: no context, and the error in *err. So, in mediaserverd only, that factory gives
+ * nil with the error, once CMCapture is in the process; nothing else is changed. The method is replaced only
+ * when it is where it is in Darwin 16.5 (20F66), as libhakios-media does.
+ */
+#define CMCAPTURE_CONTEXT_ERR   0x1a211645cUL  /* +[BWCoreImageFilterRenderer context:err:], unslid */
+#define CMCAPTURE_CACHE_BASE    0x180000000UL   /* where the shared cache was built to be, before the slide */
+#define CMCAPTURE_NO_CONTEXT    (-12786)        /* 0xffffce0e: the error the factory reports for no context */
+extern const void *_dyld_get_shared_cache_range(size_t *length);   /* (as libhakios-media declares it) */
+
+/* +[BWCoreImageFilterRenderer prewarmPortraitFilterVersion:semanticStyleFilters:], unslid (as inject_media.c) */
+#define CMCAPTURE_PREWARM       0x1a2115c0cUL
+
+static uintptr_t cmcapture_slide;
+static bool cmcapture_said_context, cmcapture_said_prewarm;
+
+static void *
+renderer_context_err(__unused void *self, __unused SEL selector, __unused int mode, int32_t *err)
+{
+	if (!cmcapture_said_context) {
+		cmcapture_said_context = true;
+		say("hakios: mediaserverd: CoreImage over EAGL left out\n");
+	}
+	if (err != NULL) {
+		*err = CMCAPTURE_NO_CONTEXT;
+	}
+	return NULL;
+}
+
+/* the portrait prewarm (a no-op: nothing is prewarmed here) */
+static void
+renderer_prewarm(__unused void *self, __unused SEL selector, __unused int version, __unused BOOL styles)
+{
+	if (!cmcapture_said_prewarm) {
+		cmcapture_said_prewarm = true;
+		say("hakios: mediaserverd: the portrait prewarm left out\n");
+	}
+}
+
+/* Each replacement is looked for once, when its class is there, and made only where the method is as in Darwin 16.5 */
+static struct {
+	const char *selector;
+	uintptr_t unslid;
+	IMP replacement;
+	bool done;
+} cmcapture_methods[] = {
+	{ "context:err:", CMCAPTURE_CONTEXT_ERR, (IMP)renderer_context_err, false },
+	{ "prewarmPortraitFilterVersion:semanticStyleFilters:", CMCAPTURE_PREWARM, (IMP)renderer_prewarm, false },
+};
+
+static void
+cmcapture_image_added(__unused const struct mach_header *header, __unused intptr_t image_slide)
+{
+	Class cls = objc_getClass("BWCoreImageFilterRenderer");
+
+	for (size_t i = 0; cls != Nil && i < sizeof(cmcapture_methods) / sizeof(cmcapture_methods[0]); i++) {
+		Method method;
+		IMP original;
+
+		if (cmcapture_methods[i].done) {
+			continue;
+		}
+		cmcapture_methods[i].done = true;
+		method = class_getClassMethod(cls, sel_registerName(cmcapture_methods[i].selector));
+		original = method != NULL ? method_getImplementation(method) : NULL;
+		if (original == NULL || (uintptr_t)original != cmcapture_methods[i].unslid + cmcapture_slide) {
+			say("hakios: mediaserverd: +[BWCoreImageFilterRenderer %s] is not as in Darwin 16.5; left alone\n",
+			    cmcapture_methods[i].selector);
+			continue;
+		}
+		method_setImplementation(method, cmcapture_methods[i].replacement);
+	}
+}
+
+__attribute__((constructor))
+static void
+hakios_audio_guard_init(void)
+{
+	const char *name = getprogname();
+	size_t length = 0;
+
+	if (name == NULL || strcmp(name, "mediaserverd") != 0) {
+		return;
+	}
+	cmcapture_slide = (uintptr_t)_dyld_get_shared_cache_range(&length) - CMCAPTURE_CACHE_BASE;
+	_dyld_register_func_for_add_image(cmcapture_image_added);     /* also called for every image already there */
 }

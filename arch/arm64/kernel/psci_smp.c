@@ -510,3 +510,27 @@ hakios_bind_slow_core(unsigned n)
 	}
 	return -1;
 }
+
+/*
+ * The n-th processor that is up, in the topology's order, by its cpu number: the calling thread is bound to it and moved onto
+ * it. -1 when there is no n-th one (the thread is left as it was). Unbind with thread_bind(PROCESSOR_NULL).
+ */
+int
+hakios_bind_core(unsigned n)
+{
+	const ml_topology_info_t *topology = ml_get_topology_info();
+	unsigned seen = 0;
+
+	for (unsigned i = 0; i < topology->num_cpus; i++) {
+		int cpu = (int)topology->cpus[i].cpu_id;
+		processor_t processor = cpu >= 0 && cpu < MAX_CPUS ? processor_array[cpu] : PROCESSOR_NULL;
+
+		if (processor == PROCESSOR_NULL || processor->state < PROCESSOR_IDLE || seen++ != n) {
+			continue;
+		}
+		thread_bind(processor);
+		thread_block(THREAD_CONTINUE_NULL);     /* (onto it) */
+		return cpu;
+	}
+	return -1;
+}

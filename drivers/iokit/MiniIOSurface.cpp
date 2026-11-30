@@ -1160,7 +1160,7 @@ class IOSurfaceRootUserClient : public IOUserClient
 	IOReturn methodEventRemoveListener(IOExternalMethodArguments * args);
 	void forgetEventWaits(void);
 	static void eventTell(MiniSharedEvent * event, uint64_t value);
-	IOReturn lockCommon(uint32_t sid, uint32_t options, user_addr_t seedOut);
+	IOReturn lockCommon(uint32_t sid, uint32_t options, user_addr_t seedOut, bool lock);
 	IOReturn useCountCommon(uint32_t sid, uint32_t category, int delta);
 
 public:
@@ -2568,14 +2568,77 @@ IOSurfaceRootUserClient::trapDecrementUseCount(void * p1, void * p2, void * p3, 
 	return useCountCommon((uint32_t) (uintptr_t) p1, (uint32_t) (uintptr_t) p2, -1);
 }
 
+extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
+
+uint64_t
+MiniIOSurfaceFlushPhys(IOMemoryDescriptor * memory, uint64_t offset, uint64_t size)
+{
+	uint64_t done = 0;
+
+	while (done < size) {
+		IOByteCount len = 0;
+		addr64_t pa = memory->getPhysicalSegment(offset + done, &len, kIOMemoryMapperNone);
+
+		if (pa == 0 || len == 0) {
+			break;
+		}
+		if (len > size - done) {
+			len = (IOByteCount) (size - done);
+		}
+		flush_dcache64(pa, (unsigned) len, true);
+		done += len;
+	}
+	return done;
+}
+
+/* (BoardMali, under its lock) a buffer of the GPU's on the pixels: while there is one, a CPU lock syncs the caches */
+void
+MiniIOSurfaceGPUHold(MiniIOSurface * s)
+{
+	IOLockLock(gSurfaceLock);
+	s->gpuShared++;
+	IOLockUnlock(gSurfaceLock);
+}
+
+void
+MiniIOSurfaceGPUDrop(MiniIOSurface * s)
+{
+	IOLockLock(gSurfaceLock);
+	if (s->gpuShared != 0) {
+		s->gpuShared--;
+	}
+	IOLockUnlock(gSurfaceLock);
+}
+
+/*
+ * The pixels' cache lines, invalidated (cleaned first) by physical address, so that a CPU reader sees what the GPU
+ * wrote. The caller holds the surface (MiniIOSurfaceCopy or surfaceHold), so its memory is there; the memory is wired
+ * for the flush by our own prepare, whatever the GPU's buffers do meanwhile. No lock is held across the flush.
+ */
+void
+MiniIOSurfaceCPUSync(MiniIOSurface * s)
+{
+	if (s == NULL || s->client != NULL || s->memory == NULL || __atomic_load_n(&s->gpuShared, __ATOMIC_ACQUIRE) == 0) {
+		return;
+	}
+	if (s->memory->prepare() != kIOReturnSuccess) {
+		return;
+	}
+	(void) MiniIOSurfaceFlushPhys(s->memory, PAGE_SIZE, s->info.allocSize);
+	s->memory->complete();
+}
+
 /*
  * Lock and unlock do not exclude anybody: the memory is shared and always mapped.
- * What matters is the seed, which tells readers that the pixels may have changed.
+ * What matters is the seed, which tells readers that the pixels may have changed. It moves at a
+ * write lock and at its unlock (both come here), so a writer's last word is seen by the GPU's clean.
+ * A lock (not an unlock) also syncs the caches of a surface the GPU draws into (MiniIOSurfaceCPUSync).
  */
 IOReturn
-IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t seedOut)
+IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t seedOut, bool lock)
 {
 	struct minisurf_client_ref * ref;
+	MiniIOSurface * synced = NULL;
 	uint32_t seed = 0;
 
 	IOLockLock(gSurfaceLock);
@@ -2587,10 +2650,20 @@ IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t 
 			sh->seed++;
 		}
 		seed = sh->seed;
+		if (lock && ref->surface->gpuShared != 0) {
+			synced = ref->surface;
+			surfaceHold(synced);            /* (kept while the caches are synced, without the lock) */
+		}
 	}
 	IOLockUnlock(gSurfaceLock);
 	if (ref == NULL) {
 		return kIOReturnNotFound;
+	}
+	if (synced != NULL) {
+		MiniIOSurfaceCPUSync(synced);
+		IOLockLock(gSurfaceLock);
+		surfaceUnhold(synced);
+		IOLockUnlock(gSurfaceLock);
 	}
 	if (seedOut != 0) {
 		copyout(&seed, seedOut, sizeof(seed));
@@ -2601,13 +2674,13 @@ IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t 
 IOReturn
 IOSurfaceRootUserClient::trapLock(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6)
 {
-	return lockCommon((uint32_t) (uintptr_t) p1, (uint32_t) (uintptr_t) p2, (user_addr_t) (uintptr_t) p3);
+	return lockCommon((uint32_t) (uintptr_t) p1, (uint32_t) (uintptr_t) p2, (user_addr_t) (uintptr_t) p3, true);
 }
 
 IOReturn
 IOSurfaceRootUserClient::trapUnlock(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6)
 {
-	return lockCommon((uint32_t) (uintptr_t) p1, (uint32_t) (uintptr_t) p2, (user_addr_t) (uintptr_t) p3);
+	return lockCommon((uint32_t) (uintptr_t) p1, (uint32_t) (uintptr_t) p2, (user_addr_t) (uintptr_t) p3, false);
 }
 
 /*
