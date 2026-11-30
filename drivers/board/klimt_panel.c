@@ -63,6 +63,9 @@ static const uint64_t panel_trigger_block[3] = { 0x32020000ULL, 0x32420000ULL, 0
 #define PANEL_PRESENT_POLL_US   100U            /* looked at for the busy bit, after a trigger (up to 1 ms) */
 #define PANEL_PRESENT_POLLS     10U
 #define PANEL_FALLBACK_US       8400U           /* a transfer's time when the busy bit cannot be used: a 120 Hz frame */
+#define PANEL_XFER_US           7600ULL         /* frame_begin() takes a transfer as over this long after its trigger (measured 7.2-7.45 ms) */
+#define PANEL_BUSY_DIAG_US      30000ULL        /* the one-shot busy-spin diagnostic's window after a trigger */
+#define PANEL_BUSY_DIAG_READS   1000000U        /* ... and its read bound */
 #define PANEL_NEVER_BUSY        20U             /* transfers with no busy bit seen, before the fallback */
 #define PANEL_TIMER_MS          250U
 #define PANEL_STATS_US          5000000ULL
@@ -104,6 +107,9 @@ static struct {
 	uint64_t te_wait_sum, te_wait_max;      /* how long a trigger waited for the edge (us) */
 	uint32_t te_waits;
 	uint32_t te_misses;     /* waits that ran out before the edge */
+	uint32_t ended_busy;    /* frame_begin() waits that ended with the busy bit seen clear */
+	uint32_t ended_time;    /* ... that ended PANEL_XFER_US after their trigger, busy bit or not */
+	bool busy_diag;         /* the one-shot busy-bit diagnostic is armed (boot-arg panel_te_diag=1) */
 } P;
 
 static inline bool
@@ -161,8 +167,9 @@ panel_stats(void)
 	P.stats_next_us = now + PANEL_STATS_US;
 	P.lines++;
 	hakios_say("panel: %u frames; transfer avg %u us, max %u us (%u seen, %u timed); waits avg %u us, max %u us; "
-	    "%u timeouts%s; te_waits avg %u max %u us, te_misses %u%s\n", P.frames, (uint32_t)(P.xfer_sum / frames),
-	    (uint32_t)P.xfer_max, P.seen, P.blind, (uint32_t)(P.wait_sum / waits), (uint32_t)P.wait_max, P.timeouts,
+	    "ended busy=%u time=%u timeout=%u%s; te_waits avg %u max %u us, te_misses %u%s\n", P.frames,
+	    (uint32_t)(P.xfer_sum / frames), (uint32_t)P.xfer_max, P.seen, P.blind, (uint32_t)(P.wait_sum / waits),
+	    (uint32_t)P.wait_max, P.ended_busy, P.ended_time, P.timeouts,
 	    P.fallback ? "; spaced (no busy bit)" : "", (uint32_t)(P.te_wait_sum / (P.te_waits ? P.te_waits : 1)),
 	    (uint32_t)P.te_wait_max, P.te_misses, P.te_on ? "" : " (te off)");
 }
@@ -223,6 +230,50 @@ panel_te_wait_locked(void)
 	}
 }
 
+/*
+ * One-shot diagnostic (boot-arg panel_te_diag=1): busy-spins DSI0 bit 31 for 30 ms after a trigger and logs when it went
+ * high and when it went low, relative to the trigger (panel-busy:). Sets saw_busy if it sees the bit high. Lock held.
+ */
+static void
+panel_busy_diag(uint64_t sent)
+{
+	uint64_t rise_us = 0, fall_us = 0;
+	uint32_t reads = 0, changes = 0;
+	bool high = false, rose = false, fell = false;
+
+	for (;;) {
+		uint64_t now = now_us();
+		bool b;
+
+		if (now - sent >= PANEL_BUSY_DIAG_US || reads >= PANEL_BUSY_DIAG_READS) {
+			break;
+		}
+		b = panel_busy();
+		reads++;
+		if (b != high) {
+			changes++;
+			high = b;
+			if (b && !rose) {
+				rose = true;
+				rise_us = now - sent;
+				P.saw_busy = true;
+			} else if (!b && rose && !fell) {
+				fell = true;
+				fall_us = now - sent;
+			}
+		}
+	}
+	if (fell) {
+		hakios_say("panel-busy: bit31 high at %u us, low at %u us after the trigger (%u reads, %u changes)\n",
+		    (uint32_t)rise_us, (uint32_t)fall_us, reads, changes);
+	} else if (rose) {
+		hakios_say("panel-busy: bit31 high at %u us, still high at %u us (%u reads)\n",
+		    (uint32_t)rise_us, (uint32_t)PANEL_BUSY_DIAG_US, reads);
+	} else {
+		hakios_say("panel-busy: bit31 never high in %u us (%u reads)\n", (uint32_t)PANEL_BUSY_DIAG_US, reads);
+	}
+}
+
 /* Trigger the panel: the transfer of what the framebuffer holds now. Lock held; the previous one is over. */
 static void
 panel_present(void)
@@ -238,10 +289,15 @@ panel_present(void)
 	wr(P.dsi + PANEL_DSI0_START, 0);
 	wr(P.dsi + PANEL_DSI0_START, 1);
 	now = now_us();
+	/* the trigger time: frame_begin() measures the transfer in flight from here */
 	P.sent_us = P.presented_us = now;
 	P.inflight = true;
 	P.saw_busy = false;
 	P.frames++;
+	if (P.busy_diag) {
+		P.busy_diag = false;
+		panel_busy_diag(now);
+	}
 	/* the busy bit rises a little after the trigger: looked for here, bounded */
 	for (unsigned i = 0; i < PANEL_PRESENT_POLLS && !P.saw_busy; i++) {
 		if (panel_busy()) {
@@ -252,7 +308,12 @@ panel_present(void)
 	}
 }
 
-/* Wait, lock held, for the transfer in flight to be over: at most us_max, then carry on regardless. */
+/*
+ * Wait, lock held, for the transfer in flight to be over: at most us_max, then carry on regardless. It is over when the
+ * busy bit has been seen and reads clear, or PANEL_XFER_US (PANEL_FALLBACK_US when the busy bit is not used) after its
+ * trigger, whichever is first. The wait sleeps in steps of PANEL_POLL_US between checks and never polls to the timeout
+ * once the transfer's time has passed.
+ */
 static void
 panel_wait_locked(uint32_t us_max)
 {
@@ -262,20 +323,47 @@ panel_wait_locked(uint32_t us_max)
 
 	P.waits++;
 	if (P.inflight) {
-		for (uint32_t i = 0; i < polls; i++) {
-			uint64_t now = now_us();
+		uint64_t xfer_us = P.fallback ? PANEL_FALLBACK_US : PANEL_XFER_US;
+		uint64_t target = P.sent_us + xfer_us;
+		enum { END_BUSY, END_TIME, END_TIMEOUT } how = END_TIMEOUT;
+		uint64_t now = began;
 
-			if (panel_transfer_over(now - P.sent_us)) {
-				panel_transfer_end(now);
+		for (uint32_t i = 0; i < polls; i++) {
+			uint64_t step = PANEL_POLL_US;
+
+			now = now_us();
+			if (P.saw_busy && !panel_busy()) {
+				how = END_BUSY;
+				break;
+			}
+			if (now >= target) {
+				how = END_TIME;
 				break;
 			}
 			if (now >= deadline) {
-				P.timeouts++;
-				panel_transfer_end(now);
 				break;
 			}
-			sleep_us(PANEL_POLL_US);
+			/* sleep no longer than the step, the time left to the transfer's end, or the outer deadline */
+			if (target - now < step) {
+				step = target - now;
+			}
+			if (deadline - now < step) {
+				step = deadline - now;
+			}
+			sleep_us((uint32_t)step);
 		}
+		switch (how) {
+		case END_BUSY:
+			P.ended_busy++;
+			break;
+		case END_TIME:
+			P.ended_time++;
+			break;
+		default:
+			P.timeouts++;
+			break;
+		}
+		panel_transfer_end(now);
 	}
 	{
 		uint64_t waited = now_us() - began;
@@ -568,6 +656,7 @@ hakios_panel_init(void)
 	}
 	P.stats_next_us = now_us() + PANEL_STATS_US;
 	P.beat = rd(P.ctl + PANEL_CTL_BEAT);
+	P.busy_diag = PE_parse_boot_argn("panel_te_diag", &diag, sizeof(diag)) && diag != 0;
 	if (kernel_thread_start(panel_timer, NULL, &thread) != KERN_SUCCESS) {
 		hakios_say("panel: no timer thread: the shim triggers the panel\n");
 		return;
