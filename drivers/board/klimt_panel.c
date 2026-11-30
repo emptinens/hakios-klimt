@@ -263,102 +263,185 @@ panel_timer(__unused void *parameter, __unused wait_result_t result)
 }
 
 /*
- * One-shot TE diagnostic (panel-te:), read-only. Its own thread, so the timer's presents are not delayed. 3 s after
- * init it dumps the non-zero DSI0 words (0x000..0x1ff), then samples the pinctrl gpio page, the eint-w page (the
- * instance GPIO 89 maps to in phone.dts) and DSI0 0x000..0x1ff: TE_SAMPLES reads of each word, TE_STEP_US apart, at
- * most TE_DEADLINE_US. Logged: words whose bits toggled; edges = samples where the word changed; high = samples where a
- * toggled bit read high (rising edges); the last number is the samples taken.
+ * One-shot TE diagnostic (panel-te:), read-only. Its own thread, so the timer's presents are not delayed.
+ * 8 s after init it measures each candidate word with a busy-spin: no sleep between reads, each read stamped with
+ * mach_absolute_time(), for TE_WINDOW_NS, at most TE_MAX_READS reads and TE_DEADLINE_NS. For each bit of the candidate's
+ * mask that toggles: rise = rising edges; period = mean time between rising edges (min, max); high = mean high pulse
+ * width. DSI0 +0x0c bit 31 (the busy bit) is measured again at 10 s and 20 s after init, while the UI draws.
  */
-#define TE_START_MS             3000U
-#define TE_SAMPLES              400U
-#define TE_STEP_US              250U
-#define TE_DEADLINE_US          1000000ULL
-#define TE_LINES                24U             /* toggled-word lines said, for the pinctrl pages and for DSI0 */
+#define TE_START_MS             8000U
+#define TE_REPEAT_MS            10000U
+#define TE_REPEAT2_MS           20000U
+#define TE_WINDOW_NS            (50ULL * NSEC_PER_MSEC)
+#define TE_DEADLINE_NS          (60ULL * NSEC_PER_MSEC)
+#define TE_MAX_READS            2000000U
+#define TE_MAX_LINES            40U             /* bit lines said, over the whole diagnostic */
 #define TE_GPIO_PA              0x1002d000ULL   /* pinctrl "gpio" page */
 #define TE_EINT_PA              0x13080000ULL   /* eint-w */
-#define TE_REGIONS              3U
-#define TE_DSI_WORDS            128U            /* 0x000..0x1ff */
-#define TE_PAGE_WORDS           1024U           /* one 4 KB page */
+#define TE_DSI0_STATUS_PA       (PANEL_DSI0_PA + PANEL_DSI0_STATUS)
 
-struct te_region {
+struct te_word {
 	uint64_t pa;
-	vm_offset_t va;
-	uint32_t words;
-	uint32_t prev[TE_PAGE_WORDS];
-	uint32_t tog[TE_PAGE_WORDS];    /* bits that toggled, OR over the samples */
-	uint32_t edges[TE_PAGE_WORDS];
-	uint32_t rise[TE_PAGE_WORDS];
+	uint32_t mask;                  /* the bits that toggled in an earlier run */
 };
 
-static struct te_region te_reg[TE_REGIONS] = {
-	{ .pa = TE_GPIO_PA, .words = TE_PAGE_WORDS },
-	{ .pa = TE_EINT_PA, .words = TE_PAGE_WORDS },
-	{ .pa = PANEL_DSI0_PA, .words = TE_DSI_WORDS },
+static const struct te_word te_words[] = {
+	{ 0x1002d120ULL, 0x000e0000U },
+	{ 0x1002d200ULL, 0x00000080U },
+	{ 0x1002d220ULL, 0x021f8820U },
+	{ 0x1002d260ULL, 0x00040011U },
+	{ 0x13080a00ULL, 0x00000020U },
+	{ 0x13080a04ULL, 0x80010fc0U },
+	{ TE_DSI0_STATUS_PA, PANEL_DSI0_BUSY },
 };
+
+struct te_bit {
+	uint32_t toggles;               /* transitions seen */
+	uint32_t rise;                  /* rising edges */
+	uint32_t periods;               /* rise-to-rise intervals */
+	uint32_t highs;                 /* high pulses that ended */
+	uint64_t last_rise;             /* mach ticks */
+	uint64_t high_start;            /* mach ticks */
+	uint64_t period_sum, period_min, period_max;    /* mach ticks */
+	uint64_t high_sum;              /* mach ticks */
+};
+
+static vm_offset_t te_va_gpio, te_va_eint;
+static uint32_t te_lines;               /* bit lines said */
+
+/* Mapped virtual address of a diagnostic word (the three pages were mapped by panel_te_diag()) */
+static vm_offset_t
+te_va_of(uint64_t pa)
+{
+	if ((pa & ~0xFFFULL) == TE_GPIO_PA) {
+		return te_va_gpio + (vm_offset_t)(pa & 0xFFFULL);
+	}
+	if ((pa & ~0xFFFULL) == TE_EINT_PA) {
+		return te_va_eint + (vm_offset_t)(pa & 0xFFFULL);
+	}
+	return P.dsi + (vm_offset_t)(pa - PANEL_DSI0_PA);
+}
+
+static uint64_t
+te_ticks_to_us(uint64_t ticks)
+{
+	uint64_t ns;
+
+	absolutetime_to_nanoseconds(ticks, &ns);
+	return ns / NSEC_PER_USEC;
+}
+
+/* Busy-spin the word at va for TE_WINDOW_NS, and say each bit of mask that toggled. Bounded by reads and deadline. */
+static void
+te_measure(vm_offset_t va, uint64_t pa, uint32_t mask)
+{
+	struct te_bit bit[32] = { { 0 } };
+	uint64_t window = 0, deadline = 0;
+	uint64_t began, window_end, deadline_at;
+	uint32_t reads = 0, prev = 0;
+
+	nanoseconds_to_absolutetime(TE_WINDOW_NS, &window);
+	nanoseconds_to_absolutetime(TE_DEADLINE_NS, &deadline);
+	began = mach_absolute_time();
+	window_end = began + window;
+	deadline_at = began + deadline;
+
+	for (uint32_t i = 0; i < TE_MAX_READS; i++) {
+		uint64_t t = mach_absolute_time();
+		uint32_t v, changed;
+
+		if (t >= window_end || t >= deadline_at) {
+			break;
+		}
+		v = rd(va);
+		reads++;
+		changed = (i > 0) ? ((v ^ prev) & mask) : 0;
+		prev = v;
+		if (changed == 0) {
+			continue;
+		}
+		for (unsigned b = 0; b < 32; b++) {
+			struct te_bit *s = &bit[b];
+			bool high;
+
+			if (((changed >> b) & 1U) == 0) {
+				continue;
+			}
+			high = ((v >> b) & 1U) != 0;
+			s->toggles++;
+			if (high) {
+				if (s->rise > 0) {
+					uint64_t p = t - s->last_rise;
+
+					if (s->periods == 0 || p < s->period_min) {
+						s->period_min = p;
+					}
+					if (p > s->period_max) {
+						s->period_max = p;
+					}
+					s->period_sum += p;
+					s->periods++;
+				}
+				s->rise++;
+				s->last_rise = t;
+				s->high_start = t;
+			} else if (s->rise > 0) {
+				s->high_sum += t - s->high_start;
+				s->highs++;
+			}
+		}
+	}
+
+	for (unsigned b = 0; b < 32; b++) {
+		struct te_bit *s = &bit[b];
+
+		if (((mask >> b) & 1U) == 0 || s->toggles == 0) {
+			continue;
+		}
+		if (te_lines >= TE_MAX_LINES) {
+			return;
+		}
+		te_lines++;
+		hakios_say("panel-te: %#llx bit%u rise=%u period=%u(min %u max %u)us high=%uus reads=%u\n",
+		    (unsigned long long)pa, b, s->rise,
+		    s->periods ? (uint32_t)(te_ticks_to_us(s->period_sum) / s->periods) : 0U,
+		    (uint32_t)te_ticks_to_us(s->period_min), (uint32_t)te_ticks_to_us(s->period_max),
+		    s->highs ? (uint32_t)(te_ticks_to_us(s->high_sum) / s->highs) : 0U, reads);
+	}
+}
+
+/* Sleep (once, bounded) until `us` after the kernel clock's start: a no-op when that time has passed */
+static void
+te_sleep_until(uint64_t us)
+{
+	uint64_t now = now_us();
+
+	if (us > now) {
+		sleep_ms((uint32_t)((us - now) / 1000ULL + 1ULL));
+	}
+}
 
 static void
 panel_te_diag(__unused void *parameter, __unused wait_result_t result)
 {
-	uint64_t began;
-	uint32_t samples = 0;
-	uint32_t lines[TE_REGIONS] = { 0, 0, 0 };
+	uint64_t t0 = now_us();
 
 	sleep_ms(TE_START_MS);
-	te_reg[0].va = ml_io_map(TE_GPIO_PA, 0x1000);
-	te_reg[1].va = ml_io_map(TE_EINT_PA, 0x1000);
-	te_reg[2].va = P.dsi;
+	te_va_gpio = ml_io_map(TE_GPIO_PA, 0x1000);
+	te_va_eint = ml_io_map(TE_EINT_PA, 0x1000);
 
-	/* a. the non-zero DSI0 words */
-	for (uint32_t w = 0; w < TE_DSI_WORDS; w++) {
-		uint32_t v = rd(P.dsi + w * 4U);
-
-		if (v != 0) {
-			hakios_say("panel-te: dsi0 +%#05x = %08x\n", w * 4U, v);
-		}
+	for (unsigned i = 0; i < sizeof(te_words) / sizeof(te_words[0]); i++) {
+		te_measure(te_va_of(te_words[i].pa), te_words[i].pa, te_words[i].mask);
 	}
 
-	/* b, c. the words whose bits toggle, over TE_SAMPLES reads */
-	began = now_us();
-	for (uint32_t i = 0; i < TE_SAMPLES && now_us() - began < TE_DEADLINE_US; i++) {
-		for (unsigned r = 0; r < TE_REGIONS; r++) {
-			struct te_region *g = &te_reg[r];
+	te_sleep_until(t0 + TE_REPEAT_MS * 1000ULL);
+	hakios_say("panel-te: dsi0 bit31 repeat at %u ms\n", (uint32_t)((now_us() - t0) / 1000ULL));
+	te_measure(te_va_of(TE_DSI0_STATUS_PA), TE_DSI0_STATUS_PA, PANEL_DSI0_BUSY);
 
-			for (uint32_t w = 0; w < g->words; w++) {
-				uint32_t cur = rd(g->va + w * 4U);
+	te_sleep_until(t0 + TE_REPEAT2_MS * 1000ULL);
+	hakios_say("panel-te: dsi0 bit31 repeat at %u ms\n", (uint32_t)((now_us() - t0) / 1000ULL));
+	te_measure(te_va_of(TE_DSI0_STATUS_PA), TE_DSI0_STATUS_PA, PANEL_DSI0_BUSY);
 
-				if (i > 0) {
-					uint32_t d = cur ^ g->prev[w];
-
-					if (d != 0) {
-						g->tog[w] |= d;
-						g->edges[w]++;
-						if ((cur & d) != 0) {
-							g->rise[w]++;
-						}
-					}
-				}
-				g->prev[w] = cur;
-			}
-		}
-		samples++;
-		if (i + 1 < TE_SAMPLES) {
-			sleep_us(TE_STEP_US);
-		}
-	}
-
-	/* d. report */
-	for (unsigned r = 0; r < TE_REGIONS; r++) {
-		struct te_region *g = &te_reg[r];
-
-		for (uint32_t w = 0; w < g->words && lines[r] < TE_LINES; w++) {
-			if (g->tog[w] != 0) {
-				lines[r]++;
-				hakios_say("panel-te: %#llx bits_toggled=%08x edges=%u high=%u/%u\n",
-				    (unsigned long long)(g->pa + w * 4U), g->tog[w], g->edges[w], g->rise[w], samples);
-			}
-		}
-	}
-	hakios_say("panel-te: %u samples in %u us\n", samples, (uint32_t)(now_us() - began));
 	hakios_say("panel-te: done\n");
 	thread_terminate_self();
 }
