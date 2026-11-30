@@ -2003,6 +2003,11 @@ hakios_mali_group_create(unsigned nqueues, uint64_t compute_mask, uint64_t fragm
 		if ((csg_ack & 0x17U) == (csg_req & 0x17U) && (cs_ack & 0x7U) == 1U) {
 			mali_api.group_live = true;
 			mali_api.nqueues = nqueues;
+			/* CSG_OUT's EP_REQ (0x14) is what the firmware took of the request; a difference is logged, not a failure */
+			uint32_t ep_fw = csf_read_gpu_u32(pgd, csg_out_va + 0x14U, &ok);
+			if (ep_fw != ep_req) {
+				hakios_say("mali: api group ep_req not taken (wrote %#x, fw %#x)\n", ep_req, ep_fw);
+			}
 			hakios_say("mali: api group up queues=%u ep_req=%#x allow_c=%#x allow_f=%#x\n", nqueues, ep_req, allow_c,
 			    allow_f);
 			return 0;
@@ -2142,8 +2147,9 @@ hakios_mali_irq_sleep(uint32_t us)
 
 /*
  * The tiler heap (panthor_heap.c's shape): a zeroed context page and `chunks` chunks in the user VM's
- * kernel half, linked through each chunk's first 8 bytes (next chunk's VA | its size >> 12), the last
- * made first. Later chunks come from hakios_mali_poll (TILER_OOM), up to max_chunks and 128 MB in all.
+ * kernel half, linked forward through each chunk's first 8 bytes (next chunk's VA | its size >> 12; the last
+ * chunk's next is 0). first_chunk_va is the first chunk. Later chunks come from hakios_mali_poll (TILER_OOM), up to
+ * max_chunks and 128 MB in all, each appended at the tail.
  */
 int
 hakios_mali_heap_create(uint32_t chunk_size, uint32_t chunks, uint32_t max_chunks, uint64_t *ctx_va,
@@ -2163,7 +2169,6 @@ hakios_mali_heap_create(uint32_t chunk_size, uint32_t chunks, uint32_t max_chunk
 	    !mali_vm_map_kmem(&mali_api.vm, MALI_KVA_HEAP_CTX, mali_api.heap_ctx, MALI_PAGE_SIZE, leaf_rw)) {
 		return -1;
 	}
-	uint64_t prev = 0;
 	mali_api.heap_nchunks = 0;
 	mali_api.heap_chunk_size = chunk_size;
 	for (uint32_t i = 0; i < chunks; i++) {
@@ -2173,16 +2178,20 @@ hakios_mali_heap_create(uint32_t chunk_size, uint32_t chunks, uint32_t max_chunk
 			return -1;
 		}
 		mali_api.heap_chunk[mali_api.heap_nchunks++] = c;
-		*(volatile uint64_t *)c = prev == 0 ? 0ULL : ((prev & ~0xfffULL) | (chunk_size >> 12));
-		mali_flush_range(c, 64U);
-		prev = va;
+	}
+	/* link forward (panthor_heap.c): chunk i's header holds chunk i+1's VA; the last chunk's next is 0 */
+	for (uint32_t i = 0; i < chunks; i++) {
+		uint64_t next = i + 1U < chunks ? MALI_KVA_HEAP_CHUNKS + (uint64_t)(i + 1U) * chunk_size : 0ULL;
+		*(volatile uint64_t *)mali_api.heap_chunk[i] = (next & ~0xfffULL) | (chunk_size >> 12);
+		mali_flush_range(mali_api.heap_chunk[i], 64U);
 	}
 	(void)hakios_mali_vm_flush(MALI_KVA_HEAP_CTX, MALI_KVA_HEAP_CHUNKS + (uint64_t)chunks * chunk_size - MALI_KVA_HEAP_CTX);
+	const uint64_t first = MALI_KVA_HEAP_CHUNKS;
 	*ctx_va = MALI_KVA_HEAP_CTX;
-	*first_chunk_va = prev;
-	mali_api.heap_ptr = (prev & ~0xfffULL) | (chunk_size >> 12);
+	*first_chunk_va = first;
+	mali_api.heap_ptr = (first & ~0xfffULL) | (chunk_size >> 12);
 	mali_api.heap_live = true;
-	hakios_say("mali: api heap chunks=%u size=%#x first=%#llx\n", chunks, chunk_size, prev);
+	hakios_say("mali: api heap chunks=%u size=%#x first=%#llx\n", chunks, chunk_size, first);
 	return 0;
 }
 
@@ -2234,9 +2243,15 @@ mali_heap_grow(int *idx_out)
 		kmem_free(kernel_map, (vm_offset_t)c, round_page(size));
 		return 0;
 	}
-	*(volatile uint64_t *)c = 0ULL;         /* no next chunk: the firmware links it in */
+	/* the new tail's next is 0; the old tail's header is patched to point here before the firmware gets the chunk */
+	*(volatile uint64_t *)c = (uint64_t)(size >> 12);
 	mali_flush_range(c, 64U);
 	(void)hakios_mali_vm_flush(va, size);
+	void *tail = mali_api.heap_chunk[i - 1U];
+	const uint64_t tail_va = va - size;
+	*(volatile uint64_t *)tail = (va & ~0xfffULL) | (size >> 12);
+	mali_flush_range(tail, 64U);
+	(void)hakios_mali_vm_flush(tail_va, size);
 	mali_api.heap_chunk[i] = c;
 	mali_api.heap_nchunks++;
 	*idx_out = (int)i;
