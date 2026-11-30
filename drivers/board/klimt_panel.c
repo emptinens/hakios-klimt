@@ -35,6 +35,7 @@
 #include "mmio.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern void thread_terminate_self(void);        /* the diagnostic thread's exit; not visible through kern/thread.h here */
 
 /* Called by the framebuffer (drivers/iokit/MiniIOMobileFramebuffer.cpp) */
 bool hakios_panel_frame_begin(uint32_t us_max);
@@ -261,6 +262,107 @@ panel_timer(__unused void *parameter, __unused wait_result_t result)
 	}
 }
 
+/*
+ * One-shot TE diagnostic (panel-te:), read-only. Its own thread, so the timer's presents are not delayed. 3 s after
+ * init it dumps the non-zero DSI0 words (0x000..0x1ff), then samples the pinctrl gpio page, the eint-w page (the
+ * instance GPIO 89 maps to in phone.dts) and DSI0 0x000..0x1ff: TE_SAMPLES reads of each word, TE_STEP_US apart, at
+ * most TE_DEADLINE_US. Logged: words whose bits toggled; edges = samples where the word changed; high = samples where a
+ * toggled bit read high (rising edges); the last number is the samples taken.
+ */
+#define TE_START_MS             3000U
+#define TE_SAMPLES              400U
+#define TE_STEP_US              250U
+#define TE_DEADLINE_US          1000000ULL
+#define TE_LINES                24U             /* toggled-word lines said, for the pinctrl pages and for DSI0 */
+#define TE_GPIO_PA              0x1002d000ULL   /* pinctrl "gpio" page */
+#define TE_EINT_PA              0x13080000ULL   /* eint-w */
+#define TE_REGIONS              3U
+#define TE_DSI_WORDS            128U            /* 0x000..0x1ff */
+#define TE_PAGE_WORDS           1024U           /* one 4 KB page */
+
+struct te_region {
+	uint64_t pa;
+	vm_offset_t va;
+	uint32_t words;
+	uint32_t prev[TE_PAGE_WORDS];
+	uint32_t tog[TE_PAGE_WORDS];    /* bits that toggled, OR over the samples */
+	uint32_t edges[TE_PAGE_WORDS];
+	uint32_t rise[TE_PAGE_WORDS];
+};
+
+static struct te_region te_reg[TE_REGIONS] = {
+	{ .pa = TE_GPIO_PA, .words = TE_PAGE_WORDS },
+	{ .pa = TE_EINT_PA, .words = TE_PAGE_WORDS },
+	{ .pa = PANEL_DSI0_PA, .words = TE_DSI_WORDS },
+};
+
+static void
+panel_te_diag(__unused void *parameter, __unused wait_result_t result)
+{
+	uint64_t began;
+	uint32_t samples = 0;
+	uint32_t lines[TE_REGIONS] = { 0, 0, 0 };
+
+	sleep_ms(TE_START_MS);
+	te_reg[0].va = ml_io_map(TE_GPIO_PA, 0x1000);
+	te_reg[1].va = ml_io_map(TE_EINT_PA, 0x1000);
+	te_reg[2].va = P.dsi;
+
+	/* a. the non-zero DSI0 words */
+	for (uint32_t w = 0; w < TE_DSI_WORDS; w++) {
+		uint32_t v = rd(P.dsi + w * 4U);
+
+		if (v != 0) {
+			hakios_say("panel-te: dsi0 +%#05x = %08x\n", w * 4U, v);
+		}
+	}
+
+	/* b, c. the words whose bits toggle, over TE_SAMPLES reads */
+	began = now_us();
+	for (uint32_t i = 0; i < TE_SAMPLES && now_us() - began < TE_DEADLINE_US; i++) {
+		for (unsigned r = 0; r < TE_REGIONS; r++) {
+			struct te_region *g = &te_reg[r];
+
+			for (uint32_t w = 0; w < g->words; w++) {
+				uint32_t cur = rd(g->va + w * 4U);
+
+				if (i > 0) {
+					uint32_t d = cur ^ g->prev[w];
+
+					if (d != 0) {
+						g->tog[w] |= d;
+						g->edges[w]++;
+						if ((cur & d) != 0) {
+							g->rise[w]++;
+						}
+					}
+				}
+				g->prev[w] = cur;
+			}
+		}
+		samples++;
+		if (i + 1 < TE_SAMPLES) {
+			sleep_us(TE_STEP_US);
+		}
+	}
+
+	/* d. report */
+	for (unsigned r = 0; r < TE_REGIONS; r++) {
+		struct te_region *g = &te_reg[r];
+
+		for (uint32_t w = 0; w < g->words && lines[r] < TE_LINES; w++) {
+			if (g->tog[w] != 0) {
+				lines[r]++;
+				hakios_say("panel-te: %#llx bits_toggled=%08x edges=%u high=%u/%u\n",
+				    (unsigned long long)(g->pa + w * 4U), g->tog[w], g->edges[w], g->rise[w], samples);
+			}
+		}
+	}
+	hakios_say("panel-te: %u samples in %u us\n", samples, (uint32_t)(now_us() - began));
+	hakios_say("panel-te: done\n");
+	thread_terminate_self();
+}
+
 /* Started from the driver list: only on klimt, and not with boot-arg panel_sync=0 */
 void
 hakios_panel_init(void)
@@ -310,4 +412,7 @@ hakios_panel_init(void)
 	P.on = true;
 	lck_mtx_unlock(&panel_mtx);
 	hakios_say("panel: Darwin triggers the panel (the shim kicks the watchdog only)\n");
+	if (kernel_thread_start(panel_te_diag, NULL, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+	}
 }
