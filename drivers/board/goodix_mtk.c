@@ -23,7 +23,7 @@
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
 extern void sched_set_kernel_thread_priority(thread_t thread, int new_priority);   /* osfmk/kern/priority.c */
-#define GOODIX_MTK_PRIORITY     46              /* just under the window server's 47: its frames are 21 ms reads */
+#define GOODIX_MTK_PRIORITY     40              /* test: below the UI (was 46, just under the window server's 47), to see whether this thread takes CPU from it */
 
 #define MTK_PIO_PHYS            0x1002d000ULL
 #define MTK_PIO_SIZE            0x1000ULL

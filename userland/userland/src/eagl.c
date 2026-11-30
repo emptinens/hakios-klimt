@@ -139,6 +139,8 @@ struct eagl;
 static int eagl_tracing;                /* this frame's calls are written down (boot-arg gltrace=FIRST-LAST) */
 static int frame_lines;                 /* boot-arg glframes=1: a line for every frame (see frame_end()) */
 static int latency_lines;               /* boot-arg touch_lat=1: when every frame began and ended (see frame_end()) */
+static int slow_frame_lines;            /* "hakios-gl: slow frame": lines so far, at most 40 a boot (frame_end()) */
+static unsigned shaders_at_last_frame;  /* e->shaders when the last frame ended: the shaders made since (frame_end()) */
 static uint64_t slow_calls_us;          /* boot-arg glslow=US: a line for every call that takes longer (eagl_leave()) */
 static uint64_t call_began_us;          /* (when the call in progress began) */
 static uint64_t now_us(void);
@@ -305,6 +307,7 @@ struct eagl {
 	/* a frame's worth */
 	unsigned calls, draws, triangles, uploads, clears, last_draws;
 	uint64_t upload_bytes, began, attaching, flushing;
+	uint64_t compiling;             /* microseconds in glCompileShader and glLinkProgram since the last frame's end */
 	/* everything so far */
 	unsigned frames, shaders, programs, errors, shared, refused;
 	uint64_t all_calls, all_draws, all_triangles, readback_us, wait_us, attach_us, flush_us, frame_us;
@@ -1079,6 +1082,15 @@ frame_end(struct eagl *e, bool finished)
 	after = now_us();
 	e->in_frame = false;
 	e->frames++;
+	if (after - e->began > 30000 && slow_frame_lines < 40) {
+		/* (a slow frame: where its time went; at most 40 such lines a boot) */
+		slow_frame_lines++;
+		say("hakios-gl: slow frame %u: total=%u us gl=%u flush=%u wait=%u textures=%u, shaders compiled this frame=%u "
+		    "(%u us)\n", e->frames, (unsigned)(after - e->began), (unsigned)(before - e->began), (unsigned)e->flushing,
+		    (unsigned)(waited - before), e->uploads, e->shaders - shaders_at_last_frame,
+		    (unsigned)e->compiling);
+	}
+	shaders_at_last_frame = e->shaders;
 	if (latency_lines) {
 		/* "tl: g FRAME began US ended US DRAWS": microseconds of mach_absolute_time (tools/latency.py) */
 		say("tl: g %u began %llu ended %llu %u\n", e->frames, e->began, after, e->draws);
@@ -1135,7 +1147,7 @@ frame_end(struct eagl *e, bool finished)
 	}
 	e->last_draws = e->draws;
 	e->calls = e->draws = e->triangles = e->uploads = e->clears = 0;
-	e->upload_bytes = e->attaching = e->flushing = 0;
+	e->upload_bytes = e->attaching = e->flushing = e->compiling = 0;
 }
 
 #ifndef GL_BLEND
@@ -3757,7 +3769,9 @@ my_glCompileShader(void *context, GLuint shader)
 	char said[1024] = "";
 
 	EAGL_ENTER(e, 0x12a8);
+	uint64_t compile_began = now_us();
 	glCompileShader(shader);
+	e->compiling += now_us() - compile_began;
 	glGetShaderiv(shader, GL_COMPILE_STATUS, &good);
 	e->shaders++;
 	if (!good) {
@@ -3781,7 +3795,9 @@ my_glLinkProgram(void *context, GLuint program)
 	char said[1024] = "";
 
 	EAGL_ENTER(e, 0x12c0);
+	uint64_t link_began = now_us();
 	glLinkProgram(program);
+	e->compiling += now_us() - link_began;
 	glGetProgramiv(program, GL_LINK_STATUS, &good);
 	e->programs++;
 	if (!good) {

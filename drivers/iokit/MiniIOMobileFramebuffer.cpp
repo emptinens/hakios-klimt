@@ -1931,6 +1931,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 {
 	uint32_t set = swapWord(swap, SWAP_LAYERS_SET);
 	uint64_t began = mach_absolute_time(), nanos, ready, shown, composed, drawn;
+	uint64_t entered = began, copied = 0, panelled = 0;     /* for the slow show line at the end: the copies' and the panel's wait */
+	static uint64_t lastEntered;
+	static unsigned slowShowLines;
 	uint32_t layers = 0;
 	MiniIOSurface * recorded = NULL;
 	bool report;
@@ -2189,14 +2192,21 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	 */
 	bool doubled = fBackBuffer != NULL && hakios_panel_back_buffer() != NULL;
 
+	uint64_t at = mach_absolute_time();
+
 	if (doubled) {
 		copyBackBuffer();
+		copied += mach_absolute_time() - at;
 	}
+	at = mach_absolute_time();
 	if (fBackBuffer != NULL) {
 		panelHeld = hakios_panel_frame_begin(PANEL_WAIT_US);
 	}
+	panelled = mach_absolute_time() - at;
 	if (!doubled) {
+		at = mach_absolute_time();
 		copyBackBuffer();
+		copied += mach_absolute_time() - at;
 	}
 	hakios_panel_frame_end(panelHeld);
 	if (fScanTarget != 0) {
@@ -2232,6 +2242,14 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		    swapWord(swap, SWAP_ID), micros(ready), micros(shown), micros(drawn), micros(composed),
 		    fScanTarget != 0 ? micros(fScanTarget) : 0, fScanLate, micros(fScanLead));
 	}
+	/* a show that came more than 30 ms after the one before: where its time went (at most 40 such lines a boot) */
+	if (lastEntered != 0 && entered - lastEntered > usToAbs(30000) && slowShowLines < 40) {
+		slowShowLines++;
+		IOLog("MiniIOMobileFramebuffer: slow show %u: interval %llu us; swap arrival wait %llu us, compose %llu us, "
+		    "copy %llu us, panel wait %llu us, TE wait %llu us\n", fSwapsShown, micros(entered - lastEntered),
+		    micros(ready - entered), micros(composed - shown), micros(copied), micros(panelled), micros(shown - ready));
+	}
+	lastEntered = entered;
 	if (layers != fLayersShown) {
 		printf("MiniIOMobileFramebuffer: swap #%u: surfaces in layers 0x%x now (0x%x before): %u %u %u %u\n", fSwapsShown, layers,
 		    fLayersShown, swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)), swapWord(swap, SWAP_SURFACE(2)),

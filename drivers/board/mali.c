@@ -1695,6 +1695,9 @@ static struct {
 	uint64_t heap_ptr;              /* heap_start/heap_end the firmware gets: the newest chunk, encoded */
 	bool hung;                      /* the group was terminated by the hang watchdog */
 	uint32_t oom_logged;
+	uint64_t first_submit_us;       /* now_us() at the group's first submit; EP_CURRENT is logged 100 ms after (hakios_mali_poll) */
+	bool ep_cur_logged;
+	uint32_t ep_req;                /* the CSG_EP_REQ written at group create */
 } mali_api;
 
 int hakios_mali_ready(void);
@@ -1978,6 +1981,7 @@ hakios_mali_group_create(unsigned nqueues, uint64_t compute_mask, uint64_t fragm
 	uint32_t allow_f = mali_api_cores(fragment_mask, present, max_fragment, &n_fragment);
 	/* CSG_EP_REQ: compute endpoints [7:0], fragment [15:8], tiler [19:16] (one), priority [31:28] (0) */
 	uint32_t ep_req = (n_compute & 0xffU) | ((n_fragment & 0xffU) << 8) | (1U << 16);
+	mali_api.ep_req = ep_req;
 	csf_write_gpu_u32(pgd, csg_in_va + 0x20U, allow_c);
 	csf_write_gpu_u32(pgd, csg_in_va + 0x24U, 0U);
 	csf_write_gpu_u32(pgd, csg_in_va + 0x28U, allow_f);
@@ -2077,6 +2081,9 @@ hakios_mali_group_submit(unsigned queue, uint64_t stream_va, uint32_t stream_siz
 	mali_flush_range((const void *)w, MALI_API_WINDOW);
 	q->insert = start + (uint64_t)n * 8U;
 	q->seq++;
+	if (mali_api.first_submit_us == 0) {
+		mali_api.first_submit_us = now_us();   /* (the EP_CURRENT line of hakios_mali_poll, 100 ms on) */
+	}
 	csf_write_gpu_u32(mali_api.pgd, mali_api.uin_va[queue] + 0x00U, (uint32_t)q->insert);
 	csf_write_gpu_u32(mali_api.pgd, mali_api.uin_va[queue] + 0x04U, (uint32_t)(q->insert >> 32));
 	__asm__ volatile("dsb sy; isb" ::: "memory");
@@ -2264,6 +2271,13 @@ hakios_mali_poll(void)
 	bool ok = true;
 	if (!mali_api.group_live || mali_api.hung) {
 		return;
+	}
+	if (!mali_api.ep_cur_logged && mali_api.first_submit_us != 0 && now_us() - mali_api.first_submit_us >= 100000ULL) {
+		/* CSG_OUT STATUS_EP_CURRENT (0x10) once, 100 ms after the first submit: what the firmware runs the group with */
+		mali_api.ep_cur_logged = true;
+		hakios_say("mali: api group ep current=%#x (ep_req written %#x, fw ep_req %#x)\n",
+		    csf_read_gpu_u32(mali_api.pgd, 0x4007000ULL + 0x10U, &ok), mali_api.ep_req,
+		    csf_read_gpu_u32(mali_api.pgd, 0x4007000ULL + 0x14U, &ok));
 	}
 	for (unsigned q = 0; q < mali_api.nqueues; q++) {
 		const uint64_t in = CSF_G0_CS_IN(q), out = CSF_G0_CS_OUT(q);
