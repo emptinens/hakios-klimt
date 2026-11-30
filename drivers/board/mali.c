@@ -235,8 +235,11 @@ sleep_gpueb(bool require_lp0)
 	return false;
 }
 
+/* An eb_on timeout (GPUEB's LP state never reaches 1) redoes the sleep-ipi and the wake, this many times in all */
+#define MALI_WAKE_ATTEMPTS      3U
+
 static bool
-wake_gpueb(bool require_lp)
+wake_gpueb_once(bool require_lp, bool *eb_timeout)
 {
 	if (!sleep_gpueb(require_lp)) {
 		return false;
@@ -281,6 +284,24 @@ wake_gpueb(bool require_lp)
 	    rd(mfg_rpc + MFG0_PWR_CON), rd(mfg_rpc + MFG_RPC_STATUS),
 	    rd(mbox0_sram + MBOX0_LP_STATE_OFF),
 	    rd(mfg_rpc + MFG_RPC_CTRL), rd(mfg_rpc + MFG_RPC_DUMMY2));
+	*eb_timeout = true;
+	return false;
+}
+
+/* Bounded: a timed-out eb_on is retried from the sleep-ipi; any other failure is final */
+static bool
+wake_gpueb(bool require_lp)
+{
+	for (unsigned attempt = 1; attempt <= MALI_WAKE_ATTEMPTS; attempt++) {
+		bool eb_timeout = false;
+		if (wake_gpueb_once(require_lp, &eb_timeout)) {
+			return true;
+		}
+		if (!eb_timeout || attempt == MALI_WAKE_ATTEMPTS) {
+			return false;
+		}
+		hakios_say("mali: eb_on retry %u/%u\n", attempt + 1U, MALI_WAKE_ATTEMPTS);
+	}
 	return false;
 }
 
