@@ -75,7 +75,7 @@ extern void sched_set_kernel_thread_priority(thread_t thread, int new_priority);
 #define THP_PRESS_THRESH        350	/* a node this far from its baseline is a press (noise seen to 260) */
 #define THP_RELEASE_THRESH      220	/* the release level: a press holds until the peak is under it ... */
 #define THP_RELEASE_FRAMES      2U	/* ... in this many frames in a row */
-#define THP_FAST_DOWN           350	/* a peak this strong is a press on the first frame (a tap is two or three frames long) ... */
+#define THP_FAST_DOWN           450	/* a peak this strong is a press on the first frame (noise near the edges reached 373) ... */
 #define THP_FAST_HOT            60U	/* ... if no more nodes than this are hot */
 #define THP_CENTROID_FLOOR      250	/* the centroid counts the nodes above this */
 #define THP_HOT_LIMIT           (THP_NODES / 8U)	/* a real touch covers few nodes */
