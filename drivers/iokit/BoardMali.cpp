@@ -567,10 +567,15 @@ static struct {
  * the group is hung (terminated; its fences are signaled and its submissions refused until it is destroyed).
  */
 static void
-watchStall(unsigned queue)
+watchStall(unsigned queue, uint64_t slept)
 {
 	uint64_t now = mach_absolute_time();
 	uint32_t done = hakios_mali_seq_value(queue);
+	/* (slept: when this wait began to sleep; time before it, the queue idle, is no stall) */
+	if (gWatch.armed && gWatch.queue == queue && gWatch.done == done && gWatch.since < slept) {
+		gWatch.since = slept;
+		gWatch.dumped = false;
+	}
 	if (!gWatch.armed || gWatch.queue != queue || gWatch.done != done) {
 		gWatch.armed = true;
 		gWatch.queue = queue;
@@ -651,7 +656,7 @@ HakiosMaliUserClient::waitFences(uint32_t n, const uint32_t * handles, const uin
 		uint32_t nap = since < 2000U ? 100U : (since < 5000U ? 250U : 2000U);
 		nap = left == 0 ? 1U : (nap > left ? (uint32_t)left : nap);
 		if (pendQ >= 0) {
-			watchStall((unsigned) pendQ);
+			watchStall((unsigned) pendQ, slept);
 		}
 		hakios_mali_poll();                     /* TILER_OOM: a queue waiting for heap is given a chunk */
 		gStat.shaders |= hakios_mali_reg(MALI_STAT_SHADER_READY);

@@ -1416,6 +1416,7 @@ mali_irq_wait(uint64_t *pgd, uint64_t timeout_us)
  * stats and address in CS output (panthor_fw.h's layout; the ring, user I/O and fault words match it)
  */
 #define CS_REQ_TILER_OOM        (1U << 26)
+#define CS_REQ_FAULT            (1U << 31)
 #define CS_IN_HEAP_START        0x20U
 #define CS_IN_HEAP_END          0x28U
 #define CS_OUT_STATUS_WAIT      0x18U
@@ -2237,6 +2238,22 @@ hakios_mali_poll(void)
 		const uint64_t in = CSF_G0_CS_IN(q), out = CSF_G0_CS_OUT(q);
 		uint32_t req = csf_read_gpu_u32(mali_api.pgd, in + 0x00U, &ok);
 		uint32_t ack = csf_read_gpu_u32(mali_api.pgd, out + 0x00U, &ok);
+		if (ok && ((req ^ ack) & CS_REQ_FAULT) != 0U) {
+			/* a fault (not fatal): the queue stops until it is acknowledged, then goes on (panthor: CS_REQ takes CS_ACK's bit) */
+			static unsigned faults_logged;
+			if (faults_logged < 24U) {
+				faults_logged++;
+				hakios_say("mali: cs fault q=%u fault=%#x info=%#x%08x seq last=%u done=%u insert=%#llx extract=%#x\n", q,
+				    csf_read_gpu_u32(mali_api.pgd, out + 0x80U, &ok),
+				    csf_read_gpu_u32(mali_api.pgd, out + 0x8cU, &ok),
+				    csf_read_gpu_u32(mali_api.pgd, out + 0x88U, &ok), mali_api.q[q].seq,
+				    mali_api.sync[q * 2U], (unsigned long long)mali_api.q[q].insert,
+				    csf_read_gpu_u32(mali_api.pgd, mali_api.uout_va[q], &ok));
+			}
+			req = (req & ~CS_REQ_FAULT) | (ack & CS_REQ_FAULT);
+			csf_write_gpu_u32(mali_api.pgd, in + 0x00U, req);
+			csf_g0_ring_cs(mali_api.pgd, 0x4003000ULL, 0x4007000ULL, mali_api.glb_in, mali_api.glb_out, q);
+		}
 		if (!ok || ((req ^ ack) & CS_REQ_TILER_OOM) == 0U) {
 			continue;
 		}

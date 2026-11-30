@@ -326,7 +326,13 @@ if [ -d $DARWIN_FW/rootfs/usr/lib ]; then
 		$DYN -dynamiclib -install_name /hakios/lib/libhakios.dylib -framework CoreFoundation -framework IOKit -lobjc \
 			-o obj/libhakios.dylib src/inject.c
 		$DYN -dynamiclib -install_name /hakios/lib/libhakios-sb.dylib -framework CoreFoundation -framework IOKit -lobjc \
-			-o obj/libhakios-sb.dylib src/inject_sb.c
+			-I../../build/boards -o obj/libhakios-sb.dylib src/inject_sb.c ../../components/statusbar/inject_statusbar.c \
+			../../components/statusbar/inject_provider.c   # (the status bar's leading shift, as before; and the visual provider, by default)
+		# the library of applications' status bars (inject_statusbar.c, its boards table from tools/boards.py gen, and the
+		# uncaught-exception note), with the status bar's visual provider by default (components/statusbar/inject_provider.c)
+		$DYN -dynamiclib -install_name /hakios/lib/libhakios-statusbar.dylib -framework CoreFoundation -framework IOKit -lobjc \
+			-I../../build/boards -o obj/libhakios-statusbar.dylib ../../components/statusbar/inject_statusbar.c \
+			../../darwin/userland/uncaught.c ../../components/statusbar/inject_provider.c
 		$DYN -dynamiclib -install_name /hakios/lib/libhakios26.dylib -framework CoreFoundation -framework IOKit -framework IOSurface -lobjc \
 			-Wl,-U,_IOMobileFramebufferSwapBegin -Wl,-U,_IOMobileFramebufferSwapEnd -Wl,-U,_IOMobileFramebufferSwapSetLayer \
 			-Wl,-U,_IOMobileFramebufferSwapSetEventWait -Wl,-U,_IOMobileFramebufferSwapSetEventSignal \
