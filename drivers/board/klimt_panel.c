@@ -137,6 +137,8 @@ static struct {
 	uint32_t ended_busy;    /* frame_begin() waits that ended with the busy bit seen clear */
 	uint32_t ended_time;    /* ... that ended PANEL_XFER_US after their trigger, busy bit or not */
 	bool busy_diag;         /* the one-shot busy-bit diagnostic is armed (boot-arg panel_te_diag=1) */
+	bool probed;            /* panel_enabled_locked() ran: P.ctl is set when the panel is enabled */
+	bool db_scanned;        /* panel_db_once_locked() ran: the scan happens once, from whichever caller asks first */
 	bool db_hit;            /* the scan found exactly one register holding the boot framebuffer's address (boot-arg panel_db) */
 	vm_offset_t db_reg;     /* that register, mapped */
 	bool db_on;             /* two framebuffers attached: each present flips the panel to the one not read so far */
@@ -447,11 +449,23 @@ hakios_panel_active(void)
 	return P.on;
 }
 
-/* Whether the framebuffer should get a second buffer for flips: the scan found the one register (set at init). */
+static bool panel_enabled_locked(void);
+static bool panel_db_once_locked(void);
+
+/*
+ * Whether the framebuffer should get a second buffer for flips: the panel_db scan found the one register. The scan runs
+ * here on first call if init has not run it yet (the framebuffer starts before or after klimt_panel init, and either
+ * way the scan runs once). False when the panel driver is disabled.
+ */
 bool
 hakios_panel_db_wanted(void)
 {
-	return P.db_hit;
+	bool wanted;
+
+	lck_mtx_lock(&panel_mtx);
+	wanted = panel_db_once_locked();
+	lck_mtx_unlock(&panel_mtx);
+	return wanted;
 }
 
 /* The framebuffer's two buffers are allocated: front is the boot one (scanned now), back the second. */
@@ -690,23 +704,59 @@ panel_te_diag(__unused void *parameter, __unused wait_result_t result)
 }
 
 /*
- * Read-only scan (panel-db:), at init after the panel is Darwin's: every word of the 24 pages below is compared with the
- * boot framebuffer's address. Exactly one hit: P.db_hit, and that register is the one flips write. Each hit is said with
- * the row pitch (0x1400) if one is near it. Bounded: the page count, a word count, and a deadline for the whole scan.
+ * Whether the klimt panel driver is enabled: boot-arg panel_sync not 0, darwin-board klimt, and the refresh control word
+ * (mapped here, into P.ctl) reads back its magic. Done once; later calls return the same answer. Lock held.
+ */
+static bool
+panel_enabled_locked(void)
+{
+	DTEntry chosen;
+	const void *value;
+	unsigned int size;
+	uint64_t pa;
+	uint32_t sync = 1;
+	vm_offset_t ctl;
+
+	if (P.probed) {
+		return P.ctl != 0;
+	}
+	P.probed = true;
+	if (PE_parse_boot_argn("panel_sync", &sync, sizeof(sync)) && sync == 0) {
+		hakios_say("panel: off (panel_sync=0): the shim triggers the panel\n");
+		return false;
+	}
+	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
+	    SecureDTGetProperty(chosen, "darwin-board", &value, &size) != kSuccess ||
+	    size != sizeof("klimt") || memcmp(value, "klimt", sizeof("klimt")) != 0) {
+		return false;
+	}
+	if (SecureDTGetProperty(chosen, "hakios,refresh-ctl", &value, &size) != kSuccess || size != sizeof(pa)) {
+		return false;
+	}
+	memcpy(&pa, value, sizeof(pa));
+	ctl = ml_io_map(pa & ~0xFFFULL, 0x1000) + (vm_offset_t)(pa & 0xFFFULL);
+	if (rd(ctl) != PANEL_CTL_MAGIC) {
+		hakios_say("panel: no refresh control word at %#llx: the shim triggers the panel\n", (unsigned long long)pa);
+		return false;
+	}
+	P.ctl = ctl;
+	return true;
+}
+
+/*
+ * Read-only scan (panel-db:): every word of the 24 pages below is compared with the boot framebuffer's address. Exactly
+ * one hit: P.db_hit, and that register is the one flips write. Each hit is said with the row pitch (0x1400) if one is
+ * near it. Bounded: the page count, a word count, and a deadline for the whole scan. Maps its own pages, so it needs no
+ * other init. Lock held, via panel_db_once_locked().
  */
 static void
 panel_db_scan(void)
 {
-	uint32_t arg = 1;
 	uint32_t hits = 0;
 	uint64_t deadline = now_us() + PANEL_DB_DEADLINE_US;
 	vm_offset_t first_va = 0;
 	bool complete = true;
 
-	if (PE_parse_boot_argn("panel_db", &arg, sizeof(arg)) && arg == 0) {
-		hakios_say("panel-db: off (panel_db=0)\n");
-		return;
-	}
 	for (unsigned p = 0; p < PANEL_DB_PAGES; p++) {
 		vm_offset_t va;
 
@@ -749,37 +799,44 @@ panel_db_scan(void)
 	}
 }
 
+/*
+ * The panel_db scan, once, under panel_mtx: from hakios_panel_db_wanted() or from hakios_panel_init(), whichever runs
+ * first; the other reuses P.db_hit. False when the scan is off (boot-arg panel_db=0) or the panel driver is disabled.
+ */
+static bool
+panel_db_once_locked(void)
+{
+	uint32_t arg = 1;
+
+	if (P.db_scanned) {
+		return P.db_hit;
+	}
+	P.db_scanned = true;
+	if (PE_parse_boot_argn("panel_db", &arg, sizeof(arg)) && arg == 0) {
+		hakios_say("panel-db: off (panel_db=0)\n");
+		return false;
+	}
+	if (!panel_enabled_locked()) {
+		return false;
+	}
+	panel_db_scan();
+	return P.db_hit;
+}
+
 /* Started from the driver list: only on klimt, and not with boot-arg panel_sync=0 */
 void
 hakios_panel_init(void)
 {
-	DTEntry chosen;
-	const void *value;
-	unsigned int size;
-	uint64_t pa;
-	uint32_t sync = 1;
 	uint32_t te_arg = 1;
 	uint32_t diag = 0;
 	thread_t thread;
 
-	if (PE_parse_boot_argn("panel_sync", &sync, sizeof(sync)) && sync == 0) {
-		hakios_say("panel: off (panel_sync=0): the shim triggers the panel\n");
+	lck_mtx_lock(&panel_mtx);
+	if (!panel_enabled_locked()) {
+		lck_mtx_unlock(&panel_mtx);
 		return;
 	}
-	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
-	    SecureDTGetProperty(chosen, "darwin-board", &value, &size) != kSuccess ||
-	    size != sizeof("klimt") || memcmp(value, "klimt", sizeof("klimt")) != 0) {
-		return;
-	}
-	if (SecureDTGetProperty(chosen, "hakios,refresh-ctl", &value, &size) != kSuccess || size != sizeof(pa)) {
-		return;
-	}
-	memcpy(&pa, value, sizeof(pa));
-	P.ctl = ml_io_map(pa & ~0xFFFULL, 0x1000) + (vm_offset_t)(pa & 0xFFFULL);
-	if (rd(P.ctl) != PANEL_CTL_MAGIC) {
-		hakios_say("panel: no refresh control word at %#llx: the shim triggers the panel\n", (unsigned long long)pa);
-		return;
-	}
+	lck_mtx_unlock(&panel_mtx);
 	for (unsigned i = 0; i < 3; i++) {
 		P.trigger[i] = ml_io_map(panel_trigger_block[i], 0x1000) + PANEL_TRIGGER_OFF;
 	}
@@ -805,8 +862,8 @@ hakios_panel_init(void)
 	}
 	wr(P.ctl + PANEL_CTL_OWNS, 1);
 	P.on = true;
+	(void) panel_db_once_locked();  /* the scan, unless the framebuffer's start already ran it (its result is kept) */
 	lck_mtx_unlock(&panel_mtx);
-	panel_db_scan();
 	hakios_say("panel: Darwin triggers the panel (the shim kicks the watchdog only); TE wait %s\n",
 	    P.te_on ? "on" : "off (panel_te=0)");
 	if (PE_parse_boot_argn("panel_te_diag", &diag, sizeof(diag)) && diag != 0 &&
