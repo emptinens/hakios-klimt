@@ -34,6 +34,8 @@ extern void hakios_imu_init(void);              /* bsd/dev/board/imu.c */
 extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */
 extern void hakios_mali_init(void);             /* bsd/dev/board/mali.c */
 extern void hakios_cpufreq_mtk_init(void);      /* bsd/dev/board/cpufreq_mtk.c */
+extern void hakios_lvts_init(void);             /* bsd/dev/board/lvts_mtk.c */
+extern void hakios_mt6379_chg_init(void);       /* bsd/dev/board/mt6379_chg.c */
 extern void hakios_panel_init(void);            /* bsd/dev/board/klimt_panel.c */
 extern void hakios_goodix_mtk_init(void);       /* bsd/dev/board/goodix_mtk.c */
 
@@ -120,6 +122,8 @@ hakios_drivers_init(void)
 		hakios_mali_init();    /* boot-arg mali=N: Mali Valhall / Immortalis GPU */
 	}
 	hakios_cpufreq_mtk_init();     /* boot-arg cpu_opp=0 keeps it off: the MediaTek clusters' clock (klimt) */
+	hakios_lvts_init();            /* boot-arg lvts=0 keeps it off: the MT6991 temperature sensors, read only (klimt) */
+	hakios_mt6379_chg_init();      /* boot-arg charger=0 keeps it off: the MT6379 charger's registers, read only (klimt) */
 	if (CONFIG_PANEL_SYNC) {
 		hakios_panel_init();    /* klimt: Darwin triggers the panel between frames; boot-arg panel_sync=0 keeps the shim's */
 	}
