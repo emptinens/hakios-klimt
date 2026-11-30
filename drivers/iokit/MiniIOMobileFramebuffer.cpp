@@ -826,12 +826,14 @@ IOMobileFramebuffer::start(IOService * provider)
 	}
 	if (fBackBuffer != NULL && hakios_panel_db_wanted()) {
 		/*
-		 * The second framebuffer for the panel's flips (klimt_panel.c): one piece of physical memory below 4 GB (the
-		 * scanout register is 32 bits), mapped write-combined as the boot framebuffer is. Kept for the life of the kernel.
+		 * The second framebuffer for the panel's flips (klimt_panel.c): one piece of physical memory, 4 KB aligned, in
+		 * the 36-bit range. XNU's RAM on klimt starts at 0x202000000, above 4 GB, so a 32-bit mask always fails. The
+		 * scanout address is an LSB register plus an MSB register (klimt_panel.c writes both). Mapped write-combined as
+		 * the boot framebuffer is. Kept for the life of the kernel.
 		 */
 		vm_size_t size = (vm_size_t) fPanelHeight * fRowBytes;
 		IOBufferMemoryDescriptor * panelBack = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-		    kIODirectionInOut | kIOMemoryPhysicallyContiguous, size, 0xFFFFFFFFULL);
+		    kIODirectionInOut | kIOMemoryPhysicallyContiguous, size, 0xFFFFFFFFFULL);
 		IOMemoryMap * map = panelBack != NULL ? panelBack->map(kIOMapWriteCombineCache) : NULL;
 
 		if (map != NULL) {
