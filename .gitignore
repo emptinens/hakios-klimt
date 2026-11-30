@@ -48,3 +48,27 @@ qemu-kernel.log
 
 # made by arch/arm64/boot/build.sh from the device tree of your own IPSW (arch/arm64/boot/mkidentity.py): Apple's data
 /arch/arm64/boot/identity.h
+
+# klimt (hakios-klimt): images, payloads, vendor binaries, dumps and boot logs stay on disk, not in the repo.
+# Built by tools/make_klimt_boot.py, tools/make_klimt_probe.py and arch/arm64/boot/mkpayload.py (build/images/klimt/);
+# README.md and "All needed info.md" point at the boot_test.img the tool writes. Their sources are tracked.
+*.img
+*.im
+/klimt.payload
+/hakios-klimt/*.img
+/hakios-klimt/*.im
+# editor and build leftovers
+*.bak
+*.bak[0-9a-z_]*
+*.ibak
+/c5_*_ramoops.log
+# device dumps (phone.dts, getprop.txt, cmdline.txt, fdt.dtb, serial numbers, MACs), vendor copies and raw boot logs
+/hakios-klimt/dumps/*
+!/hakios-klimt/dumps/gpu/
+/hakios-klimt/dumps/gpu/*
+!/hakios-klimt/dumps/gpu/csprobe/
+/hakios-klimt/dumps/gpu/csprobe/*
+!/hakios-klimt/dumps/gpu/csprobe/*.c
+# nested repositories that are not submodules of this tree (UEFI-Dali, UniXNU-klimt): clone them beside it
+/hakios-klimt/UEFI-Dali/
+/hakios-klimt/UniXNU-klimt/
