@@ -353,7 +353,6 @@ static int blit_targets = 1;
  * the registry ("HakiosWaitsForGPU"); the window server is then at its next frame meanwhile.
  * With a driver that does not, the frame is waited for here (glFinish). Boot-arg glwait=1:
  * here in any case; glwait=0: nowhere, to see what the waiting costs (and frames half drawn).
- * Boot-arg gl_finish=1: here in any case, as before the driver waited (overrides glwait=0).
  */
 static int wait_for_frames = 1;
 static int sync_frames = 1;             /* boot-arg glsync=0 (a test): a frame's end does not push what Mesa holds back (frame_end()) */
@@ -1063,8 +1062,6 @@ frame_end(struct eagl *e, bool finished)
 			(void)glClientWaitSync(sync, GL_SYNC_FLUSH_COMMANDS_BIT, 0);
 			glDeleteSync(sync);
 		}
-	} else if (in_place != 0 && !finished) {
-		glFlush();              /* (sync_frames=0: the work still goes to the kernel now, for the driver to wait for) */
 	}
 	waited = now_us();
 	for (unsigned i = 0; i < e->image_count; i++) {
@@ -4183,9 +4180,7 @@ install(void)
 		share_surfaces = strstr(arguments, "glcopy=1") == NULL;
 		blit_targets = strstr(arguments, "glblit=0") == NULL;
 		sync_frames = strstr(arguments, "glsync=0") == NULL;
-		if (strstr(arguments, "gl_finish=1") != NULL) {
-			wait_for_frames = 1;    /* the old way: glFinish at every frame's end, whatever the driver says */
-		} else if (strstr(arguments, "glwait=0") != NULL || (strstr(arguments, "glwait=1") == NULL && display_waits())) {
+		if (strstr(arguments, "glwait=0") != NULL || (strstr(arguments, "glwait=1") == NULL && display_waits())) {
 			wait_for_frames = 0;
 		}
 		say("hakios-gl: a frame is waited for %s\n", wait_for_frames ? "here, before it is handed to the display" :

@@ -145,14 +145,6 @@ public:
 	 * the CPU reads them (MiniIOSurfaceCPUSync), since the GPU wrote them to memory.
 	 */
 	uint32_t                        gpuShared;
-	/*
-	 * The GPU's (BoardMali) last submission to each queue that could write the pixels: maliSeq[q] when bit q of maliQueues
-	 * is set, valid only in the GPU group generation maliGen (a new group starts its sequence numbers again). Under
-	 * BoardMali's gMaliLock. The display's driver waits for them (hakios_mali_surface_wait) before it reads the pixels.
-	 */
-	uint32_t                        maliGen;
-	uint32_t                        maliSeq[4];
-	uint8_t                         maliQueues;
 	struct minisurf_result          info;           /* addresses not filled in */
 	struct minisurf_plane           planes[MINISURF_MAX_PLANES];
 	OSDictionary *                  values;
