@@ -50,6 +50,7 @@ void hakios_panel_init(void);
 bool hakios_panel_db_wanted(void);
 void hakios_panel_db_attach(uint8_t * front, uint8_t * back, uint64_t back_pa);
 uint8_t * hakios_panel_back_buffer(void);
+uint64_t hakios_panel_back_pa(void);
 
 #define PANEL_CTL_MAGIC         0x48434c4bU     /* the shim's refresh control word: "KLCH" */
 #define PANEL_CTL_OWNS          4U              /* offsets in it */
@@ -88,7 +89,7 @@ static LCK_MTX_DECLARE(panel_mtx, &panel_grp);
  * scan reads the first page of each display block below (the OVL, RDMA, MUTEX and WDMA units of the MT6991 display; the
  * addresses are from hakios-klimt/dumps/phone.dts) for the boot framebuffer's address. Exactly one hit: that register
  * (LSB) and the word after it (MSB, bits 32..35) get the second framebuffer's address at each flip, MSB first. The
- * second framebuffer is above 4 GB on klimt, so the MSB register is what makes the flip work. Read-only, 24 pages,
+ * second framebuffer is below 4 GB (PANEL_DB_BACK_PA), so the MSB register is written as 0. Read-only scan: 24 pages,
  * 1024 words a page, and a deadline.
  */
 #define PANEL_DB_FB_PA          0xFC990000U     /* the boot framebuffer, the address scanned out at boot */
@@ -100,7 +101,15 @@ static LCK_MTX_DECLARE(panel_mtx, &panel_grp);
 #define PANEL_DB_DEADLINE_US    50000ULL
 #define PANEL_DB_MSB_OFF        4U              /* the address MSB register is the word after the LSB one (bits 32..35) */
 #define PANEL_DB_PA_LIMIT       (1ULL << 36)    /* the second framebuffer's address must be below this */
-#define PANEL_DB_TRIAL_US       2000000ULL      /* the first 2 s after attach: a timeout or a readback mismatch switches db off */
+#define PANEL_DB_TRIAL_US       2000000ULL      /* the first 2 s from the first flip: a timeout or a readback mismatch switches db off */
+/*
+ * The second framebuffer: 16 MB at 0xC0200000 (2 MB aligned, below 4 GB, so the MSB register is 0). Chosen from the
+ * phone's /proc/iomem (System RAM 0xc0200000-0xe4ffffff) and hakios-klimt/dumps/phone.dts: the only reserved-memory
+ * entries near it are mm_ccu at 0xc0000000-0xc01fffff (below) and consys at 0xe5000000 (above). XNU's RAM is
+ * 0x202000000 and up, so XNU never allocates it. The framebuffer needs 14192640 bytes (1280 * 2772 * 4).
+ */
+#define PANEL_DB_BACK_PA        0xC0200000ULL
+#define PANEL_DB_BACK_SIZE      0x1000000ULL
 static const uint64_t panel_db_block[PANEL_DB_PAGES] = {
 	0x32800000ULL,                                  /* ovlsys_config */
 	0x32830000ULL, 0x32850000ULL, 0x32860000ULL, 0x32870000ULL, 0x32880000ULL,      /* ovl0 exdma0, 2..9 */
@@ -148,8 +157,7 @@ static struct {
 	vm_offset_t db_reg;     /* that register (the address LSB, bits 0..31), mapped */
 	vm_offset_t db_msb;     /* the MSB register after it (bits 32..35), mapped: 0 while the boot framebuffer is shown */
 	bool db_on;             /* two framebuffers attached: each present flips the panel to the one not read so far */
-	uint64_t db_trial_until_us;     /* attach + PANEL_DB_TRIAL_US: until then a timeout or a readback mismatch switches db off */
-	bool db_logged;         /* the readback after the first flip to the back buffer is said */
+	uint64_t db_trial_until_us;     /* 0 until the first flip; then first flip + PANEL_DB_TRIAL_US: until then a timeout or a readback mismatch switches db off */
 	uint8_t * db_va[2];     /* the two framebuffers, [0] the boot one (scanned at init), [1] the second */
 	uint64_t db_pa[2];      /* their physical addresses (the second one below 2^36, 4 KB aligned) */
 	uint32_t db_cur;        /* the one the panel reads: index into db_va and db_pa */
@@ -461,23 +469,28 @@ hakios_panel_frame_end(bool held)
 	}
 	if (P.db_on && P.clear) {
 		/* the transfer in flight is over (the lock is held): the panel reads the other framebuffer from this trigger on */
-		bool trial = now_us() < P.db_trial_until_us;
+		bool trial;
 		uint64_t pa;
 
+		if (P.db_trial_until_us == 0) {
+			/* the first flip starts the trial: the readbacks of the next PANEL_DB_TRIAL_US are checked and said */
+			P.db_trial_until_us = now_us() + PANEL_DB_TRIAL_US;
+		}
+		trial = now_us() < P.db_trial_until_us;
 		P.db_cur ^= 1;
 		pa = P.db_pa[P.db_cur];
+		/* the back buffer's write-combined stores are drained before the engine is told the new address */
+		__builtin_arm_dsb(0xF);
 		panel_db_write_locked(pa);
 		if (trial) {
 			uint32_t lsb = rd(P.db_reg);
 			uint32_t msb = rd(P.db_msb);
+			bool match = lsb == (uint32_t) pa && msb == (uint32_t)(pa >> 32);
 
-			if (lsb != (uint32_t) pa || msb != (uint32_t)(pa >> 32)) {
-				hakios_say("panel-db: flip readback lsb=%#x msb=%#x, wanted %#x %#x\n", lsb, msb,
-				    (uint32_t) pa, (uint32_t)(pa >> 32));
+			hakios_say("panel-db: flip readback lsb=%#x msb=%#x, wanted %#x %#x%s\n", lsb, msb, (uint32_t) pa,
+			    (uint32_t)(pa >> 32), match ? "" : " MISMATCH");
+			if (!match) {
 				panel_db_disable_locked("readback mismatch");
-			} else if (!P.db_logged && P.db_cur == 1) {
-				P.db_logged = true;
-				hakios_say("panel-db: flip readback lsb=%#x msb=%#x\n", lsb, msb);
 			}
 		}
 	} else if (P.db_on && !P.clear && now_us() < P.db_trial_until_us) {
@@ -537,11 +550,17 @@ hakios_panel_db_attach(uint8_t * front, uint8_t * back, uint64_t back_pa)
 	P.db_pa[1] = back_pa;
 	P.db_cur = 0;
 	P.db_on = true;
-	P.db_logged = false;
-	P.db_trial_until_us = now_us() + PANEL_DB_TRIAL_US;
+	P.db_trial_until_us = 0;        /* the trial starts at the first flip */
 	lck_mtx_unlock(&panel_mtx);
 	hakios_say("panel-db: on: two framebuffers, %#llx and %#llx; the register flips at each present\n",
 	    (unsigned long long)P.db_pa[0], (unsigned long long)back_pa);
+}
+
+/* The second framebuffer's physical address (below 4 GB, 16 MB reserved for it): the framebuffer maps it write-combined. */
+uint64_t
+hakios_panel_back_pa(void)
+{
+	return PANEL_DB_BACK_PA;
 }
 
 /* The framebuffer the panel is not reading: the one to compose or copy into next (NULL: no double buffering). */

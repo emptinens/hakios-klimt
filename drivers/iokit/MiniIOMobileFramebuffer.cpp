@@ -292,6 +292,10 @@ extern "C" bool hakios_panel_active(void);
 extern "C" bool hakios_panel_db_wanted(void);
 extern "C" void hakios_panel_db_attach(uint8_t * front, uint8_t * back, uint64_t back_pa);
 extern "C" uint8_t * hakios_panel_back_buffer(void);
+extern "C" uint64_t hakios_panel_back_pa(void);
+extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
+/* The 16 MB reserved for the second panel framebuffer (klimt_panel.c PANEL_DB_BACK_SIZE): the size must fit */
+#define PANEL_BACK_RESERVED 0x1000000ULL
 #define PANEL_WAIT_US   16000U
 static TUNABLE(uint32_t, gScan, "fb_scan", 1);
 /* fb_scan_lead=US: the first lead from a frame's start to its target, 1000 to 8000 microseconds (default 2000) */
@@ -826,25 +830,22 @@ IOMobileFramebuffer::start(IOService * provider)
 	}
 	if (fBackBuffer != NULL && hakios_panel_db_wanted()) {
 		/*
-		 * The second framebuffer for the panel's flips (klimt_panel.c): one piece of physical memory, 4 KB aligned, in
-		 * the 36-bit range. XNU's RAM on klimt starts at 0x202000000, above 4 GB, so a 32-bit mask always fails. The
-		 * scanout address is an LSB register plus an MSB register (klimt_panel.c writes both). Mapped write-combined as
-		 * the boot framebuffer is. Kept for the life of the kernel.
+		 * The second framebuffer for the panel's flips (klimt_panel.c): a fixed physical range below 4 GB
+		 * (hakios_panel_back_pa(), 16 MB reserved there), so the MSB address register is 0. Not XNU memory: mapped
+		 * write-combined with ml_io_map_wcomb, as the boot framebuffer is shown. Mapped for the life of the kernel.
 		 */
 		vm_size_t size = (vm_size_t) fPanelHeight * fRowBytes;
-		IOBufferMemoryDescriptor * panelBack = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-		    kIODirectionInOut | kIOMemoryPhysicallyContiguous, size, 0xFFFFFFFFFULL);
-		IOMemoryMap * map = panelBack != NULL ? panelBack->map(kIOMapWriteCombineCache) : NULL;
+		uint64_t pa = hakios_panel_back_pa();
+		vm_offset_t va = (size > PANEL_BACK_RESERVED || pa == 0) ? 0 : ml_io_map_wcomb((vm_offset_t) pa, size);
 
-		if (map != NULL) {
-			volatile uint64_t * words = (volatile uint64_t *) map->getVirtualAddress();
-			uint64_t pa = panelBack->getPhysicalSegment(0, NULL);
+		if (va != 0) {
+			volatile uint64_t * words = (volatile uint64_t *) va;
 
 			/* (aligned 64-bit stores, as the blanking in show(): the panel's memory is device memory under the hypervisor) */
 			for (size_t i = 0; i < size / sizeof(uint64_t); i++) {
 				words[i] = 0;
 			}
-			hakios_panel_db_attach(fBase, (uint8_t *) map->getVirtualAddress(), pa);
+			hakios_panel_db_attach(fBase, (uint8_t *) va, pa);
 			IOLog("MiniIOMobileFramebuffer: second panel framebuffer at %#llx (%u KB), write-combined\n",
 			    (unsigned long long) pa, (unsigned) (size >> 10));
 		} else {
