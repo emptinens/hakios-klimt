@@ -553,6 +553,10 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	wrapped = OSDynamicCast(OSNumber, props->getObject("IOSurfaceAddress"));
 
 	s = OSTypeAlloc(MiniIOSurface);
+	if (s != NULL) {
+		s->maliQueues = 0;              /* no GPU submission has written it yet (hakios_mali_surface_wait) */
+		s->maliGen = 0;
+	}
 	if (s == NULL || !s->init()) {
 		OSSafeReleaseNULL(s);
 		*error = kIOReturnNoMemory;
