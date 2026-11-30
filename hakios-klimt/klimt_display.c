@@ -225,25 +225,65 @@ static int64_t psci_cpu_on(uint64_t target_cpu, uint64_t entry_point, uint64_t c
     return (int64_t)r0;
 }
 
+// The refresh control word, shared with XNU (drivers/board/klimt_panel.c). It lies in this image's data, so
+// its physical address is known; XNU maps it as device memory and writes it, published in /chosen as
+// "hakios,refresh-ctl" (u64). While kernel_owns is set, XNU triggers the panel itself, between frames, and
+// this loop only kicks the watchdog. XNU's heartbeat moves while it runs; without one for a second the
+// loop triggers again (at 60 Hz) so that a panic or a stalled kernel still shows something.
+#define KLIMT_REFRESH_CTL_MAGIC 0x48434c4bU     // "KLCH"
+struct klimt_refresh_ctl {
+    uint32_t magic;
+    uint32_t kernel_owns;       // 1: XNU triggers the panel
+    uint32_t heartbeat;         // XNU's counter, incremented by its timer thread
+    uint32_t reserved;
+};
+static volatile struct klimt_refresh_ctl refresh_ctl = { KLIMT_REFRESH_CTL_MAGIC, 0, 0, 0 };
+extern const char _start[];     // (klimt_shim.S: the image's first byte)
+
+#define REFRESH_KICK_HZ     125U    // the watchdog kick: every 8 ms
+#define REFRESH_HZ          120U    // triggers when XNU does not own them
+#define REFRESH_STALL_HZ    60U     // triggers when XNU owns them but its heartbeat has stopped
+#define REFRESH_STALL_TICKS 1U      // ... for this many seconds
+
 // Background display refresh loop on Core 3 (A720), leaving all big/prime cores for XNU
 void core1_refresh_loop(void) {
-    // Paced by the generic timer (120 Hz): the old busy loop's period followed the core's clock.
-    uint64_t freq, now, next;
+    // Paced by the generic timer: the old busy loop's period followed the core's clock.
+    uint64_t freq, now, next, last_trig, beat_time;
+    uint32_t beat_seen;
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
-    const uint64_t period = (freq ? freq : 13000000ULL) / 120ULL;
+    if (!freq) freq = 13000000ULL;
+    const uint64_t kick = freq / REFRESH_KICK_HZ;
+    const uint64_t period = freq / REFRESH_HZ;
+    const uint64_t stall_period = freq / REFRESH_STALL_HZ;
     __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(next));
+    last_trig = next - period;
+    beat_time = next;
+    beat_seen = refresh_ctl.heartbeat;
     while (1) {
         do {
             __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(now));
         } while ((int64_t)(now - next) < 0);
+        next += kick;
+        if ((int64_t)(now - next) >= 0) next = now + kick;
+        mmio_write32(0x1c010008ULL, 0x1971U);
+
+        // XNU's heartbeat: moved since last seen, or a second has passed without one
+        if (refresh_ctl.heartbeat != beat_seen) {
+            beat_seen = refresh_ctl.heartbeat;
+            beat_time = now;
+        }
+        const int owned = refresh_ctl.magic == KLIMT_REFRESH_CTL_MAGIC && refresh_ctl.kernel_owns != 0;
+        const int stalled = (int64_t)(now - (beat_time + REFRESH_STALL_TICKS * freq)) > 0;
+        if (owned && !stalled) continue;
+        const uint64_t due = owned ? stall_period : period;
+        if ((int64_t)(now - (last_trig + due)) < 0) continue;
+        last_trig = now;
+
         // A frame still on the wire is let finish (DSI_INTSTA bit 31: busy), for two periods at most.
         const uint64_t limit = now + 2ULL * period;
         while ((mmio_read32(DSI0_STATUS) & 0x80000000U) && (int64_t)(now - limit) < 0) {
             __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(now));
         }
-        next += period;
-        if ((int64_t)(now - next) >= 0) next = now + period;
-        mmio_write32(0x1c010008ULL, 0x1971U);
         mmio_write32(0x32020020, 1);
         mmio_write32(0x32420020, 1);
         mmio_write32(0x32820020, 1);
@@ -598,6 +638,8 @@ void klimt_boot_entry(uint64_t fdt_ptr, uint64_t load_pa) {
     dt_prop_u32(&w, "display-rotation", 0);
     dt_prop_str(&w, "psci-method", "smc");
     dt_prop_str(&w, "darwin-board", "klimt");
+    // The refresh control word's physical address (core1_refresh_loop): the image is at load_pa, _start is its first byte
+    dt_prop_u64(&w, "hakios,refresh-ctl", load_pa + ((uint64_t)(uintptr_t)&refresh_ctl - (uint64_t)(uintptr_t)_start));
     dt_prop_str(&w, "firmware-version", "iBoot-8422.100.650");
     static const uint8_t no_behavior[16] = { 0 };
     static const uint8_t wifi_mac[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };

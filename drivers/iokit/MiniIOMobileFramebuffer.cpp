@@ -281,6 +281,15 @@ recStep(void)
 extern "C" bool hakios_display_scan_start(void);
 extern "C" bool hakios_display_scan(uint32_t * frame, uint32_t * line);
 extern "C" bool hakios_display_scan_video(void);
+/*
+ * klimt (drivers/board/klimt_panel.c): a command-mode panel that Darwin triggers between transfers. frame_begin takes the
+ * panel's lock and waits, at most PANEL_WAIT_US, for the transfer in flight (a 120 Hz frame is 8.4 ms); frame_end triggers
+ * the panel with what was written and releases the lock. Both do nothing where the panel is not Darwin's to trigger.
+ */
+extern "C" bool hakios_panel_frame_begin(uint32_t us_max);
+extern "C" void hakios_panel_frame_end(bool held);
+extern "C" bool hakios_panel_active(void);
+#define PANEL_WAIT_US   16000U
 static TUNABLE(uint32_t, gScan, "fb_scan", 1);
 /* fb_scan_lead=US: the first lead from a frame's start to its target, 1000 to 8000 microseconds (default 2000) */
 static TUNABLE(uint32_t, gScanLeadUs, "fb_scan_lead", 2000);
@@ -1269,7 +1278,11 @@ IOMobileFramebuffer::redrawForLight(void)
 {
 	IOLockLock(fLock);
 	if (fBackBuffer != NULL && fGraphics) {
+		/* (fLock, then the panel's lock: the order show() keeps too) */
+		bool panelHeld = hakios_panel_frame_begin(PANEL_WAIT_US);
+
 		toPanel(fBase, fBackBuffer, (size_t) fPanelHeight * fRowBytes);
+		hakios_panel_frame_end(panelHeld);
 	}
 	IOLockUnlock(fLock);
 }
@@ -1740,7 +1753,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	}
 	fStatWaiting += mach_absolute_time() - began;
 	began = ready = mach_absolute_time();
-	if (gOnTheBeat) {
+	/* (with the panel's own triggers, klimt_panel.c, the beat is that of the transfers: none of its own) */
+	if (gOnTheBeat && !hakios_panel_active()) {
 		uint64_t period, aim, next;
 
 		nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
@@ -1818,6 +1832,11 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		}
 		fStatSync += mach_absolute_time() - synced;
 	}
+	/*
+	 * The panel reads the framebuffer out while its transfer is on the wire: nothing may be written to it then (klimt_panel.c).
+	 * With a back buffer that is the copy below; without one, the composition itself is written to the panel's memory.
+	 */
+	bool panelHeld = fBackBuffer == NULL && hakios_panel_frame_begin(PANEL_WAIT_US);
 	fOver = false;
 	/* fb_yuv: the video layers first, under the rest (see gYUV) */
 	for (unsigned layer = 0; gYUV != 0 && layer < SWAP_LAYERS; layer++) {
@@ -1925,7 +1944,11 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		}
 	}
 	composed = mach_absolute_time();
+	if (fBackBuffer != NULL) {
+		panelHeld = hakios_panel_frame_begin(PANEL_WAIT_US);
+	}
 	copyBackBuffer();
+	hakios_panel_frame_end(panelHeld);
 	if (fScanTarget != 0) {
 		uint64_t up = usToAbs(500), down = usToAbs(100), floor = usToAbs(1000), ceiling = usToAbs(8000);
 

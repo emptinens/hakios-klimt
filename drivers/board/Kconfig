@@ -162,6 +162,13 @@ config BACKLIGHT
 	  running (MDSS DSI 2.2 and later), or darkened in software (board/backlight.c, backlight=). Automatic brightness
 	  and the thermal cap on it too.
 
+config PANEL_SYNC
+	bool "The panel's triggers between frames: no tearing (klimt, board/klimt_panel.c)"
+	default y
+	help
+	  On klimt, Darwin triggers the command-mode panel itself, after the transfer before is over, so a frame
+	  is never written onto the panel while it is read out. Off: the boot shim triggers it at 120 Hz (panel_sync=0).
+
 config TORCH
 	bool "The flashlight on the PMIC's flash LED"
 	default y

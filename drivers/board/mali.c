@@ -644,7 +644,7 @@ mali_inval_range(const void *va, size_t len)
  * table write is cleaned to memory.
  */
 #define MALI_AS_REG(as, off)    (MALI_AS0_BASE + 0x40U * (uint32_t)(as) + (off))
-#define MALI_VM_TABLES_MAX      256U    /* Mesa maps many buffers across its address space */
+#define MALI_VM_TABLES_MAX      4096U   /* a table is 2 MB of address space: Mesa maps many buffers across it */
 
 struct mali_vm {
 	unsigned as;
@@ -671,6 +671,7 @@ static uint64_t *
 mali_vm_table_new(struct mali_vm *vm, uint64_t *pa_out)
 {
 	if (vm->ntables >= MALI_VM_TABLES_MAX) {
+		hakios_say("mali: vm out of tables (%u)\n", vm->ntables);
 		return NULL;
 	}
 	uint64_t *t = (uint64_t *)mali_kmem_alloc(MALI_PAGE_SIZE);

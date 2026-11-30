@@ -61,11 +61,11 @@ uint64_t hakios_mali_cycles(void);
 void HakiosMaliStart(void);
 }
 
-#define MALI_BOS                1024u
+#define MALI_BOS                4096u
 #define MALI_BO_MAX             (512ull << 20)
 #define MALI_PAGE               4096ull
 #define MALI_SYNCOBJS           512u
-#define MALI_POINTS             16u
+#define MALI_POINTS             256u            /* more than the jobs in flight (groupSubmit: 200) */
 #define MALI_ARRAY_MAX          64u     /* elements of one obj_array / handle array taken at a time */
 #define MALI_USER_VA_END        (1ull << 47)
 
@@ -514,7 +514,12 @@ HakiosMaliUserClient::pointFence(struct mali_syncobj * s, uint64_t point, struct
 	}
 	for (uint32_t k = 0; k < s->npoints; k++) {
 		if (s->value[k] >= point) {
-			*out = s->fence[k];
+			/* a point is done when those before it are too: the last pending one up to it is waited for */
+			uint32_t j = k;
+			while (j > 0 && fenceDone(&s->fence[j])) {
+				j--;
+			}
+			*out = s->fence[j];
 			*available = true;
 			return true;
 		}
@@ -533,8 +538,10 @@ HakiosMaliUserClient::attach(struct mali_syncobj * s, uint64_t point, struct mal
 	}
 	timelineFold(s);
 	if (s->npoints == MALI_POINTS) {
-		/* full: the oldest point's wait is folded in by force (its queue runs in order anyway) */
-		s->done_value = s->value[0];
+		/* full: the oldest point is waited for with the one after it (later, never early) */
+		if (s->fence[1].state != FENCE_PENDING) {
+			s->fence[1] = s->fence[0];
+		}
 		memmove(&s->value[0], &s->value[1], (MALI_POINTS - 1) * sizeof(s->value[0]));
 		memmove(&s->fence[0], &s->fence[1], (MALI_POINTS - 1) * sizeof(s->fence[0]));
 		s->npoints--;
