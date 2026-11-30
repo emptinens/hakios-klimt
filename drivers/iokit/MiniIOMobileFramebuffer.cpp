@@ -225,6 +225,28 @@ bindDrawer(unsigned index, const char * who)
 		IOLog("MiniIOMobileFramebuffer: %s anywhere: no slower core up for it\n", who);
 	}
 }
+extern "C" int hakios_bind_big_core(unsigned n);       /* osfmk/arm64/psci_smp.c */
+
+static void
+bindCopier(unsigned index)
+{
+	int cpu = hakios_bind_big_core(index);
+
+	if (cpu >= 0) {
+		IOLog("MiniIOMobileFramebuffer: a copier on cpu %d, a bigger core\n", cpu);
+	} else {
+		IOLog("MiniIOMobileFramebuffer: a copier anywhere: no bigger core up for it\n");
+	}
+}
+
+/*
+ * Boot-arg fb_copy_threads=N (0 to 8): on klimt, the copy of a frame into the panel's second framebuffer (copyBackBuffer)
+ * is shared out in COPY_STRIPE pieces among N helpers on the bigger cores, the presenter taking pieces too; 0: the
+ * presenter copies it alone, as before. Four by default.
+ */
+static TUNABLE(uint32_t, gCopyThreads, "fb_copy_threads", 4);
+#define COPY_STRIPE     (256u * 1024u)          /* bytes a copier takes at a time */
+#define COPY_WAIT_US    8000U                   /* the presenter waits this long at most for the copiers' pieces */
 #define SWAP_QUEUE              2                       /* frames that may wait for the panel at most (fb_queue) */
 static TUNABLE(uint32_t, gQueue, "fb_queue", 2);
 static inline unsigned
@@ -417,6 +439,40 @@ dimPixel(uint32_t pixel, uint32_t dim)
 	return rb | ga;
 }
 
+/*
+ * Whole frames to the panel's memory, 64 bytes a loop: four 64-bit loads (ldp x) and four non-temporal pair stores (stnp x), so
+ * the write-combining buffer leaves as full bursts and nothing is read back from the panel. General registers only: the
+ * kernel does not save the NEON state here. Both sides 64-byte aligned and a whole number of chunks (the rows always are);
+ * anything else goes by memcpy.
+ */
+static void
+copyChunks(uint8_t * to, const uint8_t * from, size_t bytes)
+{
+	uintptr_t src = (uintptr_t) from, dst = (uintptr_t) to;
+	size_t n = bytes;
+
+	if (n == 0 || (n & 63) != 0 || (src & 63) != 0 || (dst & 63) != 0) {
+		memcpy(to, from, bytes);
+		return;
+	}
+	asm volatile(
+	    "1:	ldp	x4, x5, [%[src]]\n"
+	    "	ldp	x6, x7, [%[src], #16]\n"
+	    "	ldp	x8, x9, [%[src], #32]\n"
+	    "	ldp	x10, x11, [%[src], #48]\n"
+	    "	stnp	x4, x5, [%[dst]]\n"
+	    "	stnp	x6, x7, [%[dst], #16]\n"
+	    "	stnp	x8, x9, [%[dst], #32]\n"
+	    "	stnp	x10, x11, [%[dst], #48]\n"
+	    "	add	%[src], %[src], #64\n"
+	    "	add	%[dst], %[dst], #64\n"
+	    "	subs	%[n], %[n], #64\n"
+	    "	b.ne	1b\n"
+	    : [src] "+r" (src), [dst] "+r" (dst), [n] "+r" (n)
+	    :
+	    : "memory", "cc", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11");
+}
+
 /* Rows from the copy in memory to the panel: as they are, or darkened (aligned 32-bit stores only). */
 static void
 toPanel(uint8_t * to, const uint8_t * from, size_t bytes)
@@ -424,7 +480,7 @@ toPanel(uint8_t * to, const uint8_t * from, size_t bytes)
 	uint32_t dim = hakios_backlight_dim();
 
 	if (dim >= 256) {
-		memcpy(to, from, bytes);
+		copyChunks(to, from, bytes);
 		return;
 	}
 	volatile uint32_t * out = (volatile uint32_t *) to;
@@ -543,6 +599,9 @@ public:
 	void drawShare(const struct RowJob * job, unsigned share, uint32_t * blendRow);
 	static void helperMain(void * self, wait_result_t result);
 	void copyBackBuffer(void);
+	void copyShared(uint8_t * to, const uint8_t * from, size_t bytes);
+	bool copyNext(uint64_t gen);
+	static void copyMain(void * self, wait_result_t result);
 	void redrawForLight(void);
 	static void lightChanged(void);
 	static void lightCall(thread_call_param_t self, thread_call_param_t unused);
@@ -554,6 +613,17 @@ public:
 	uint64_t        fHelperGeneration;
 	unsigned        fHelpersBusy, fHelpersStarted;
 	uint32_t *      fHelperBlend[7];
+	/* the copy of a frame into the panel's second framebuffer (klimt, fb_copy_threads): copiers on the bigger cores */
+	IOLock *        fCopyLock;
+	uint8_t *       fCopyTo;
+	const uint8_t * fCopyFrom;
+	size_t          fCopyBytes;
+	unsigned        fCopyNext, fCopyCount, fCopyStripesDone; /* stripes of the copy out: taken, all, done (under fCopyLock) */
+	uint64_t        fCopyGeneration;        /* a new copy is out to the copiers */
+	unsigned        fCopiers, fCopiersStarted;
+	bool            fCopiersTried;
+	uint64_t        fStatCopy, fStatCopyMax; /* mach time of the klimt copies, total and worst */
+	uint32_t        fStatCopies, fStatCopyLate;
 	/* the panel's readout this frame is written for (0: no model, write at once), and how far ahead */
 	uint64_t        fScanTarget, fScanLastTarget;
 	uint64_t        fScanLead;
@@ -742,6 +812,11 @@ IOMobileFramebuffer::start(IOService * provider)
 	thread_set_thread_name(thread, "frames to the panel");
 	thread_deallocate(thread);
 	fThreads = gThreads >= 1 && gThreads <= 8 ? gThreads : 1;
+	fCopiers = fCopiersStarted = 0;
+	fCopiersTried = false;
+	fCopyLock = NULL;
+	fStatCopy = fStatCopyMax = 0;
+	fStatCopies = fStatCopyLate = 0;
 	if (gSmallCores && hakios_slow_cores() >= 2 && fThreads > hakios_slow_cores()) {
 		fThreads = hakios_slow_cores();
 	}
@@ -1331,7 +1406,28 @@ IOMobileFramebuffer::copyBackBuffer(void)
 	 */
 	uint8_t * back = hakios_panel_back_buffer();
 	if (back != NULL) {
-		toPanel(back, fBackBuffer, (size_t) fPanelHeight * fRowBytes);
+		size_t bytes = (size_t) fPanelHeight * fRowBytes;
+
+		if (!fCopiersTried) {           /* (lazily: klimt's panel is not up yet when the framebuffer starts) */
+			fCopiersTried = true;
+			fCopyLock = IOLockAlloc();
+			for (unsigned i = 0; fCopyLock != NULL && i < gCopyThreads && i < 8; i++) {
+				thread_t thread;
+
+				if (kernel_thread_start(&IOMobileFramebuffer::copyMain, this, &thread) != KERN_SUCCESS) {
+					break;
+				}
+				thread_set_thread_name(thread, "frames to the panel: a copier");
+				thread_deallocate(thread);
+				fCopiers++;
+			}
+			IOLog("MiniIOMobileFramebuffer: %u copiers for the klimt panel's copies (fb_copy_threads)\n", fCopiers);
+		}
+		if (fCopiers != 0 && hakios_panel_active() && hakios_backlight_dim() >= 256) {
+			copyShared(back, fBackBuffer, bytes);
+		} else {
+			toPanel(back, fBackBuffer, bytes);
+		}
 		return;
 	}
 	if (fThreads <= 1 || fHelpersStarted + 1 < fThreads) {
@@ -1370,6 +1466,108 @@ IOMobileFramebuffer::copyBackBuffer(void)
 		IOLockSleep(fHelperLock, &fHelpersBusy, THREAD_UNINT);
 	}
 	IOLockUnlock(fHelperLock);
+}
+
+/*
+ * One copier's share of a copy out (copyShared): the next stripe, if this copy is still the one out. Claims under fCopyLock, so a
+ * copier that wakes late cannot write into a newer copy. False when no stripes are left for it.
+ */
+bool
+IOMobileFramebuffer::copyNext(uint64_t gen)
+{
+	uint8_t * to;
+	const uint8_t * from;
+	size_t len;
+	unsigned s;
+
+	IOLockLock(fCopyLock);
+	if (fCopyGeneration != gen || fCopyNext >= fCopyCount) {
+		IOLockUnlock(fCopyLock);
+		return false;
+	}
+	s = fCopyNext++;
+	to = fCopyTo + (size_t) s * COPY_STRIPE;
+	from = fCopyFrom + (size_t) s * COPY_STRIPE;
+	len = fCopyBytes - (size_t) s * COPY_STRIPE < COPY_STRIPE ? fCopyBytes - (size_t) s * COPY_STRIPE : COPY_STRIPE;
+	IOLockUnlock(fCopyLock);
+
+	copyChunks(to, from, len);
+
+	IOLockLock(fCopyLock);
+	if (++fCopyStripesDone == fCopyCount) {
+		IOLockWakeup(fCopyLock, &fCopyStripesDone, true);
+	}
+	IOLockUnlock(fCopyLock);
+	return true;
+}
+
+/* A copier (klimt, fb_copy_threads): waits for a copy out, takes stripes of it until none are left, and waits for the next. */
+void
+IOMobileFramebuffer::copyMain(void * self, wait_result_t result __unused)
+{
+	IOMobileFramebuffer * fb = (IOMobileFramebuffer *) self;
+	unsigned index;
+	uint64_t done = 0;
+	bool bound = false;
+
+	IOLockLock(fb->fCopyLock);
+	index = fb->fCopiersStarted++;
+	IOLockUnlock(fb->fCopyLock);
+	for (;;) {
+		IOLockLock(fb->fCopyLock);
+		while (fb->fCopyGeneration == done) {
+			IOLockSleep(fb->fCopyLock, &fb->fCopyGeneration, THREAD_UNINT);
+		}
+		done = fb->fCopyGeneration;
+		IOLockUnlock(fb->fCopyLock);
+		if (!bound) {
+			bound = true;           /* (at the first copy: every core is up by then) */
+			bindCopier(index);
+		}
+		while (fb->copyNext(done)) {
+		}
+	}
+}
+
+/*
+ * The copy of a frame into the panel's second framebuffer, shared out in COPY_STRIPE pieces among the copiers and the presenter.
+ * Waits for the pieces at most COPY_WAIT_US; past that the copy is counted late and the frame goes on (a copier still busy
+ * with a piece then writes into the buffer the panel is not reading). Stat: fStatCopy, fStatCopyMax, fStatCopies, fStatCopyLate.
+ */
+void
+IOMobileFramebuffer::copyShared(uint8_t * to, const uint8_t * from, size_t bytes)
+{
+	uint64_t began = mach_absolute_time(), deadline = began + usToAbs(COPY_WAIT_US), gen, took;
+	bool late = false;
+
+	IOLockLock(fCopyLock);
+	fCopyTo = to;
+	fCopyFrom = from;
+	fCopyBytes = bytes;
+	fCopyCount = (unsigned) ((bytes + COPY_STRIPE - 1) / COPY_STRIPE);
+	fCopyNext = 0;
+	fCopyStripesDone = 0;
+	gen = ++fCopyGeneration;
+	IOLockWakeup(fCopyLock, &fCopyGeneration, true);
+	IOLockUnlock(fCopyLock);
+
+	while (copyNext(gen)) {
+	}
+
+	IOLockLock(fCopyLock);
+	while (fCopyStripesDone < fCopyCount && !late) {
+		late = IOLockSleepDeadline(fCopyLock, &fCopyStripesDone, deadline, THREAD_UNINT) == THREAD_TIMED_OUT &&
+		    fCopyStripesDone < fCopyCount;
+	}
+	IOLockUnlock(fCopyLock);
+
+	took = mach_absolute_time() - began;
+	fStatCopy += took;
+	fStatCopyMax = took > fStatCopyMax ? took : fStatCopyMax;
+	fStatCopies++;
+	if (late) {
+		fStatCopyLate++;
+	}
 }
 
 
@@ -2062,6 +2260,14 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		    fStatFrames * NSEC_PER_SEC / nanos, drawing / fStatFrames / NSEC_PER_USEC,
 		    waiting / fStatFrames / NSEC_PER_USEC, fStatOnBeat, fStatOnBeat ? beat / fStatOnBeat / NSEC_PER_USEC : 0,
 		    fStatHeld, fStatLost, fStatSwapsLate, sync / NSEC_PER_USEC);
+		if (fStatCopies != 0) {
+			uint64_t copyAvg, copyMax;
+
+			absolutetime_to_nanoseconds(fStatCopy / fStatCopies, &copyAvg);
+			absolutetime_to_nanoseconds(fStatCopyMax, &copyMax);
+			IOLog("MiniIOMobileFramebuffer: copy_us avg %llu max %llu over %u copies, %u late (%u copiers)\n",
+			    copyAvg / NSEC_PER_USEC, copyMax / NSEC_PER_USEC, fStatCopies, fStatCopyLate, fCopiers);
+		}
 		IOLog("MiniIOMobileFramebuffer: %u swaps came before the GPU work of their surface, %u of them shown without it\n",
 		    fStatStale, fStatStaleShown);
 		if (surfaces[0] != NULL) {
@@ -2109,6 +2315,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		bzero(fStatSurfaces, sizeof(fStatSurfaces));
 		fStatHeld = fStatLost = fStatOnBeat = 0;
 		fStatWaiting = fStatBeatWait = fStatSync = 0;
+		fStatCopy = fStatCopyMax = 0;
+		fStatCopies = fStatCopyLate = 0;
 		reportFrameTimes();
 		if (fDiff) {
 			IOLog("MiniIOMobileFramebuffer: %llu pixels of the panel changed a frame, all within %u,%u to %u,%u\n",

@@ -512,6 +512,35 @@ hakios_bind_slow_core(unsigned n)
 }
 
 /*
+ * The n-th processor that is up among the bigger ones (l2_access_penalty 0), bound and moved onto it as
+ * hakios_bind_slow_core() does: for kernel work that streams through memory (fb_copy_threads). hakios_bind_core()
+ * counts every processor, so its first few are the slower cores on a phone with both kinds. -1 when there is no such one.
+ */
+int
+hakios_bind_big_core(unsigned n)
+{
+	const ml_topology_info_t *topology = ml_get_topology_info();
+	unsigned seen = 0;
+
+	for (unsigned i = 0; i < topology->num_cpus; i++) {
+		int cpu = (int)topology->cpus[i].cpu_id;
+		processor_t processor;
+
+		if (topology->cpus[i].l2_access_penalty != 0 || seen++ != n) {
+			continue;
+		}
+		processor = cpu >= 0 && cpu < MAX_CPUS ? processor_array[cpu] : PROCESSOR_NULL;
+		if (processor == PROCESSOR_NULL || processor->state < PROCESSOR_IDLE) {
+			return -1;
+		}
+		thread_bind(processor);
+		thread_block(THREAD_CONTINUE_NULL);     /* (onto it) */
+		return cpu;
+	}
+	return -1;
+}
+
+/*
  * The n-th processor that is up, in the topology's order, by its cpu number: the calling thread is bound to it and moved onto
  * it. -1 when there is no n-th one (the thread is left as it was). Unbind with thread_bind(PROCESSOR_NULL).
  */
