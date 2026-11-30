@@ -23,7 +23,7 @@
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
 extern void sched_set_kernel_thread_priority(thread_t thread, int new_priority);   /* osfmk/kern/priority.c */
-#define GOODIX_MTK_PRIORITY     31              /* BASEPRI_DEFAULT (osfmk/kern/sched.h) */
+#define GOODIX_MTK_PRIORITY     46              /* just under the window server's 47: its frames are 21 ms reads */
 
 #define MTK_PIO_PHYS            0x1002d000ULL
 #define MTK_PIO_SIZE            0x1000ULL
@@ -75,7 +75,7 @@ extern void sched_set_kernel_thread_priority(thread_t thread, int new_priority);
 #define THP_PRESS_THRESH        350	/* a node this far from its baseline is a press (noise seen to 260) */
 #define THP_RELEASE_THRESH      220	/* the release level: a press holds until the peak is under it ... */
 #define THP_RELEASE_FRAMES      2U	/* ... in this many frames in a row */
-#define THP_FAST_DOWN           450	/* a peak this strong is a press on the first frame ... */
+#define THP_FAST_DOWN           350	/* a peak this strong is a press on the first frame (a tap is two or three frames long) ... */
 #define THP_FAST_HOT            60U	/* ... if no more nodes than this are hot */
 #define THP_CENTROID_FLOOR      250	/* the centroid counts the nodes above this */
 #define THP_HOT_LIMIT           (THP_NODES / 8U)	/* a real touch covers few nodes */
@@ -976,7 +976,7 @@ goodix_mtk_thread(__unused void *parameter, __unused wait_result_t result)
 		while (!__atomic_load_n(&leaving, __ATOMIC_SEQ_CST)) {
 			thp_poll();
 			/* a touch down or pending: poll faster */
-			sleep_us(contact[0].down || thp_pend ? 1000 : 12000);
+			sleep_us(contact[0].down || thp_pend ? 1000 : 2000);   /* a read is 21 ms: idle naps no longer lose taps */
 		}
 	} else {
 		while (!__atomic_load_n(&leaving, __ATOMIC_SEQ_CST)) {
