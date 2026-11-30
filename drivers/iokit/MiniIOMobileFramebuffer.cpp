@@ -289,6 +289,9 @@ extern "C" bool hakios_display_scan_video(void);
 extern "C" bool hakios_panel_frame_begin(uint32_t us_max);
 extern "C" void hakios_panel_frame_end(bool held);
 extern "C" bool hakios_panel_active(void);
+extern "C" bool hakios_panel_db_wanted(void);
+extern "C" void hakios_panel_db_attach(uint8_t * front, uint8_t * back, uint64_t back_pa);
+extern "C" uint8_t * hakios_panel_back_buffer(void);
 #define PANEL_WAIT_US   16000U
 static TUNABLE(uint32_t, gScan, "fb_scan", 1);
 /* fb_scan_lead=US: the first lead from a frame's start to its target, 1000 to 8000 microseconds (default 2000) */
@@ -802,7 +805,7 @@ IOMobileFramebuffer::start(IOService * provider)
 	if (gScan) {
 		scanCalibrate();
 	}
-	if (gDoubleBuffer || hakios_backlight_soft()) {
+	if (gDoubleBuffer || hakios_backlight_soft() || hakios_panel_db_wanted()) {
 		vm_size_t backBufferSize = (vm_size_t) fPanelHeight * fRowBytes;
 		IOBufferMemoryDescriptor * memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
 		    kIODirectionInOut, backBufferSize, 64);
@@ -820,6 +823,31 @@ IOMobileFramebuffer::start(IOService * provider)
 	} else {
 		fBackBuffer = NULL;
 		fBackBufferDescriptor = NULL;
+	}
+	if (fBackBuffer != NULL && hakios_panel_db_wanted()) {
+		/*
+		 * The second framebuffer for the panel's flips (klimt_panel.c): one piece of physical memory below 4 GB (the
+		 * scanout register is 32 bits), mapped write-combined as the boot framebuffer is. Kept for the life of the kernel.
+		 */
+		vm_size_t size = (vm_size_t) fPanelHeight * fRowBytes;
+		IOBufferMemoryDescriptor * panelBack = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+		    kIODirectionInOut | kIOMemoryPhysicallyContiguous, size, 0xFFFFFFFFULL);
+		IOMemoryMap * map = panelBack != NULL ? panelBack->map(kIOMapWriteCombineCache) : NULL;
+
+		if (map != NULL) {
+			volatile uint64_t * words = (volatile uint64_t *) map->getVirtualAddress();
+			uint64_t pa = panelBack->getPhysicalSegment(0, NULL);
+
+			/* (aligned 64-bit stores, as the blanking in show(): the panel's memory is device memory under the hypervisor) */
+			for (size_t i = 0; i < size / sizeof(uint64_t); i++) {
+				words[i] = 0;
+			}
+			hakios_panel_db_attach(fBase, (uint8_t *) map->getVirtualAddress(), pa);
+			IOLog("MiniIOMobileFramebuffer: second panel framebuffer at %#llx (%u KB), write-combined\n",
+			    (unsigned long long) pa, (unsigned) (size >> 10));
+		} else {
+			IOLog("MiniIOMobileFramebuffer: no second panel framebuffer: single buffer\n");
+		}
 	}
 	if (fBackBuffer != NULL && hakios_backlight_soft()) {
 		fLightCall = thread_call_allocate(&IOMobileFramebuffer::lightCall, this);
@@ -1280,8 +1308,9 @@ IOMobileFramebuffer::redrawForLight(void)
 	if (fBackBuffer != NULL && fGraphics) {
 		/* (fLock, then the panel's lock: the order show() keeps too) */
 		bool panelHeld = hakios_panel_frame_begin(PANEL_WAIT_US);
+		uint8_t * back = hakios_panel_back_buffer();
 
-		toPanel(fBase, fBackBuffer, (size_t) fPanelHeight * fRowBytes);
+		toPanel(back != NULL ? back : fBase, fBackBuffer, (size_t) fPanelHeight * fRowBytes);
 		hakios_panel_frame_end(panelHeld);
 	}
 	IOLockUnlock(fLock);
@@ -1291,6 +1320,15 @@ void
 IOMobileFramebuffer::copyBackBuffer(void)
 {
 	if (fBackBuffer == NULL || !fGraphics) {
+		return;
+	}
+	/*
+	 * Double buffering (klimt_panel.c): the panel reads one framebuffer and this copy goes to the other, so it needs no
+	 * readout to wait for and runs before the wait for the transfer in flight; one thread is enough.
+	 */
+	uint8_t * back = hakios_panel_back_buffer();
+	if (back != NULL) {
+		toPanel(back, fBackBuffer, (size_t) fPanelHeight * fRowBytes);
 		return;
 	}
 	if (fThreads <= 1 || fHelpersStarted + 1 < fThreads) {
@@ -1944,10 +1982,21 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		}
 	}
 	composed = mach_absolute_time();
+	/*
+	 * With the second panel framebuffer the copy goes into the one the panel is not reading, so it runs before the wait
+	 * for the transfer in flight; the wait then only gates the address switch and the trigger (frame_end).
+	 */
+	bool doubled = fBackBuffer != NULL && hakios_panel_back_buffer() != NULL;
+
+	if (doubled) {
+		copyBackBuffer();
+	}
 	if (fBackBuffer != NULL) {
 		panelHeld = hakios_panel_frame_begin(PANEL_WAIT_US);
 	}
-	copyBackBuffer();
+	if (!doubled) {
+		copyBackBuffer();
+	}
 	hakios_panel_frame_end(panelHeld);
 	if (fScanTarget != 0) {
 		uint64_t up = usToAbs(500), down = usToAbs(100), floor = usToAbs(1000), ceiling = usToAbs(8000);

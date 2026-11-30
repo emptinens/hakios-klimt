@@ -47,6 +47,9 @@ bool hakios_panel_frame_begin(uint32_t us_max);
 void hakios_panel_frame_end(bool held);
 bool hakios_panel_active(void);
 void hakios_panel_init(void);
+bool hakios_panel_db_wanted(void);
+void hakios_panel_db_attach(uint8_t * front, uint8_t * back, uint64_t back_pa);
+uint8_t * hakios_panel_back_buffer(void);
 
 #define PANEL_CTL_MAGIC         0x48434c4bU     /* the shim's refresh control word: "KLCH" */
 #define PANEL_CTL_OWNS          4U              /* offsets in it */
@@ -80,6 +83,30 @@ static const uint64_t panel_trigger_block[3] = { 0x32020000ULL, 0x32420000ULL, 0
 static LCK_GRP_DECLARE(panel_grp, "hakios-panel");
 static LCK_MTX_DECLARE(panel_mtx, &panel_grp);
 
+/*
+ * Double buffering (boot-arg panel_db, default on): the display engine scans out the address held in one register. The
+ * scan reads the first page of each display block below (the OVL, RDMA, MUTEX and WDMA units of the MT6991 display; the
+ * addresses are from hakios-klimt/dumps/phone.dts) for the boot framebuffer's address. Exactly one hit: that register
+ * gets the second framebuffer's address at each flip. Read-only, 24 pages, 1024 words a page, and a deadline.
+ */
+#define PANEL_DB_FB_PA          0xFC990000U     /* the boot framebuffer, the address scanned out at boot */
+#define PANEL_DB_PITCH          0x1400U         /* its row: 1280 pixels of 4 bytes */
+#define PANEL_DB_PAGES          24U
+#define PANEL_DB_WORDS          1024U           /* a page of 32-bit registers */
+#define PANEL_DB_NEAR           16U             /* words either side of a hit looked at for the row pitch */
+#define PANEL_DB_LOGS           16U             /* hits said, at most */
+#define PANEL_DB_DEADLINE_US    50000ULL
+static const uint64_t panel_db_block[PANEL_DB_PAGES] = {
+	0x32800000ULL,                                  /* ovlsys_config */
+	0x32830000ULL, 0x32850000ULL, 0x32860000ULL, 0x32870000ULL, 0x32880000ULL,      /* ovl0 exdma0, 2..9 */
+	0x32890000ULL, 0x328a0000ULL, 0x328b0000ULL, 0x328c0000ULL,
+	0x32970000ULL, 0x32980000ULL, 0x32990000ULL, 0x329a0000ULL, 0x329b0000ULL, 0x329c0000ULL,  /* ovl0 outproc0..5 */
+	0x32170000ULL,                                  /* mdp_rdma0 */
+	0x329d0000ULL,                                  /* ovl0 rsz0 */
+	0x325a0000ULL, 0x325d0000ULL, 0x329f0000ULL,    /* wdma1, wdma4, wdma0 */
+	0x32020000ULL, 0x32420000ULL, 0x32820000ULL,    /* mutex0 (the three mutexes) */
+};
+
 static struct {
 	bool on;                /* Darwin triggers the panel (the shim's kernel_owns is set) */
 	bool fallback;          /* the busy bit cannot be used: transfers are timed */
@@ -110,6 +137,13 @@ static struct {
 	uint32_t ended_busy;    /* frame_begin() waits that ended with the busy bit seen clear */
 	uint32_t ended_time;    /* ... that ended PANEL_XFER_US after their trigger, busy bit or not */
 	bool busy_diag;         /* the one-shot busy-bit diagnostic is armed (boot-arg panel_te_diag=1) */
+	bool db_hit;            /* the scan found exactly one register holding the boot framebuffer's address (boot-arg panel_db) */
+	vm_offset_t db_reg;     /* that register, mapped */
+	bool db_on;             /* two framebuffers attached: each present flips the panel to the one not read so far */
+	uint8_t * db_va[2];     /* the two framebuffers, [0] the boot one (scanned at init), [1] the second */
+	uint64_t db_pa[2];      /* their physical addresses (below 4 GB) */
+	uint32_t db_cur;        /* the one the panel reads: index into db_va and db_pa */
+	bool clear;             /* the last frame_begin() ended with the transfer in flight over (not timed out) */
 } P;
 
 static inline bool
@@ -167,10 +201,11 @@ panel_stats(void)
 	P.stats_next_us = now + PANEL_STATS_US;
 	P.lines++;
 	hakios_say("panel: %u frames; transfer avg %u us, max %u us (%u seen, %u timed); waits avg %u us, max %u us; "
-	    "ended busy=%u time=%u timeout=%u%s; te_waits avg %u max %u us, te_misses %u%s\n", P.frames,
+	    "ended busy=%u time=%u timeout=%u%s; db=%s; te_waits avg %u max %u us, te_misses %u%s\n", P.frames,
 	    (uint32_t)(P.xfer_sum / frames), (uint32_t)P.xfer_max, P.seen, P.blind, (uint32_t)(P.wait_sum / waits),
 	    (uint32_t)P.wait_max, P.ended_busy, P.ended_time, P.timeouts,
-	    P.fallback ? "; spaced (no busy bit)" : "", (uint32_t)(P.te_wait_sum / (P.te_waits ? P.te_waits : 1)),
+	    P.fallback ? "; spaced (no busy bit)" : "", P.db_on ? "on" : "off",
+	    (uint32_t)(P.te_wait_sum / (P.te_waits ? P.te_waits : 1)),
 	    (uint32_t)P.te_wait_max, P.te_misses, P.te_on ? "" : " (te off)");
 }
 
@@ -320,6 +355,7 @@ panel_wait_locked(uint32_t us_max)
 	uint64_t began = now_us();
 	uint64_t deadline = began + us_max;
 	uint32_t polls = us_max / PANEL_POLL_US + 1;
+	bool clear = true;
 
 	P.waits++;
 	if (P.inflight) {
@@ -364,6 +400,7 @@ panel_wait_locked(uint32_t us_max)
 			break;
 		}
 		panel_transfer_end(now);
+		clear = how != END_TIMEOUT;
 	}
 	{
 		uint64_t waited = now_us() - began;
@@ -371,6 +408,7 @@ panel_wait_locked(uint32_t us_max)
 		P.wait_sum += waited;
 		P.wait_max = waited > P.wait_max ? waited : P.wait_max;
 	}
+	P.clear = clear;
 }
 
 /* Takes the panel's lock and waits for the transfer in flight. The caller then writes the framebuffer and calls
@@ -393,6 +431,11 @@ hakios_panel_frame_end(bool held)
 	if (!held) {
 		return;
 	}
+	if (P.db_on && P.clear) {
+		/* the transfer in flight is over (the lock is held): the panel reads the other framebuffer from this trigger on */
+		P.db_cur ^= 1;
+		wr(P.db_reg, (uint32_t) P.db_pa[P.db_cur]);
+	}
 	panel_present();
 	panel_stats();
 	lck_mtx_unlock(&panel_mtx);
@@ -402,6 +445,39 @@ bool
 hakios_panel_active(void)
 {
 	return P.on;
+}
+
+/* Whether the framebuffer should get a second buffer for flips: the scan found the one register (set at init). */
+bool
+hakios_panel_db_wanted(void)
+{
+	return P.db_hit;
+}
+
+/* The framebuffer's two buffers are allocated: front is the boot one (scanned now), back the second. */
+void
+hakios_panel_db_attach(uint8_t * front, uint8_t * back, uint64_t back_pa)
+{
+	if (!P.db_hit || back_pa >= (1ULL << 32) || (back_pa & 0xFFFULL) != 0) {
+		return;
+	}
+	lck_mtx_lock(&panel_mtx);
+	P.db_va[0] = front;
+	P.db_va[1] = back;
+	P.db_pa[0] = PANEL_DB_FB_PA;
+	P.db_pa[1] = back_pa;
+	P.db_cur = 0;
+	P.db_on = true;
+	lck_mtx_unlock(&panel_mtx);
+	hakios_say("panel-db: on: two framebuffers, %#llx and %#llx; the register flips at each present\n",
+	    (unsigned long long)P.db_pa[0], (unsigned long long)back_pa);
+}
+
+/* The framebuffer the panel is not reading: the one to compose or copy into next (NULL: no double buffering). */
+uint8_t *
+hakios_panel_back_buffer(void)
+{
+	return P.db_on ? P.db_va[P.db_cur ^ 1] : NULL;
 }
 
 /* Every 250 ms: the heartbeat, and a present when nothing was for that long and the panel is idle. Bounded: one step a period. */
@@ -613,6 +689,66 @@ panel_te_diag(__unused void *parameter, __unused wait_result_t result)
 	thread_terminate_self();
 }
 
+/*
+ * Read-only scan (panel-db:), at init after the panel is Darwin's: every word of the 24 pages below is compared with the
+ * boot framebuffer's address. Exactly one hit: P.db_hit, and that register is the one flips write. Each hit is said with
+ * the row pitch (0x1400) if one is near it. Bounded: the page count, a word count, and a deadline for the whole scan.
+ */
+static void
+panel_db_scan(void)
+{
+	uint32_t arg = 1;
+	uint32_t hits = 0;
+	uint64_t deadline = now_us() + PANEL_DB_DEADLINE_US;
+	vm_offset_t first_va = 0;
+	bool complete = true;
+
+	if (PE_parse_boot_argn("panel_db", &arg, sizeof(arg)) && arg == 0) {
+		hakios_say("panel-db: off (panel_db=0)\n");
+		return;
+	}
+	for (unsigned p = 0; p < PANEL_DB_PAGES; p++) {
+		vm_offset_t va;
+
+		if (now_us() >= deadline) {
+			complete = false;
+			break;
+		}
+		va = ml_io_map((vm_offset_t) panel_db_block[p], 0x1000);
+		for (unsigned w = 0; w < PANEL_DB_WORDS; w++) {
+			uint32_t v = rd(va + (vm_offset_t)(w * 4U));
+
+			if (v != PANEL_DB_FB_PA) {
+				continue;
+			}
+			{
+				bool pitch = false;
+				uint32_t next = w + 1 < PANEL_DB_WORDS ? rd(va + (vm_offset_t)((w + 1) * 4U)) : 0;
+
+				for (unsigned k = w > PANEL_DB_NEAR ? w - PANEL_DB_NEAR : 0;
+				    k < PANEL_DB_WORDS && k <= w + PANEL_DB_NEAR; k++) {
+					pitch = pitch || rd(va + (vm_offset_t)(k * 4U)) == PANEL_DB_PITCH;
+				}
+				if (hits < PANEL_DB_LOGS) {
+					hakios_say("panel-db: hit %#llx=%#x next=%#x%s\n",
+					    (unsigned long long)(panel_db_block[p] + w * 4U), v, next, pitch ? " pitch 0x1400 near" : "");
+				}
+				if (hits == 0) {
+					first_va = va + (vm_offset_t)(w * 4U);
+				}
+			}
+			hits++;
+		}
+	}
+	if (hits == 1 && complete) {
+		P.db_hit = true;
+		P.db_reg = first_va;
+		hakios_say("panel-db: one register holds the framebuffer's address: double buffering wanted\n");
+	} else {
+		hakios_say("panel-db: off (hits=%u%s)\n", hits, complete ? "" : ", scan cut short");
+	}
+}
+
 /* Started from the driver list: only on klimt, and not with boot-arg panel_sync=0 */
 void
 hakios_panel_init(void)
@@ -670,6 +806,7 @@ hakios_panel_init(void)
 	wr(P.ctl + PANEL_CTL_OWNS, 1);
 	P.on = true;
 	lck_mtx_unlock(&panel_mtx);
+	panel_db_scan();
 	hakios_say("panel: Darwin triggers the panel (the shim kicks the watchdog only); TE wait %s\n",
 	    P.te_on ? "on" : "off (panel_te=0)");
 	if (PE_parse_boot_argn("panel_te_diag", &diag, sizeof(diag)) && diag != 0 &&
