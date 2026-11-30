@@ -1694,6 +1694,7 @@ static struct {
 	uint32_t heap_max_chunks;
 	uint64_t heap_ptr;              /* heap_start/heap_end the firmware gets: the newest chunk, encoded */
 	bool hung;                      /* the group was terminated by the hang watchdog */
+	bool fault_fatal;               /* the group was terminated by a fatal CS fault (it counts as hung too) */
 	uint32_t oom_logged;
 } mali_api;
 
@@ -1902,6 +1903,7 @@ hakios_mali_group_create(unsigned nqueues, uint64_t compute_mask, uint64_t fragm
 	const uint64_t csg_in_va = 0x4003000ULL, csg_out_va = 0x4007000ULL;
 	const uint64_t leaf_rw = 0x65bULL | (1ULL << 54);
 	mali_api.hung = false;
+	mali_api.fault_fatal = false;
 
 	/*
 	 * Slot 0 must not be running when a new group is started in it: a START on a running slot is not
@@ -2261,20 +2263,39 @@ hakios_mali_poll(void)
 		uint32_t req = csf_read_gpu_u32(mali_api.pgd, in + 0x00U, &ok);
 		uint32_t ack = csf_read_gpu_u32(mali_api.pgd, out + 0x00U, &ok);
 		if (ok && ((req ^ ack) & CS_REQ_FAULT) != 0U) {
-			/* a fault (not fatal): the queue stops until it is acknowledged, then goes on (panthor: CS_REQ takes CS_ACK's bit) */
+			/*
+			 * A CS fault. CS_FAULT: exception type in bits [7:0], exception data in [31:8]; CS_FAULT_INFO is a
+			 * 64-bit address (hi word at +0x8c, lo at +0x88). The CS word carries no access type to decode.
+			 * Fatal when the type is DATA_INVALID (0x58) or the queue has jobs in flight (last submitted seq is
+			 * not done yet). Otherwise the queue stops until acknowledged, then goes on (panthor: CS_REQ takes
+			 * CS_ACK's bit).
+			 */
+			uint32_t fault = csf_read_gpu_u32(mali_api.pgd, out + 0x80U, &ok);
+			uint32_t info_lo = csf_read_gpu_u32(mali_api.pgd, out + 0x88U, &ok);
+			uint32_t info_hi = csf_read_gpu_u32(mali_api.pgd, out + 0x8cU, &ok);
+			uint32_t etype = fault & 0xffU, edata = fault >> 8;
+			mali_inval_range((const void *)&mali_api.sync[q * 2U], 4U);
+			bool inflight = (int32_t)(mali_api.q[q].seq - mali_api.sync[q * 2U]) > 0;
+			bool fatal = etype == 0x58U || inflight;
 			static unsigned faults_logged;
 			if (faults_logged < 24U) {
 				faults_logged++;
-				hakios_say("mali: cs fault q=%u fault=%#x info=%#x%08x seq last=%u done=%u insert=%#llx extract=%#x\n", q,
-				    csf_read_gpu_u32(mali_api.pgd, out + 0x80U, &ok),
-				    csf_read_gpu_u32(mali_api.pgd, out + 0x8cU, &ok),
-				    csf_read_gpu_u32(mali_api.pgd, out + 0x88U, &ok), mali_api.q[q].seq,
+				hakios_say("mali: cs fault q=%u fault=%#x type=%#x data=%#x info_hi=%#x info_lo=%#x inflight=%u fatal=%u "
+				    "seq last=%u done=%u insert=%#llx extract=%#x\n",
+				    q, fault, etype, edata, info_hi, info_lo, inflight ? 1U : 0U, fatal ? 1U : 0U, mali_api.q[q].seq,
 				    mali_api.sync[q * 2U], (unsigned long long)mali_api.q[q].insert,
 				    csf_read_gpu_u32(mali_api.pgd, mali_api.uout_va[q], &ok));
 			}
 			req = (req & ~CS_REQ_FAULT) | (ack & CS_REQ_FAULT);
 			csf_write_gpu_u32(mali_api.pgd, in + 0x00U, req);
 			csf_g0_ring_cs(mali_api.pgd, 0x4003000ULL, 0x4007000ULL, mali_api.glb_in, mali_api.glb_out, q);
+			if (fatal) {
+				/* acked above; the group is terminated here (thread context only, never interrupt context) */
+				hakios_say("mali: cs fault fatal: group terminated\n");
+				mali_api.fault_fatal = true;
+				hakios_mali_hang();
+				return;
+			}
 		}
 		if (!ok || ((req ^ ack) & CS_REQ_TILER_OOM) == 0U) {
 			continue;
@@ -2396,6 +2417,13 @@ int
 hakios_mali_hung(void)
 {
 	return mali_api.hung ? 1 : 0;
+}
+
+/* 1 when the group was terminated by a fatal CS fault (GROUP_GET_STATE reports it as FATAL_FAULT) */
+int
+hakios_mali_fault_fatal(void)
+{
+	return mali_api.fault_fatal ? 1 : 0;
 }
 
 /* 0: seq reached; 1: timed out; 2: the queue took a fatal error (fatal_out) */

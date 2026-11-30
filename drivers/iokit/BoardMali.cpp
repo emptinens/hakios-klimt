@@ -57,6 +57,7 @@ void hakios_mali_poll(void);
 void hakios_mali_dump(unsigned queue, const char *why);
 void hakios_mali_hang(void);
 int hakios_mali_hung(void);
+int hakios_mali_fault_fatal(void);
 uint64_t hakios_mali_cycles(void);
 void HakiosMaliStart(void);
 }
@@ -1116,8 +1117,9 @@ HakiosMaliUserClient::groupSubmit(struct drm_panthor_group_submit * r)
 	if (!fGroup || r->group_handle != 1) {
 		return kIOReturnBadArgument;
 	}
+	hakios_mali_poll();                         /* a CS fault is seen (and fatal ones terminate the group) before this submit */
 	if (hakios_mali_hung()) {
-		return kIOReturnError;                  /* terminated by the hang watchdog: GET_STATE says TIMEDOUT */
+		return kIOReturnError;                  /* terminated by the hang watchdog or a fatal fault: GET_STATE says so */
 	}
 	IOReturn ret = copyArray(&r->queue_submits, qs, sizeof(qs[0]), 8);
 	if (ret != kIOReturnSuccess) {
@@ -1286,8 +1288,12 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 		if (r.groupState.group_handle != 1 || !fGroup) {
 			ret = kIOReturnBadArgument;
 		} else {
+			hakios_mali_poll();                 /* the stat path sees a CS fault too, not only the waits and submits */
 			r.groupState.state = 0;
 			r.groupState.fatal_queues = 0;
+			if (hakios_mali_fault_fatal()) {
+				r.groupState.state |= DRM_PANTHOR_GROUP_STATE_FATAL_FAULT;
+			}
 			for (uint32_t q = 0; q < fGroupQueues; q++) {
 				if (hakios_mali_queue_fatal(q) != 0) {
 					r.groupState.state |= DRM_PANTHOR_GROUP_STATE_FATAL_FAULT;
