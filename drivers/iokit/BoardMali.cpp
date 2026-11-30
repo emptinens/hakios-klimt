@@ -71,6 +71,11 @@ void HakiosMaliStart(void);
 
 static IOLock * gMaliLock;
 static bool gMaliOpen;                  /* a client has the GPU (under gMaliLock) */
+/*
+ * The GPU group's generation (under gMaliLock): bumped when a group is created and when it is destroyed, so a surface's
+ * record of its submissions (MiniIOSurface maliSeq) is valid only while the group that made them is the one there is.
+ */
+static uint32_t gMaliGen;
 
 /*
  * HakiosMali: stat (under gMaliLock): what the GPU's side did since the last line. Every MALI_STAT_PERIOD while there are
@@ -356,6 +361,7 @@ HakiosMaliUserClient::releaseAll(void)
 	if (fGroup) {
 		hakios_mali_group_destroy();
 		fGroup = false;
+		gMaliGen++;
 	}
 	if (fVm) {
 		hakios_mali_vm_destroy();
@@ -1103,6 +1109,7 @@ HakiosMaliUserClient::groupCreate(struct drm_panthor_group_create * r)
 	bzero(gStat.busy, sizeof(gStat.busy));          /* (the new group's sequence numbers start again) */
 	gWatch.armed = false;
 	fGroup = true;
+	gMaliGen++;
 	fGroupQueues = r->queues.count;
 	r->group_handle = 1;
 	return kIOReturnSuccess;
@@ -1142,6 +1149,19 @@ HakiosMaliUserClient::groupSubmit(struct drm_panthor_group_submit * r)
 			return kIOReturnBadArgument;
 		}
 		statQueued(qs[i].queue_index, seq);
+		/* this submission may write any surface the client holds: the display waits for it (hakios_mali_surface_wait) */
+		for (uint32_t b = 0; fBos != NULL && b < MALI_BOS; b++) {
+			MiniIOSurface * s = fBos[b].surface;
+
+			if (s != NULL) {
+				if (s->maliGen != gMaliGen) {
+					s->maliGen = gMaliGen;
+					s->maliQueues = 0;
+				}
+				s->maliSeq[qs[i].queue_index] = seq;           /* (queue_index < fGroupQueues <= 3: checked above) */
+				s->maliQueues |= (uint8_t) (1u << qs[i].queue_index);
+			}
+		}
 		gStat.shaders |= hakios_mali_reg(MALI_STAT_SHADER_READY);
 		struct mali_fence f = { FENCE_PENDING, (uint8_t) qs[i].queue_index, seq };
 		ret = syncOps(&qs[i].syncs, false, f, -1);
@@ -1277,6 +1297,7 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 		} else {
 			hakios_mali_group_destroy();
 			fGroup = false;
+			gMaliGen++;
 		}
 		break;
 	case HAKIOS_MALI_SEL(DRM_PANTHOR_GROUP_SUBMIT):
@@ -1354,4 +1375,49 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 		memcpy(args->structureOutput, &r, out);
 	}
 	return ret;
+}
+
+/*
+ * The display's driver, before it reads a surface's pixels (MiniIOMobileFramebuffer show()): waits, up to `us_max`
+ * microseconds, until the GPU's last submissions that could have written the surface are done (see groupSubmit). True
+ * when none is pending any more (or the group went meanwhile); false on timeout or while the GPU is hung. Sleeps in
+ * 100 us steps with gMaliLock let go.
+ */
+extern "C" bool
+hakios_mali_surface_wait(MiniIOSurface * s, uint32_t us_max)
+{
+	uint64_t began = mach_absolute_time();
+
+	for (;;) {
+		bool pending = false;
+		uint64_t ns;
+
+		if (s == NULL) {
+			return true;
+		}
+		IOLockLock(gMaliLock);
+		if (hakios_mali_hung()) {
+			IOLockUnlock(gMaliLock);
+			return false;
+		}
+		if (s->maliQueues != 0 && s->maliGen == gMaliGen) {
+			for (unsigned q = 0; q < 4; q++) {
+				if ((s->maliQueues & (1u << q)) != 0 && !hakios_mali_seq_done(q, s->maliSeq[q])) {
+					pending = true;
+				}
+			}
+			if (pending) {
+				hakios_mali_poll();
+			}
+		}
+		IOLockUnlock(gMaliLock);
+		if (!pending) {
+			return true;
+		}
+		absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+		if (ns / 1000 >= us_max) {
+			return false;
+		}
+		hakios_mali_irq_sleep(100);
+	}
 }

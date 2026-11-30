@@ -45,6 +45,8 @@ extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
 #define IOLog(...) hakios_tl(__VA_ARGS__)
 
 extern "C" bool hakios_board_has(uint32_t feature);
+extern "C" bool hakios_mali_surface_wait(MiniIOSurface * s, uint32_t us_max);     /* BoardMali.cpp */
+#define SWAP_MALI_US            50000u          /* longest a swap waits for the GPU's work on a surface (BoardMali) */
 #define HAKIOS_HAS_GPU_MALI_BIT (1u << 22)      /* board.h's HAKIOS_HAS_GPU_MALI */
 
 /* This board has the Mali GPU and it is on (boot-arg mali, as mali.c reads it): its frames are drawn by BoardMali */
@@ -888,12 +890,11 @@ IOMobileFramebuffer::start(IOService * provider)
 
 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
 	/*
-	 * For who draws with the GPU (userland/src/eagl.c): a frame need not be waited for before it is handed over. Not on a board
-	 * with the Mali GPU (BoardMali): nothing here waits for its work, so the program waits for it (glFinish) before it hands over.
+	 * For who draws with the GPU (userland/src/eagl.c): a frame need not be waited for before it is handed over. Also on the
+	 * Mali GPU (BoardMali): show() waits for the GPU's work on each surface it reads (hakios_mali_surface_wait), so the
+	 * program need not wait for it (glFinish) before it hands over.
 	 */
-	if (!boardHasMali()) {
-		setProperty("HakiosWaitsForGPU", kOSBooleanTrue);
-	}
+	setProperty("HakiosWaitsForGPU", kOSBooleanTrue);
 	publishModes();
 	setName("disp0");
 	registerService();
@@ -1864,11 +1865,24 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		    swapWord(swap, SWAP_ID), fSwapsShown, swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)),
 		    swapWord(swap, SWAP_SURFACE(2)), swapWord(swap, SWAP_SURFACE(3)), set, swapWord(swap, SWAP_LAYERS_CLEARED));
 	}
-	/* the GPU's pixels are what it drew (BoardMali): the CPU's cache lines of them are synced before they are read here */
+	/*
+	 * The GPU's pixels are what it drew (BoardMali): the GPU's work on each surface is waited for (not longer than
+	 * SWAP_MALI_US; then it is read as it is), and the CPU's cache lines of it are synced before they are read here.
+	 */
 	{
 		uint64_t synced = mach_absolute_time();
+		bool mali = boardHasMali();
 
 		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+			if (mali && surfaces[layer] != NULL && !hakios_mali_surface_wait(surfaces[layer], SWAP_MALI_US)) {
+				static unsigned maliLateReports;
+
+				if (maliLateReports < 4) {
+					maliLateReports++;
+					printf("MiniIOMobileFramebuffer: swap %u: the GPU is not done with surface %u after %u us; shown as it is\n",
+					    swapWord(swap, SWAP_ID), swapWord(swap, SWAP_SURFACE(layer)), SWAP_MALI_US);
+				}
+			}
 			MiniIOSurfaceCPUSync(surfaces[layer]);
 		}
 		fStatSync += mach_absolute_time() - synced;
