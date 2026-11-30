@@ -1030,7 +1030,10 @@ HakiosMaliUserClient::vmBind(struct drm_panthor_vm_bind * r)
 {
 	struct drm_panthor_vm_bind_op ops[16];   /* (kernel stack: one bind takes 16 operations at most) */
 	struct mali_fence signaled = { FENCE_SIGNALED, 0, 0 };
+	/* boot-arg mali_uncached=1: every user BO is mapped uncached (leaf 0x457), whatever the client asks; default 0 */
+	uint32_t userUncached = 0;
 
+	(void) PE_parse_boot_argn("mali_uncached", &userUncached, sizeof(userUncached));
 	if (!fVm || r->vm_id != 1) {
 		return kIOReturnBadArgument;
 	}
@@ -1070,7 +1073,8 @@ HakiosMaliUserClient::vmBind(struct drm_panthor_vm_bind * r)
 				addr64_t pa = pmem->getPhysicalSegment(bo->physOffset + op->bo_offset + off, &len, kIOMemoryMapperNone);
 				uint32_t f = (op->flags & DRM_PANTHOR_VM_BIND_OP_MAP_READONLY ? 1u : 0u) |
 				    (op->flags & DRM_PANTHOR_VM_BIND_OP_MAP_NOEXEC ? 2u : 0u) |
-				    (op->flags & DRM_PANTHOR_VM_BIND_OP_MAP_UNCACHED ? 4u : 0u);
+				    (op->flags & DRM_PANTHOR_VM_BIND_OP_MAP_UNCACHED ? 4u : 0u) |
+					    (userUncached != 0 ? 4u : 0u);
 				if (pa == 0 || hakios_mali_vm_map(op->va + off, pa & ~(MALI_PAGE - 1), f) != 0) {
 					return kIOReturnNoMemory;
 				}
