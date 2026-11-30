@@ -27,6 +27,7 @@
 #include <IOKit/IOSubMemoryDescriptor.h>
 #include <kern/clock.h>
 #include <sys/errno.h>
+#include <sys/proc.h>
 #include <sys/systm.h>
 
 #include "HakiosMaliUAPI.h"
@@ -212,15 +213,18 @@ HakiosMaliUserClient::start(IOService * provider)
 	if (fBos == NULL || fSyncobjs == NULL || fFlushId == NULL || fFlushId->prepare() != kIOReturnSuccess) {
 		return false;
 	}
+	char name[64];
+
+	proc_selfname(name, sizeof(name));
 	IOLockLock(gMaliLock);
 	if (gMaliOpen) {
 		IOLockUnlock(gMaliLock);
-		IOLog("HakiosMali: refused a second client\n");
+		IOLog("HakiosMali: refused a second client, proc=%s\n", name);
 		return false;
 	}
 	gMaliOpen = true;
 	fOwner = true;
-	IOLog("mali-bo: CLIENT START this=%p\n", this);
+	IOLog("HakiosMali: client open, proc=%s\n", name);
 	IOLockUnlock(gMaliLock);
 	return true;
 }
@@ -229,7 +233,6 @@ HakiosMaliUserClient::start(IOService * provider)
 void
 HakiosMaliUserClient::releaseAll(void)
 {
-	IOLog("mali-bo: RELEASEALL this=%p\n", this);
 	if (fHeap) {
 		hakios_mali_heap_destroy();
 		fHeap = false;
@@ -244,7 +247,6 @@ HakiosMaliUserClient::releaseAll(void)
 	}
 	for (uint32_t i = 0; fBos != NULL && i < MALI_BOS; i++) {
 		if (fBos[i].memory != NULL) {
-			IOLog("mali-bo: FREEBO this=%p h=%u mem=%p\n", this, i + 1, fBos[i].memory);
 			fBos[i].memory->complete();
 			fBos[i].memory->release();
 			fBos[i].memory = NULL;
@@ -259,6 +261,10 @@ HakiosMaliUserClient::releaseAll(void)
 IOReturn
 HakiosMaliUserClient::clientClose(void)
 {
+	char name[64];
+
+	proc_selfname(name, sizeof(name));
+	IOLog("HakiosMali: client close, proc=%s\n", name);
 	IOLockLock(gMaliLock);
 	if (fOwner) {
 		releaseAll();
@@ -298,8 +304,6 @@ HakiosMaliUserClient::clientMemoryForType(UInt32 type, IOOptionBits * options, I
 		*options = kIOMapReadOnly;
 		ret = kIOReturnSuccess;
 	} else if (fOwner && type >= 1 && type <= MALI_BOS && fBos[type - 1].memory != NULL) {
-		IOLog("mali-bo: MAP type=%u mem=%p len=%llu this=%p\n", type, fBos[type - 1].memory,
-		    (unsigned long long) fBos[type - 1].memory->getLength(), this);
 		fBos[type - 1].memory->retain();
 		*memory = fBos[type - 1].memory;
 		*options = 0;
@@ -342,16 +346,6 @@ HakiosMaliUserClient::flushSurfaces(void)
 			}
 			flush_dcache64(pa, (unsigned) len, true);
 			off += len;
-		}
-		{
-			IOMemoryMap * m = bo->memory->map(kIOMapAnywhere | kIOMapDefaultCache);
-			if (m != NULL) {
-				const volatile uint32_t * p = (const volatile uint32_t *) m->getVirtualAddress();
-				uint64_t mid = (bo->size / 2) / 4;
-				IOLog("mali-bo: SURFACE h=%u words %08x %08x %08x %08x mid %08x len=%llu\n", i + 1, p[0], p[1], p[2], p[3],
-				    p[mid], (unsigned long long) m->getLength());
-				m->release();
-			}
 		}
 	}
 }
@@ -723,8 +717,6 @@ HakiosMaliUserClient::boCreate(struct drm_panthor_bo_create * r)
 	fBos[h].surface = NULL;
 	fBos[h].phys = NULL;
 	fBos[h].physOffset = 0;
-	IOLog("mali-bo: CREATE this=%p h=%u mem=%p len=%llu\n", this, h + 1, memory,
-	    (unsigned long long) memory->getLength());
 	r->size = size;
 	r->handle = h + 1;
 	return kIOReturnSuccess;
@@ -795,15 +787,6 @@ HakiosMaliUserClient::surfaceBuffer(struct hakios_mali_surface * r)
 	fBos[h].surface = s;                    /* (the hold is kept until the buffer goes) */
 	fBos[h].phys = s->memory;               /* the GPU maps from the parent, at the sub-range's offset */
 	fBos[h].physOffset = PAGE_SIZE;
-	IOLog("mali-bo: SURFACE this=%p h=%u sid=%u mem=%p len=%llu\n", this, h + 1, r->surface, memory,
-	    (unsigned long long) memory->getLength());
-	{
-		IOByteCount l1 = 0, l2 = 0;
-		addr64_t viaSub = memory->getPhysicalSegment(0, &l1, kIOMemoryMapperNone);
-		addr64_t viaParent = s->memory->getPhysicalSegment(PAGE_SIZE, &l2, kIOMemoryMapperNone);
-		IOLog("mali-bo: SURFACE pa sub=%#llx parent+PAGE=%#llx parent0=%#llx\n", (unsigned long long) viaSub,
-		    (unsigned long long) viaParent, (unsigned long long) s->memory->getPhysicalSegment(0, &l2, kIOMemoryMapperNone));
-	}
 	r->handle = h + 1;
 	return kIOReturnSuccess;
 }
@@ -848,12 +831,6 @@ HakiosMaliUserClient::vmBind(struct drm_panthor_vm_bind * r)
 				return kIOReturnBadArgument;
 			}
 			IOMemoryDescriptor * pmem = bo->phys != NULL ? bo->phys : bo->memory;
-			if (bo->surface != NULL) {
-				IOByteCount l0 = 0;
-				addr64_t first_pa = pmem->getPhysicalSegment(bo->physOffset + op->bo_offset, &l0, kIOMemoryMapperNone);
-				IOLog("mali-bo: BIND surface h=%u va=%#llx size=%#llx first_pa=%#llx\n", op->bo_handle,
-				    (unsigned long long) op->va, (unsigned long long) op->size, (unsigned long long) first_pa);
-			}
 			for (uint64_t off = 0; off < op->size; off += MALI_PAGE) {
 				IOByteCount len = 0;
 				addr64_t pa = pmem->getPhysicalSegment(bo->physOffset + op->bo_offset + off, &len, kIOMemoryMapperNone);
@@ -882,6 +859,9 @@ HakiosMaliUserClient::groupCreate(struct drm_panthor_group_create * r)
 	struct drm_panthor_queue_create qc[3];
 
 	if (!fVm || fGroup || r->vm_id != 1 || r->queues.count == 0 || r->queues.count > 3) {
+		if (fGroup) {
+			IOLog("HakiosMali: second group refused\n");
+		}
 		return kIOReturnBadArgument;
 	}
 	IOReturn ret = copyArray(&r->queues, qc, sizeof(qc[0]), 3);
@@ -939,6 +919,9 @@ IOReturn
 HakiosMaliUserClient::heapCreate(struct drm_panthor_tiler_heap_create * r)
 {
 	if (!fVm || fHeap || r->vm_id != 1) {
+		if (fHeap) {
+			IOLog("HakiosMali: second tiler heap refused\n");
+		}
 		return kIOReturnBadArgument;
 	}
 	if (hakios_mali_heap_create(r->chunk_size, r->initial_chunk_count, &r->tiler_heap_ctx_gpu_va,
@@ -1081,9 +1064,6 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 			ret = kIOReturnBadArgument;
 		} else {
 			/* (the caller unbinds it first; a page still in the GPU's VM would be the caller's own bug) */
-			IOLog("mali-bo: CLOSE this=%p h=%u mem=%p len=%llu\n", this, r.close.handle,
-			    fBos[r.close.handle - 1].memory,
-			    (unsigned long long) fBos[r.close.handle - 1].memory->getLength());
 			fBos[r.close.handle - 1].memory->complete();
 			fBos[r.close.handle - 1].memory->release();
 			fBos[r.close.handle - 1].memory = NULL;

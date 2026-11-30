@@ -117,50 +117,12 @@ relative(int64_t absolute)
 	return left < 0 ? 0 : left;
 }
 
-void hakios_drm_probe(unsigned selector);
-
 int
 drmIoctl(int fd, unsigned long request, void *arg)
 {
 	(void)fd;
 	unsigned selector = request & 0xff;
-	hakios_drm_probe(selector);
 	size_t size = IOCPARM_LEN(request);
-	if (selector == 0x43 || selector == 0x48) {
-		const uint64_t *w = (const uint64_t *)arg;
-		uint32_t stride = (uint32_t)w[1];
-		uint32_t n = (uint32_t)(w[1] >> 32);
-		const uint64_t *arr = (const uint64_t *)(uintptr_t)w[2];
-		printf("mali-ioctl: sel=0x%x stride=%u count=%u arr=0x%llx\n",
-		    selector, stride, n, (unsigned long long)w[2]);
-		fflush(stdout);
-		if (arr != NULL && w[2] > 0x100000000ULL && stride >= 8) {
-			for (uint32_t i = 0; i < n && i < 16; i++) {
-				const uint64_t *op = (const uint64_t *)((const uint8_t *)arr + (size_t)i * stride);
-				if (selector == 0x43) {
-					printf("mali-ioctl: bind op%u flags=0x%x bo=%u off=0x%llx va=0x%llx size=0x%llx\n",
-					    i, (unsigned)(op[0] & 0xffffffffULL),
-					    (unsigned)(op[0] >> 32),
-					    (unsigned long long)op[1],
-					    (unsigned long long)op[2],
-					    (unsigned long long)op[3]);
-				} else {
-					printf("mali-ioctl: submit q%u idx=%u stream=0x%llx size=0x%x\n",
-					    i, (unsigned)(op[0] & 0xffffffffULL),
-					    (unsigned long long)op[1],
-					    (unsigned)(op[2] & 0xffffffffULL));
-				}
-				fflush(stdout);
-			}
-		}
-	}
-	if (selector == 0xbf || selector == 0xc3 || selector == 0xca || selector == 0xcc) {
-		const uint64_t *w = (const uint64_t *)arg;
-		printf("mali-ioctl: sel=0x%x sync words %llx %llx %llx %llx\n",
-		    selector, (unsigned long long)w[0], (unsigned long long)w[1],
-		    (unsigned long long)w[2], (unsigned long long)w[3]);
-		fflush(stdout);
-	}
 	if (selector == 0xc3 && size == sizeof(struct drm_syncobj_wait)) {
 		struct drm_syncobj_wait w = *(struct drm_syncobj_wait *)arg;
 		w.timeout_nsec = relative(w.timeout_nsec);
@@ -470,11 +432,15 @@ panfrost_kmod_submit(struct pan_kmod_dev *dev, struct drm_panfrost_submit *submi
 
 /* * * * * * * * * * * * * * * * * * * * * * * mappings * * * * * * * * * * * * * * * * * * * * * * */
 
-/* os_mmap on the device (util/os_mman.h, patched): a buffer's client memory, or the flush-id page.
- * A buffer is mapped once and the mapping is kept for the life of the process: on this IOKit a
- * second IOConnectMapMemory64 of the same type hands back the same address with no pages under
- * it, so repeat maps are served from this cache and unmaps of buffer memory are dropped. */
+/*
+ * os_mmap on the device (util/os_mman.h, patched): a buffer's client memory, or the flush-id page.
+ * A buffer is mapped once and the mapping is kept for the life of the process: on this IOKit a second
+ * IOConnectMapMemory64 of the same type hands back the same address with no pages under it, so repeat
+ * maps are served from this cache and unmaps of buffer memory are dropped. The cache is shared by
+ * the threads that map and unmap, so it is only touched under map_lock.
+ */
 #define HAKIOS_MALI_MAP_CACHE 1025
+static pthread_mutex_t map_lock = PTHREAD_MUTEX_INITIALIZER;
 static mach_vm_address_t mali_map_addr[HAKIOS_MALI_MAP_CACHE];
 static mach_vm_size_t mali_map_len[HAKIOS_MALI_MAP_CACHE];
 static mach_vm_address_t mali_flush_addr;
@@ -484,167 +450,71 @@ void *
 hakios_drm_mmap(int fd, uint64_t offset, size_t size)
 {
 	(void)fd;
-	hakios_drm_probe(0xeeee);
+	(void)size;
 	uint32_t type = offset >= DRM_PANTHOR_USER_MMIO_OFFSET_32BIT ? HAKIOS_MALI_FLUSH_ID_TYPE :
 	    (uint32_t)(offset >> HAKIOS_MALI_MMAP_TYPE_SHIFT);
 	int is_flush = type == HAKIOS_MALI_FLUSH_ID_TYPE;
-	mach_vm_address_t cached = 0;
-	mach_vm_size_t cached_len = 0;
+	mach_vm_address_t *cache_addr = NULL;
+	mach_vm_size_t *cache_len = NULL;
 	if (is_flush) {
-		cached = mali_flush_addr;
-		cached_len = mali_flush_len;
+		cache_addr = &mali_flush_addr;
+		cache_len = &mali_flush_len;
 	} else if (type < HAKIOS_MALI_MAP_CACHE) {
-		cached = mali_map_addr[type];
-		cached_len = mali_map_len[type];
-	}
-	if (cached != 0) {
-		printf("mali-mmap: map cached type=0x%x addr=0x%llx len=0x%llx\n",
-		    type, (unsigned long long)cached, (unsigned long long)cached_len);
-		fflush(stdout);
-		if (!is_flush && cached_len >= 0x1000) {
-			volatile uint8_t *first = (volatile uint8_t *)(uintptr_t)cached;
-			uint8_t b0 = first[0];
-			first[0] = (uint8_t)(b0 ^ 0xff);
-			first[0] = b0;
-			printf("mali-mmap: cached touch ok addr=0x%llx\n", (unsigned long long)cached);
-			fflush(stdout);
-		}
-		return (void *)(uintptr_t)cached;
+		cache_addr = &mali_map_addr[type];
+		cache_len = &mali_map_len[type];
 	}
 	mach_vm_address_t addr = 0;
-	mach_vm_size_t len = 0;
-	kern_return_t kr = IOConnectMapMemory64(connection, type, mach_task_self(), &addr, &len, kIOMapAnywhere);
-	if (kr != KERN_SUCCESS) {
-		printf("mali-mmap: FAIL offset=0x%llx type=0x%x size=0x%zx kr=%d\n",
-		    (unsigned long long)offset, type, size, (int)kr);
-		fflush(stdout);
-		errno = ENOMEM;
-		return MAP_FAILED;
+	pthread_mutex_lock(&map_lock);
+	if (cache_addr != NULL && *cache_addr != 0) {
+		addr = *cache_addr;
+	} else {
+		mach_vm_size_t len = 0;
+		kern_return_t kr = IOConnectMapMemory64(connection, type, mach_task_self(), &addr, &len, kIOMapAnywhere);
+		if (kr != KERN_SUCCESS) {
+			pthread_mutex_unlock(&map_lock);
+			errno = ENOMEM;
+			return MAP_FAILED;
+		}
+		if (cache_addr != NULL) {
+			*cache_addr = addr;
+			*cache_len = len;
+		}
 	}
-	if (is_flush) {
-		mali_flush_addr = addr;
-		mali_flush_len = len;
-	} else if (type < HAKIOS_MALI_MAP_CACHE) {
-		mali_map_addr[type] = addr;
-		mali_map_len[type] = len;
-	}
-	if (!is_flush) {
-		int ml = mlock((void *)(uintptr_t)addr, (size_t)len);
-		printf("mali-mmap: mlock type=0x%x ret=%d errno=%d\n", type, ml, ml != 0 ? errno : 0);
-		fflush(stdout);
-	}
-	printf("mali-mmap: map offset=0x%llx type=0x%x size=0x%zx addr=0x%llx len=0x%llx\n",
-	    (unsigned long long)offset, type, size,
-	    (unsigned long long)addr, (unsigned long long)len);
-	fflush(stdout);
-	if (!is_flush && len >= 0x1000) {
-		volatile uint8_t *first = (volatile uint8_t *)(uintptr_t)addr;
-		volatile uint8_t *last = (volatile uint8_t *)(uintptr_t)(addr + len - 0x1000);
-		uint8_t b0 = first[0];
-		first[0] = (uint8_t)(b0 ^ 0xff);
-		first[0] = b0;
-		printf("mali-mmap: touch first ok addr=0x%llx\n", (unsigned long long)addr);
-		fflush(stdout);
-		uint8_t b1 = last[0];
-		last[0] = (uint8_t)(b1 ^ 0xff);
-		last[0] = b1;
-		printf("mali-mmap: touch last ok addr=0x%llx\n",
-		    (unsigned long long)(addr + len - 0x1000));
-		fflush(stdout);
-	}
+	pthread_mutex_unlock(&map_lock);
 	return (void *)(uintptr_t)addr;
 }
 
 int
 hakios_drm_munmap(void *addr, size_t size)
 {
-	uintptr_t a = (uintptr_t)addr;
-	if (a == (uintptr_t)mali_flush_addr && a != 0) {
-		printf("mali-mmap: munmap dropped (flush page) addr=%p size=0x%zx\n", addr, size);
-		fflush(stdout);
-		return 0;
+	mach_vm_address_t a = (mach_vm_address_t)(uintptr_t)addr;
+	int cached = 0;
+	pthread_mutex_lock(&map_lock);
+	if (a != 0 && a == mali_flush_addr) {
+		cached = 1;
 	}
-	for (uint32_t t = 1; t < HAKIOS_MALI_MAP_CACHE; t++) {
-		if (mali_map_addr[t] != 0 && (uintptr_t)mali_map_addr[t] == a) {
-			printf("mali-mmap: munmap dropped type=0x%x addr=%p size=0x%zx\n", t, addr, size);
-			fflush(stdout);
-			return 0;
+	for (uint32_t t = 1; t < HAKIOS_MALI_MAP_CACHE && !cached; t++) {
+		if (mali_map_addr[t] != 0 && mali_map_addr[t] == a) {
+			cached = 1;
 		}
 	}
-	printf("mali-mmap: munmap addr=%p size=0x%zx\n", addr, size);
-	fflush(stdout);
+	pthread_mutex_unlock(&map_lock);
+	if (cached) {
+		return 0;
+	}
 	return munmap(addr, size);
 }
 
 void
 hakios_drm_forget_map(uint32_t handle)
 {
-	if (handle == 0 || handle >= HAKIOS_MALI_MAP_CACHE || mali_map_addr[handle] == 0)
+	if (handle == 0 || handle >= HAKIOS_MALI_MAP_CACHE)
 		return;
-	kern_return_t kr = IOConnectUnmapMemory64(connection, handle, mach_task_self(),
-	    mali_map_addr[handle]);
-	printf("mali-mmap: close forget type=0x%x addr=0x%llx kr=%d\n",
-	    handle, (unsigned long long)mali_map_addr[handle], (int)kr);
-	fflush(stdout);
-	mali_map_addr[handle] = 0;
-	mali_map_len[handle] = 0;
-}
-
-#include <setjmp.h>
-#include <signal.h>
-#include <string.h>
-
-static sigjmp_buf mali_probe_env;
-
-static void
-mali_probe_handler(int sig)
-{
-	(void)sig;
-	siglongjmp(mali_probe_env, 1);
-}
-
-void
-hakios_drm_probe(unsigned selector)
-{
-	struct sigaction sa, oldsegv, oldbus;
-	memset(&sa, 0, sizeof(sa));
-	sa.sa_handler = mali_probe_handler;
-	sigemptyset(&sa.sa_mask);
-	sigaction(SIGSEGV, &sa, &oldsegv);
-	sigaction(SIGBUS, &sa, &oldbus);
-	for (uint32_t t = 1; t < HAKIOS_MALI_MAP_CACHE; t++) {
-		if (mali_map_addr[t] == 0)
-			continue;
-		if (sigsetjmp(mali_probe_env, 1) == 0) {
-			volatile uint8_t b = *(volatile uint8_t *)(uintptr_t)mali_map_addr[t];
-			(void)b;
-			printf("mali-probe: sel=0x%x type=0x%x ok\n", selector, t);
-		} else {
-			printf("mali-probe: sel=0x%x type=0x%x DEAD addr=0x%llx\n",
-			    selector, t, (unsigned long long)mali_map_addr[t]);
-			fflush(stdout);
-			mach_vm_address_t ra = 0;
-			mach_vm_size_t rl = 0;
-			kern_return_t rkr = IOConnectMapMemory64(connection, t, mach_task_self(), &ra, &rl, kIOMapAnywhere);
-			if (rkr != KERN_SUCCESS) {
-				printf("mali-probe: remap type=0x%x kr=%d\n", t, (int)rkr);
-				fflush(stdout);
-			} else if (sigsetjmp(mali_probe_env, 1) == 0) {
-				volatile uint8_t rb = *(volatile uint8_t *)(uintptr_t)ra;
-				(void)rb;
-				printf("mali-probe: remap type=0x%x OK addr=0x%llx len=0x%llx\n",
-				    t, (unsigned long long)ra, (unsigned long long)rl);
-				fflush(stdout);
-			} else {
-				printf("mali-probe: remap type=0x%x DEAD addr=0x%llx\n",
-				    t, (unsigned long long)ra);
-				fflush(stdout);
-			}
-		}
-		fflush(stdout);
+	pthread_mutex_lock(&map_lock);
+	if (mali_map_addr[handle] != 0) {
+		(void)IOConnectUnmapMemory64(connection, handle, mach_task_self(), mali_map_addr[handle]);
+		mali_map_addr[handle] = 0;
+		mali_map_len[handle] = 0;
 	}
-	sigaction(SIGSEGV, &oldsegv, NULL);
-	sigaction(SIGBUS, &oldbus, NULL);
-	printf("mali-probe: sel=0x%x done\n", selector);
-	fflush(stdout);
+	pthread_mutex_unlock(&map_lock);
 }

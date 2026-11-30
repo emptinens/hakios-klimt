@@ -2,7 +2,7 @@
 
 libosmesa_hakios = shared_library(
   'OSMesa',
-  files('hakios_osmesa.c'),
+  files('hakios_osmesa.c', 'gl_exports.c', 'gl_exports.S'),
   include_directories : [
     inc_include, inc_src, inc_mesa, include_directories('../../../mesa/glapi'), inc_gallium,
     inc_gallium_aux, inc_util, include_directories('../../drivers/panfrost'),
