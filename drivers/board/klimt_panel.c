@@ -16,6 +16,11 @@
  * seen, a transfer counts as over 8.4 ms after its trigger; after 20 such transfers with no busy bit seen at all, every
  * present is spaced 8.4 ms from the last trigger instead (logged once).
  *
+ * Tearing: each trigger waits for the panel's TE line (GPIO 89, bit 25 of the word at 0x1002d220) to rise, so the
+ * transfer starts at the beginning of the panel's refresh, not in the middle of one. The line rises every 8316 us and
+ * stays high for about 163 us. The wait is bounded (10 ms); on timeout the trigger goes anyway and te_misses counts it.
+ * Boot-arg panel_te=0 turns the wait off.
+ *
  * Only on klimt (darwin-board "klimt" and /chosen/hakios,refresh-ctl, which the shim publishes); boot-arg panel_sync=0
  * keeps the old behaviour. Statistics every 5 s, at most 24 lines. Every wait is bounded by a count and a deadline.
  */
@@ -62,6 +67,12 @@ static const uint64_t panel_trigger_block[3] = { 0x32020000ULL, 0x32420000ULL, 0
 #define PANEL_TIMER_MS          250U
 #define PANEL_STATS_US          5000000ULL
 #define PANEL_STATS_LINES       24U
+#define PANEL_TE_OFF            0x220U          /* the TE word in the pinctrl "gpio" page (0x1002d000) */
+#define PANEL_TE_BIT            25U             /* GPIO 89 = word bit 89 - 64 */
+#define PANEL_TE_PERIOD_US      8316ULL         /* 120.25 Hz */
+#define PANEL_TE_LEAD_US        300ULL          /* the sleep before the predicted edge ends this far before it */
+#define PANEL_TE_DEADLINE_US    10000ULL        /* a wait for the edge gives up after this */
+#define PANEL_TE_MAX_READS      4000000U        /* ... or after this many reads */
 
 static LCK_GRP_DECLARE(panel_grp, "hakios-panel");
 static LCK_MTX_DECLARE(panel_mtx, &panel_grp);
@@ -87,6 +98,12 @@ static struct {
 	uint32_t waits;
 	uint64_t stats_next_us;
 	uint32_t lines;         /* statistics lines said */
+	bool te_on;             /* triggers wait for the TE rising edge (boot-arg panel_te, default on) */
+	vm_offset_t te;         /* the TE word, mapped */
+	uint64_t te_last_us;    /* when the last rising edge was seen (0: none yet) */
+	uint64_t te_wait_sum, te_wait_max;      /* how long a trigger waited for the edge (us) */
+	uint32_t te_waits;
+	uint32_t te_misses;     /* waits that ran out before the edge */
 } P;
 
 static inline bool
@@ -144,8 +161,66 @@ panel_stats(void)
 	P.stats_next_us = now + PANEL_STATS_US;
 	P.lines++;
 	hakios_say("panel: %u frames; transfer avg %u us, max %u us (%u seen, %u timed); waits avg %u us, max %u us; "
-	    "%u timeouts%s\n", P.frames, (uint32_t)(P.xfer_sum / frames), (uint32_t)P.xfer_max, P.seen, P.blind,
-	    (uint32_t)(P.wait_sum / waits), (uint32_t)P.wait_max, P.timeouts, P.fallback ? "; spaced (no busy bit)" : "");
+	    "%u timeouts%s; te_waits avg %u max %u us, te_misses %u%s\n", P.frames, (uint32_t)(P.xfer_sum / frames),
+	    (uint32_t)P.xfer_max, P.seen, P.blind, (uint32_t)(P.wait_sum / waits), (uint32_t)P.wait_max, P.timeouts,
+	    P.fallback ? "; spaced (no busy bit)" : "", (uint32_t)(P.te_wait_sum / (P.te_waits ? P.te_waits : 1)),
+	    (uint32_t)P.te_wait_max, P.te_misses, P.te_on ? "" : " (te off)");
+}
+
+/*
+ * Waits, lock held, for the TE line's rising edge (at most PANEL_TE_DEADLINE_US and PANEL_TE_MAX_READS reads). The
+ * next edge is predicted from the last one seen; the wait sleeps until just before it, then spins. The spin needs the
+ * line low before it counts a rise, so a start in the high pulse waits for the next one. On timeout the trigger
+ * goes anyway and te_misses counts it.
+ */
+static void
+panel_te_wait_locked(void)
+{
+	uint64_t began = now_us();
+	uint64_t deadline = began + PANEL_TE_DEADLINE_US;
+	uint64_t predicted = 0;
+	uint64_t rise = 0;
+	uint32_t reads = 0;
+	bool armed = false;
+
+	P.te_waits++;
+	if (P.te_last_us != 0) {
+		/* move the prediction on by whole periods to the first edge at or after the start of this wait */
+		predicted = P.te_last_us + PANEL_TE_PERIOD_US;
+		if (predicted < began) {
+			predicted += ((began - predicted) / PANEL_TE_PERIOD_US) * PANEL_TE_PERIOD_US;
+		}
+		if (predicted > began + PANEL_TE_LEAD_US) {
+			sleep_us((uint32_t)(predicted - PANEL_TE_LEAD_US - began));
+		}
+	}
+	for (;;) {
+		uint64_t now = now_us();
+		uint32_t v;
+
+		if (now >= deadline || reads >= PANEL_TE_MAX_READS) {
+			break;
+		}
+		v = rd(P.te);
+		reads++;
+		if (((v >> PANEL_TE_BIT) & 1U) == 0) {
+			armed = true;
+		} else if (armed) {
+			rise = now;
+			break;
+		}
+	}
+	{
+		uint64_t waited = now_us() - began;
+
+		P.te_wait_sum += waited;
+		P.te_wait_max = waited > P.te_wait_max ? waited : P.te_wait_max;
+	}
+	if (rise != 0) {
+		P.te_last_us = rise;
+	} else {
+		P.te_misses++;
+	}
 }
 
 /* Trigger the panel: the transfer of what the framebuffer holds now. Lock held; the previous one is over. */
@@ -154,6 +229,9 @@ panel_present(void)
 {
 	uint64_t now;
 
+	if (P.te_on) {
+		panel_te_wait_locked();
+	}
 	for (unsigned i = 0; i < 3; i++) {
 		wr(P.trigger[i], 1);
 	}
@@ -263,7 +341,8 @@ panel_timer(__unused void *parameter, __unused wait_result_t result)
 }
 
 /*
- * One-shot TE diagnostic (panel-te:), read-only. Its own thread, so the timer's presents are not delayed.
+ * One-shot TE diagnostic (panel-te:), read-only, off unless boot-arg panel_te_diag=1. Its own thread, so the timer's
+ * presents are not delayed.
  * 8 s after init it measures each candidate word with a busy-spin: no sleep between reads, each read stamped with
  * mach_absolute_time(), for TE_WINDOW_NS, at most TE_MAX_READS reads and TE_DEADLINE_NS. For each bit of the candidate's
  * mask that toggles: rise = rising edges; period = mean time between rising edges (min, max); high = mean high pulse
@@ -455,6 +534,8 @@ hakios_panel_init(void)
 	unsigned int size;
 	uint64_t pa;
 	uint32_t sync = 1;
+	uint32_t te_arg = 1;
+	uint32_t diag = 0;
 	thread_t thread;
 
 	if (PE_parse_boot_argn("panel_sync", &sync, sizeof(sync)) && sync == 0) {
@@ -479,6 +560,12 @@ hakios_panel_init(void)
 		P.trigger[i] = ml_io_map(panel_trigger_block[i], 0x1000) + PANEL_TRIGGER_OFF;
 	}
 	P.dsi = ml_io_map(PANEL_DSI0_PA, 0x1000);
+	if (PE_parse_boot_argn("panel_te", &te_arg, sizeof(te_arg)) && te_arg == 0) {
+		P.te_on = false;
+	} else {
+		P.te_on = true;
+		P.te = ml_io_map(TE_GPIO_PA, 0x1000) + (vm_offset_t)PANEL_TE_OFF;
+	}
 	P.stats_next_us = now_us() + PANEL_STATS_US;
 	P.beat = rd(P.ctl + PANEL_CTL_BEAT);
 	if (kernel_thread_start(panel_timer, NULL, &thread) != KERN_SUCCESS) {
@@ -494,8 +581,10 @@ hakios_panel_init(void)
 	wr(P.ctl + PANEL_CTL_OWNS, 1);
 	P.on = true;
 	lck_mtx_unlock(&panel_mtx);
-	hakios_say("panel: Darwin triggers the panel (the shim kicks the watchdog only)\n");
-	if (kernel_thread_start(panel_te_diag, NULL, &thread) == KERN_SUCCESS) {
+	hakios_say("panel: Darwin triggers the panel (the shim kicks the watchdog only); TE wait %s\n",
+	    P.te_on ? "on" : "off (panel_te=0)");
+	if (PE_parse_boot_argn("panel_te_diag", &diag, sizeof(diag)) && diag != 0 &&
+	    kernel_thread_start(panel_te_diag, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
 }
