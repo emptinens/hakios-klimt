@@ -64,6 +64,17 @@ static unsigned changed_under;          /* files that were another by the time t
 #define SLOTS           2
 #define DEVICE          "/dev/rufs_darwin"
 #define STATE_AT        8566865920LL            /* darwin's block 2091520: the boot state (common/flash/bundlefmt.py) */
+/*
+ * klimt: /dev/rufs_darwin is the 4 GiB xnusys partition, and ufs_write=1 takes writes only from its block 522752
+ * (ufs.c, the write fence) to the end. Two slots fit between KLIMT_STORE_AT and the last block, which holds the boot
+ * state: 262911 blocks a slot (the most two whole-block slots give), 4 KiB left over before the state.
+ */
+#define KLIMT_BYTES       4294967296LL          /* the partition: 4 GiB */
+#define KLIMT_STORE_AT    2141192192LL          /* 522752 blocks in */
+#define KLIMT_SLOT_BYTES  1076883456LL          /* 262911 blocks */
+#define KLIMT_STATE_AT    4294963200LL          /* the partition's last block */
+/* the layout in use: the constants above, or the klimt ones once layout_probe has seen a 4 GiB device */
+static off_t store_at = STORE_AT, slot_bytes = SLOT_BYTES, state_at = STATE_AT;
 #define BOOTOK_AFTER    60                      /* seconds of a run that make it a good start */
 #define ROOT            "/private/var"
 #define MAX_PATH        1024
@@ -391,7 +402,7 @@ static uint64_t entries;
 static off_t
 slot_at(int slot)
 {
-	return STORE_AT + (off_t)slot * SLOT_BYTES;
+	return store_at + (off_t)slot * slot_bytes;
 }
 
 static int
@@ -582,7 +593,7 @@ static void
 stream_start(int slot, uint64_t bytes)
 {
 	at = slot_at(slot) + BLOCK;
-	stream_limit = slot_at(slot) + SLOT_BYTES;
+	stream_limit = slot_at(slot) + slot_bytes;
 	buffered = taken = 0;
 	stream_bytes = 0;
 	stream_left = bytes;
@@ -602,7 +613,7 @@ read_head(int slot, struct head *into)
 		return 0;
 	}
 	if (memcmp(h->magic, HEAD_MAGIC, sizeof(h->magic)) != 0 || h->version != HEAD_VERSION ||
-	    h->slot != (uint32_t)slot || h->bytes > (uint64_t)SLOT_BYTES - BLOCK ||
+	    h->slot != (uint32_t)slot || h->bytes > (uint64_t)slot_bytes - BLOCK ||
 	    h->head_crc != head_checksum(h)) {
 		return 0;
 	}
@@ -1137,9 +1148,9 @@ save(void)
 	}
 	h.crc = stream_crc ^ 0xffffffffu;
 	h.head_crc = head_checksum(&h);
-	if (h.bytes > (uint64_t)SLOT_BYTES - BLOCK) {
+	if (h.bytes > (uint64_t)slot_bytes - BLOCK) {
 		printf("var_store: the archive is %llu bytes, more than a slot holds (%llu): nothing saved\n",
-		    (unsigned long long)h.bytes, (unsigned long long)(SLOT_BYTES - BLOCK));
+		    (unsigned long long)h.bytes, (unsigned long long)(slot_bytes - BLOCK));
 		return 0;
 	}
 	memset(block, 0, sizeof(block));
@@ -1592,8 +1603,8 @@ erase(void)
 		if (read_head(slot, &h)) {
 			uint64_t bytes = (h.bytes + BLOCK - 1) / BLOCK * BLOCK;
 
-			if (bytes > (uint64_t)SLOT_BYTES - BLOCK) {
-				bytes = (uint64_t)SLOT_BYTES - BLOCK;
+			if (bytes > (uint64_t)slot_bytes - BLOCK) {
+				bytes = (uint64_t)slot_bytes - BLOCK;
 			}
 			for (uint64_t done = 0; done < bytes;) {
 				uint64_t n = bytes - done > BUFFER ? BUFFER : bytes - done;
@@ -1675,7 +1686,7 @@ bootok(void)
 		printf("var_store: bootok: %s: %s\n", DEVICE, strerror(errno));
 		return 0;
 	}
-	ok = device_read(STATE_AT, block, BLOCK);
+	ok = device_read(state_at, block, BLOCK);
 	memcpy(&st, block, sizeof(st));
 	if (!ok || memcmp(st.magic, "HKSTATE1", 8) != 0 || fnv64(&st, 48) != st.sum) {
 		printf("var_store: bootok: no boot state (not started from darwin): nothing to say\n");
@@ -1696,7 +1707,7 @@ bootok(void)
 	}
 	st.sum = fnv64(&st, 48);
 	memcpy(block, &st, sizeof(st));
-	ok = claim() && device_write(STATE_AT, block, BLOCK);
+	ok = claim() && device_write(state_at, block, BLOCK);
 	release();
 	close(fd);
 	fd = -1;
@@ -1818,6 +1829,34 @@ stamp(const char *where)
 	return 1;
 }
 
+/* the disk ioctls (sys/disk.h): _IOR('d', 24, uint32_t) and _IOR('d', 25, uint64_t) */
+#define DKIOCGETBLOCKSIZE       0x40046418UL
+#define DKIOCGETBLOCKCOUNT      0x40086419UL
+
+/*
+ * The layout follows the device: a 4 GiB device is klimt's xnusys partition (the store moves to where ufs_write=1
+ * lets it write); anything else keeps the Qualcomm constants. A device that cannot be asked keeps them too.
+ */
+static void
+layout_probe(void)
+{
+	uint32_t bsize = 0;
+	uint64_t bcount = 0;
+	int dev = open(DEVICE, O_RDONLY, 0);
+
+	if (dev < 0) {
+		return;
+	}
+	if (mini_syscall(SYS_ioctl, dev, DKIOCGETBLOCKSIZE, (long)&bsize, 0, 0, 0) == 0 &&
+	    mini_syscall(SYS_ioctl, dev, DKIOCGETBLOCKCOUNT, (long)&bcount, 0, 0, 0) == 0 &&
+	    bsize == BLOCK && (off_t)bcount * BLOCK == KLIMT_BYTES) {
+		store_at = KLIMT_STORE_AT;
+		slot_bytes = KLIMT_SLOT_BYTES;
+		state_at = KLIMT_STATE_AT;
+	}
+	(void)close(dev);
+}
+
 int
 main(int argc, char **argv, char **envp)
 {
@@ -1826,6 +1865,9 @@ main(int argc, char **argv, char **envp)
 
 	(void)envp;
 	crc_init();
+	if (strcmp(what, "ls") != 0 && strcmp(what, "stamp") != 0) {
+		layout_probe();
+	}
 	if (strcmp(what, "bootok") == 0) {
 		return bootok() ? 0 : 1;
 	}
