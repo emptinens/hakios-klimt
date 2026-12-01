@@ -170,6 +170,8 @@ static uint64_t ufs_lun_offset[BLOCK_MAX_PARTS];
 static bool ufs_native_mapped;
 static uint32_t ufs_native_luns;                /* how many units are mapped (LUN 0..n-1) */
 static volatile bool ufs_native_on;
+static bool ufs_klimt_on;                       /* ufs_klimt=1: xnusys only, through this kernel's own driver, no loader */
+static uint64_t ufs_klimt_bytes;
 static uint64_t ufs_native_fallbacks, ufs_mailbox_refused;
 
 static LCK_GRP_DECLARE(ufs_lck_grp, "hakios-ufs");
@@ -601,6 +603,13 @@ ufs_read(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
 {
 	int error;
 
+	if (ufs_klimt_on) {
+		/* klimt: this kernel's own driver only -- there is no loader to ask, so no mailbox to fall back on */
+		if (part != 0 || offset > ufs_klimt_bytes || len > ufs_klimt_bytes - offset) {
+			return EINVAL;
+		}
+		return ufs_read_native(part, offset, dst, len);
+	}
 	if (ufs_native_on && ufs_lun[part] != 0xff) {
 		error = ufs_read_native(part, offset, dst, len);
 		if (error == 0) {
@@ -725,6 +734,9 @@ ufs_write_restore(void)
 static int
 ufs_open(dev_t dev, int flags, __unused int devtype, __unused proc_t p)
 {
+	if (ufs_klimt_on && (flags & FWRITE) != 0) {
+		return EROFS;                   /* klimt: read only, the write path is not built for it */
+	}
 	if (!ufs_ready || (uint32_t)minor(dev) >= ufs_parts || (ufs_page->part[minor(dev)].flags & BLOCK_PART_UNIT)) {
 		return ENXIO;
 	}
@@ -1634,6 +1646,128 @@ SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_native_fallbacks, CTLFLAG_RD | CTLFLAG_L
 
 /* ---- bringing it up ---- */
 
+/*
+ * ufs_klimt=1 (klimt: no UEFI, no loader): the phone's xnusys partition through this kernel's own
+ * driver, on the controller the shim brought up. The shim names it in /chosen, "hakios,ufs-klimt",
+ * as six u64: the controller, the DMA window, the LUN, the LBA size, xnusys's first LBA and its
+ * blocks. The partition is served the way the loader's are (a synthetic loader page with one entry,
+ * so the devices and the bounds are the same code), read only; reads are fenced to its blocks in
+ * ufshc_read as well.
+ */
+static struct loader_block ufs_klimt_page;
+extern kern_return_t thread_terminate(thread_t thread);
+
+/* ufs_klimt=1's self-test, in a thread of its own: xnusys blocks 0 and 1, then up to 64 MB for the speed */
+static void
+ufs_klimt_selftest(__unused void *arg, __unused wait_result_t wr)
+{
+	uint8_t *blk = kalloc_data(8192, Z_WAITOK), *chunk = kalloc_data(1 << 20, Z_WAITOK);
+	char hex[65];
+	uint64_t t0, ns = 0, deadline, done = 0, off;
+	int error;
+
+	if (blk == NULL || chunk == NULL) {
+		printf("ufs: klimt: self-test: no memory\n");
+		thread_terminate(current_thread());
+		return;
+	}
+	for (uint32_t b = 0; b < 2; b++) {
+		error = ufs_read(0, (uint64_t)b * 4096, blk + b * 4096, 4096);
+		for (uint32_t i = 0; i < 32; i++) {
+			snprintf(hex + 2 * i, 3, "%02x", blk[b * 4096 + i]);
+		}
+		printf("ufs: klimt: xnusys block %u (error %d), bytes 0..31: %s\n", b, error, hex);
+	}
+	printf("ufs: klimt: xnusys block 0 at offset 32: %s\n",
+	    memcmp(blk + 32, "NXSB", 4) == 0 ? "NXSB (an APFS container superblock)" : "not NXSB");
+	clock_interval_to_deadline(30, NSEC_PER_SEC, &deadline);
+	t0 = mach_absolute_time();
+	for (off = 0; off + (1u << 20) <= ufs_klimt_bytes && done < (64u << 20) && mach_absolute_time() < deadline;
+	    off += 1u << 20) {
+		error = ufs_read(0, off, chunk, 1u << 20);
+		if (error != 0) {
+			printf("ufs: klimt: read at %llu failed (%d)\n", off, error);
+			break;
+		}
+		done += 1u << 20;
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+	printf("ufs: klimt: read %llu MB in %llu ms: %llu KB/s\n", done >> 20, ns / 1000000,
+	    ns != 0 ? (done / 1024) * NSEC_PER_SEC / ns : 0);
+	kfree_data(blk, 8192);
+	kfree_data(chunk, 1 << 20);
+	thread_terminate(current_thread());
+}
+
+static bool
+ufs_klimt_init(void)
+{
+	DTEntry chosen;
+	const void *value;
+	unsigned int size;
+	uint64_t v[6];                  /* controller, DMA window, LUN, LBA size, xnusys first LBA, blocks */
+
+	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
+	    SecureDTGetProperty(chosen, "hakios,ufs-klimt", &value, &size) != kSuccess || size != sizeof(v)) {
+		printf("ufs: klimt: /chosen has no hakios,ufs-klimt: xnusys is not offered\n");
+		return false;
+	}
+	memcpy(v, value, sizeof(v));
+	if (v[2] > 7 || v[3] != 4096 || v[5] == 0 || v[4] + v[5] < v[4]) {
+		printf("ufs: klimt: the shim's description of xnusys is not one this kernel knows (LUN %llu, block %llu, "
+		    "first %llu, blocks %llu)\n", v[2], v[3], v[4], v[5]);
+		return false;
+	}
+	if (!ufshc_klimt_start(v[0], v[1], (uint8_t)v[2], v[4], v[5])) {
+		printf("ufs: klimt: this kernel's own driver is not used; xnusys is not offered\n");
+		return false;
+	}
+
+	memset(&ufs_klimt_page, 0, sizeof(ufs_klimt_page));
+	ufs_klimt_page.magic = BLOCK_MAGIC;
+	ufs_klimt_page.version = BLOCK_VERSION;
+	ufs_klimt_page.size = sizeof(struct loader_block);
+	ufs_klimt_page.parts = 1;
+	strlcpy((char *)ufs_klimt_page.part[0].name, "xnusys", sizeof(ufs_klimt_page.part[0].name));
+	ufs_klimt_page.part[0].block_size = 4096;
+	ufs_klimt_page.part[0].blocks = v[5];
+	ufs_klimt_page.part[0].start_lba = v[4];
+	ufs_klimt_page.part[0].lun = (uint8_t)v[2];
+	ufs_page = &ufs_klimt_page;
+	ufs_parts = 1;
+	ufs_bsize[0] = 4096;
+	memset(ufs_lun, 0xff, sizeof(ufs_lun));
+	ufs_lun[0] = (uint8_t)v[2];
+	ufs_lun_offset[0] = v[4] * 4096ULL;
+	ufs_klimt_bytes = v[5] * 4096ULL;
+	ufs_klimt_on = true;            /* (ufs_native_on stays off: ufs_read sends every read here, not to the loader) */
+
+	ufs_bmajor = bdevsw_add(-1, &ufs_bdevsw);
+	ufs_cmajor = ufs_bmajor < 0 ? -1 : cdevsw_add_with_bdev(-1, &ufs_cdevsw, ufs_bmajor);
+	if (ufs_cmajor < 0) {
+		printf("ufs: klimt: no device numbers to be had\n");
+		ufs_klimt_on = false;
+		ufs_native_on = false;
+		ufs_page = NULL;
+		return false;
+	}
+	if (devfs_make_node(makedev(ufs_bmajor, 0), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "%s", "ufs_xnusys") == NULL) {
+		printf("ufs: klimt: no node for ufs_xnusys\n");
+	}
+	(void)devfs_make_node(makedev(ufs_cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "%s", "rufs_xnusys");
+	ufs_ready = true;
+	printf("ufs: klimt: /dev/ufs_xnusys and /dev/rufs_xnusys, read only: LUN %llu, blocks %llu..%llu of %llu KB, "
+	    "through this kernel's own driver\n", v[2], v[4], v[4] + v[5] - 1, v[5] * 4);
+	{
+		thread_t th;
+
+		if (kernel_thread_start(ufs_klimt_selftest, NULL, &th) == KERN_SUCCESS) {
+			thread_deallocate(th);
+		}
+	}
+	return true;
+}
+
 void
 hakios_ufs_init(void)
 {
@@ -1641,6 +1775,12 @@ hakios_ufs_init(void)
 	uint32_t check = 0, made = 0;
 	vm_offset_t base;
 
+	/* ufs_klimt=1: klimt, no loader -- the xnusys partition through this kernel's own driver (ufs_klimt_init) */
+	check = 0;
+	if (PE_parse_boot_argn("ufs_klimt", &check, sizeof(check)) && check == 1) {
+		(void)ufs_klimt_init();
+		return;
+	}
 	if (!PE_parse_boot_argn("ufs_shared_pa", &pa, sizeof(pa)) || pa == 0) {
 		return;                 /* the loader was not asked for ufs=2: there is nothing to read through */
 	}

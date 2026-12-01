@@ -106,6 +106,7 @@ extern void _secondary_entry(void);
 extern void _xnu_return_stub(void);
 extern int klimt_ufs_bringup(void);
 extern int klimt_ufs_check_ios_flag(void);
+extern uint64_t klimt_ufs_xnusys_lba, klimt_ufs_xnusys_blocks;
 extern int klimt_ufs_load_xnusys(uint64_t dst_pa, uint64_t max_bytes, uint64_t *out_bytes, uint64_t *out_lba);
 
 extern void ramoops_print_hex(const char *prefix, uint64_t val);
@@ -638,6 +639,14 @@ void klimt_boot_entry(uint64_t fdt_ptr, uint64_t load_pa) {
     dt_prop_u32(&w, "display-rotation", 0);
     dt_prop_str(&w, "psci-method", "smc");
     dt_prop_str(&w, "darwin-board", "klimt");
+    if (springboard_mode && klimt_ufs_xnusys_blocks != 0) {
+        // The kernel's own UFS driver (board/ufshc.c, ufs_klimt=1) reads xnusys through the controller the shim
+        // brought up: {controller PA, DMA window PA (1 MiB below 4 GiB, free in phone.dts reserved-memory, the
+        // shim's own buffers lie below it), LUN, LBA size, xnusys first LBA, xnusys blocks}, u64 each
+        uint64_t ufs_klimt[6] = { 0x16810000ULL, 0xA0100000ULL, 2ULL, 4096ULL,
+                                  klimt_ufs_xnusys_lba, klimt_ufs_xnusys_blocks };
+        dt_prop(&w, "hakios,ufs-klimt", ufs_klimt, sizeof(ufs_klimt));
+    }
     // The refresh control word's physical address (core1_refresh_loop): the image is at load_pa, _start is its first byte
     dt_prop_u64(&w, "hakios,refresh-ctl", load_pa + ((uint64_t)(uintptr_t)&refresh_ctl - (uint64_t)(uintptr_t)_start));
     dt_prop_str(&w, "firmware-version", "iBoot-8422.100.650");

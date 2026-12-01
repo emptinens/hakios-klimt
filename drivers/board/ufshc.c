@@ -165,6 +165,11 @@ static bool hc_lost;                            /* this kernel's list was not se
 static uint32_t hc_slot_buffer = SLOT_BUFFER_DEFAULT;
 static uint32_t hc_lun_mask = 1;                /* the logical units reads may go to: LUN 0 */
 static bool hc_usable;
+/* klimt (ufshc_klimt_start, ufs_klimt=1): no loader, so no UEFI list; reads only of LUN hc_fence_lun, only blocks
+ * [hc_fence_first, hc_fence_end) of it, checked for every request in ufshc_read */
+static bool hc_klimt;
+static uint8_t hc_fence_lun;
+static uint64_t hc_fence_first, hc_fence_end;
 static uint32_t hc_leave;                       /* ufs_native_leave=1 (a test): the list left in at the end, for the loader */
 static volatile bool hc_in, hc_closed, hc_dead;
 static uint32_t hc_is_in, hc_cnr_in;            /* IS and UTRLCNR when this kernel's list went in */
@@ -786,6 +791,13 @@ ufshc_read(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len)
 			if (blocks > per) {
 				blocks = per;
 			}
+			/* klimt: the fence. Nothing outside the partition's blocks on its LUN is asked for, whatever the caller */
+			if (hc_klimt && (lun != hc_fence_lun || first < hc_fence_first || first + blocks > hc_fence_end)) {
+				hc_give(s);
+				hc_refused++;
+				error = EACCES;
+				break;
+			}
 			if (first + blocks > 0xffffffffULL) {
 				hc_give(s);
 				error = EINVAL;
@@ -1338,6 +1350,154 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 }
 
 /*
+ * klimt (ufs_klimt=1): no UEFI, no loader. The shim has brought the controller up and left its own
+ * transfer list running; this kernel stops that list (nothing may be in flight), puts its own at
+ * window_pa (1 MiB, below 4 GiB, not managed memory: refused otherwise), proves it with a TEST UNIT
+ * READY in slot 0 as the probe does, and reads LUN lun from blocks [first, first + blocks) only.
+ * Layout in the window: the list at 0, command descriptors at KLIMT_UCD_OFF, slot buffers from
+ * KLIMT_DATA_OFF (slots 1..KLIMT_SLOTS-1, KLIMT_BUF each). Nothing is ever put back: there is no
+ * UEFI list to put back on klimt, and a reboot clears the controller.
+ */
+#define KLIMT_SLOTS         8u
+#define KLIMT_WINDOW        (1u << 20)
+#define KLIMT_UCD_OFF       0x1000u
+#define KLIMT_UCD_SIZE      0x480u                  /* UCD_PRDT + 16 PRD entries for a 128 KB buffer, rounded to 128 */
+#define KLIMT_DATA_OFF      0x10000u
+#define KLIMT_DATA_STRIDE   0x20000u
+#define KLIMT_BUF           (128u << 10)
+
+static volatile uint32_t klimt_take_back, klimt_list_in, klimt_cnr;
+static uint32_t klimt_switched_in, klimt_switched_out;
+
+bool
+ufshc_klimt_start(uint64_t hc_pa, uint64_t window_pa, uint8_t lun, uint64_t first, uint64_t blocks)
+{
+	vm_offset_t area;
+	uint32_t cap, hce, hcs, is, db, lo, hi;
+	uint64_t t;
+	boolean_t istate;
+	bool took = false;
+
+	if (hc_usable || hc_in || hc_klimt) {
+		return false;
+	}
+	if (hc_pa == 0 || (hc_pa & 0xfff) || (window_pa & (KLIMT_WINDOW - 1)) || blocks == 0) {
+		hc_say("ufs: klimt: not used: controller %llx, window %llx, blocks %llu\n", hc_pa, window_pa, blocks);
+		return false;
+	}
+	if (pmap_valid_address(window_pa) || pmap_valid_address(window_pa + KLIMT_WINDOW - 1)) {
+		hc_say("ufs: klimt: not used: the DMA window %llx is memory this kernel manages\n", window_pa);
+		return false;
+	}
+	hc_at = hc_pa;
+	hc = ml_io_map(UFSHC_PHYS, UFSHC_SIZE);
+	cap = hc_read(UFSHC_CAP);
+	hce = hc_read(UFSHC_HCE);
+	hcs = hc_read(UFSHC_HCS);
+	is = hc_read(UFSHC_IS);
+	db = hc_read(UFSHC_UTRLDBR);
+	lo = hc_read(UFSHC_UTRLBA);
+	hi = hc_read(UFSHC_UTRLBAU);
+	hc_say("ufs: klimt: controller at %llx: CAP %08x, HCE %08x, HCS %08x, IS %08x, doorbell %08x, list %08x:%08x\n",
+	    hc_pa, cap, hce, hcs, is, db, hi, lo);
+	if ((hce & 1) == 0 || (hcs & (HCS_DP | HCS_UTRLRDY)) != (HCS_DP | HCS_UTRLRDY) || (is & IS_FATAL) != 0 ||
+	    CAP_NUTRS(cap) < KLIMT_SLOTS || (cap & CAP_64AS) == 0 || db != 0) {
+		hc_say("ufs: klimt: not used: the controller is not one this kernel can take over (see above)\n");
+		return false;
+	}
+
+	/* no UEFI here: the loader's hooks point at places nothing writes (take_back 0: nothing takes it back) */
+	hc_loader.take_back = &klimt_take_back;
+	hc_loader.list_in = &klimt_list_in;
+	hc_loader.switched_in = &klimt_switched_in;
+	hc_loader.switched_out = &klimt_switched_out;
+	hc_loader.cnr_at_switch = &klimt_cnr;
+	hc_loader.uefi_lo = lo;
+	hc_loader.uefi_hi = hi;
+
+	area = ml_io_map_unmappable((vm_offset_t)window_pa, KLIMT_WINDOW, VM_WIMG_WCOMB);
+	hc_list_lo = (uint32_t)window_pa;
+	hc_list_hi = (uint32_t)(window_pa >> 32);
+	hc_slot_buffer = KLIMT_BUF;
+	for (uint32_t i = 0; i < KLIMT_SLOTS; i++) {
+		struct hc_slot *s = &hc_slots[i];
+
+		s->number = i;
+		s->utrd = (volatile uint32_t *)(area + 32 * i);
+		s->ucd = (volatile uint32_t *)(area + KLIMT_UCD_OFF + i * KLIMT_UCD_SIZE);
+		s->ucd_pa = window_pa + KLIMT_UCD_OFF + i * KLIMT_UCD_SIZE;
+		if (i != SLOT_PROOF) {
+			uint64_t off = KLIMT_DATA_OFF + (uint64_t)(i - 1) * KLIMT_DATA_STRIDE;
+
+			s->data = (uint8_t *)(area + off);
+			s->data_pa = window_pa + off;
+		}
+	}
+
+	/* stop UEFI's (the shim's) list and put this one in, as ufshc_switch_in does, with the doorbell clear */
+	lck_mtx_lock(&hc_lock);
+	istate = ml_set_interrupts_enabled(FALSE);
+	hc_write(UFSHC_UTRLRSR, 0);
+	for (t = mach_absolute_time(); (hc_read(UFSHC_UTRLRSR) & 1) && hc_us_since(t) < 5000;) {
+		__builtin_arm_yield();
+	}
+	if ((hc_read(UFSHC_UTRLRSR) & 1) != 0) {
+		hc_write(UFSHC_UTRLRSR, 1);             /* the shim's list would not stop: it runs as it did */
+	} else if (hc_read(UFSHC_UTRLDBR) == 0) {
+		hc_write(UFSHC_UTRLBA, hc_list_lo);
+		hc_write(UFSHC_UTRLBAU, hc_list_hi);
+		hc_write(UFSHC_UTRLRSR, 1);
+		took = hc_read(UFSHC_UTRLBA) == hc_list_lo && hc_read(UFSHC_UTRLBAU) == hc_list_hi &&
+		    (hc_read(UFSHC_UTRLRSR) & 1) != 0;
+	}
+	if (took) {
+		hc_in = true;
+		hc_proven = false;
+		hc_is_in = is;
+		hc_cnr_in = hc_read(UFSHC_UTRLCNR);
+		klimt_cnr = hc_cnr_in;
+		klimt_list_in = 1;
+		klimt_switched_in++;
+		hc_switch_in_count++;
+	}
+	ml_set_interrupts_enabled(istate);
+	lck_mtx_unlock(&hc_lock);
+	if (!took) {
+		hc_say("ufs: klimt: not used: the controller would not take this kernel's list (UTRLBA %08x:%08x)\n",
+		    hc_list_hi, hc_list_lo);
+		return false;
+	}
+
+	/* the reads' LUN, then the proof: TEST UNIT READY on it from slot 0, through this list */
+	ufshc_set_luns(1u << lun);
+	hc_fence_lun = lun;
+	hc_fence_first = first;
+	hc_fence_end = first + blocks;
+	{
+		thread_t th;
+
+		if (kernel_thread_start(hc_poller, NULL, &th) != KERN_SUCCESS) {
+			hc_say("ufs: klimt: not used: no poller thread\n");
+			hc_off();
+			return false;
+		}
+		thread_deallocate(th);
+	}
+	if (hc_prove() != 0) {
+		hc_say("ufs: klimt: not used: the proof failed; the controller is left as it is\n");
+		hc_off();
+		return false;
+	}
+	hc_nslots = KLIMT_SLOTS - 1;
+	hc_free = ((1u << KLIMT_SLOTS) - 1) & ~1u;     /* slots 1..7 carry reads */
+	hc_klimt = true;
+	hc_usable = true;
+	hc_say("ufs: klimt: usable: LUN %u, blocks %llu..%llu only, %u slots of %u KB at %llx (the controller's list is this kernel's)\n",
+	    lun, first, first + blocks - 1, KLIMT_SLOTS - 1, KLIMT_BUF >> 10, window_pa);
+	return true;
+}
+
+/*
  * Before the kernel gives the phone back to the loader (loader_return, the other processors
  * already stopped): nothing more is sent, what is in flight is waited for, UEFI's list put back.
  * No locks (a stopped processor may hold one).
@@ -1346,6 +1506,10 @@ void
 hakios_ufs_quiesce(void)
 {
 	struct hc_put_back_result r;
+
+	if (hc_klimt) {
+		return;                 /* klimt: no loader to put UEFI's list back for; nothing is sent from here */
+	}
 
 	if (hc_kept_count != 0) {
 		hc_say_late("ufs: native: what happened in this run, again:\n");

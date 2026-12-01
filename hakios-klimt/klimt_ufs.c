@@ -15,6 +15,8 @@
 #define UFS_MAX_PRDS    16U            // 16 * 256 KiB = 4 MiB per READ(10)
 #define UFS_BOUNCE_BLKS 64U            // 256 KiB bounce limit if CAP.64AS == 0
 #define UFS_TARGET_LUN  2U
+// xnusys extent on LUN 2 (4 KiB LBAs), set by klimt_ufs_load_xnusys; klimt_display.c publishes it in /chosen
+uint64_t klimt_ufs_xnusys_lba, klimt_ufs_xnusys_blocks;
 
 extern void ramoops_write(const char *msg);
 extern void ramoops_print_hex(const char *prefix, uint64_t val);
@@ -590,5 +592,8 @@ int klimt_ufs_load_xnusys(uint64_t dst_pa, uint64_t max_bytes, uint64_t *out_byt
     ramoops_write(use_bounce ? "[UFS] xnusys read mode: bounce\n" : "[UFS] xnusys read mode: direct\n");
     if (!ufs_read4k(UFS_TARGET_LUN, xnusys_lba, (uint32_t)bcount, dst_pa, use_bounce)) return -10;
     *out_bytes = total_bytes;
+    // The extent the kernel's own UFS driver reads through (klimt_display.c puts it in /chosen, "hakios,ufs-klimt")
+    klimt_ufs_xnusys_lba = xnusys_lba;
+    klimt_ufs_xnusys_blocks = bcount;
     return 0;
 }
