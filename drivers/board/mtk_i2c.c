@@ -12,8 +12,9 @@
  * Register offsets: the mt_i2c_regs_v2 table of the stock i2c-mt65xx.ko (vendor_boot ramdisk, used by
  * the mt6991 compatible) read as u16 entries, with the driver's own loads (ldrh [x, #2*index]) matching:
  * DATA 0x00, SLAVE_ADDR 0x04, INTR_STAT 0x0c, CONTROL 0x10, TRANSFER_LEN 0x14, TRANSAC_LEN 0x18,
- * TIMING 0x20, START 0x24, FIFO_STAT 0x30, FIFO_ADDR_CLR 0x38, SOFTRESET 0x50. The bit meanings are from
- * Linux's i2c-mt65xx.c, not checked. A bad offset shows as a timeout or a NACK, never as a write.
+ * TIMING 0x20, START 0x24, FIFO_STAT 0x30, SOFTRESET 0x50. The table's other entries (0x38 among them) are
+ * not confirmed as FIFO_ADDR_CLR: writing 1 to 0x38 on the phone made every later transfer time out, so 0x38
+ * is not touched. The bit meanings are from Linux's i2c-mt65xx.c, not checked.
  *
  * Each read is two transfers with a STOP between them (write the register, then read the bytes), not
  * one with a repeated start: the SBS gauges take either. Every wait is bounded by MTK_I2C_TIMEOUT_US.
@@ -42,7 +43,6 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 #define MTK_I2C_TRANSAC_LEN     0x18U           /* messages in the transaction: 1 */
 #define MTK_I2C_START           0x24U           /* 1 starts the transfer */
 #define MTK_I2C_FIFO_STAT       0x30U
-#define MTK_I2C_FIFO_ADDR_CLR   0x38U           /* written 1 empties the FIFO (v2 table, index 14) */
 #define MTK_I2C_INTR_DONE       (1U << 0)       /* transfer complete (Linux's I2C_TRANSAC_COMP) */
 #define MTK_I2C_INTR_ACKERR     (1U << 1)       /* no ACK from the slave (Linux's I2C_ACKERR) */
 #define MTK_I2C_INTR_ALL        0x1fU
@@ -83,9 +83,6 @@ mtk_i2c_transfer(uint8_t addr7, int reading, const uint8_t *out, uint8_t *in, ui
 {
 	int err;
 
-	/* clear what the last transfer (LK's, at first) left: its done bit and the bytes in the FIFO */
-	wr(I2C_REG(MTK_I2C_INTR_STAT), MTK_I2C_INTR_ALL);
-	wr(I2C_REG(MTK_I2C_FIFO_ADDR_CLR), 1);
 	wr(I2C_REG(MTK_I2C_TRANSFER_LEN), count);
 	wr(I2C_REG(MTK_I2C_TRANSAC_LEN), 1);
 	wr(I2C_REG(MTK_I2C_SLAVE_ADDR), ((uint32_t)addr7 << 1) | (reading ? 1U : 0U));
@@ -122,6 +119,11 @@ hakios_mtk_i2c_read_reg(uint8_t addr7, uint8_t reg, uint8_t *buf, unsigned len)
 	err = mtk_i2c_transfer(addr7, 0, &reg, NULL, 1U);
 	if (err == 0) {
 		err = mtk_i2c_transfer(addr7, 1, NULL, buf, len);
+	}
+	if (err != 0) {
+		hakios_say("i2c: read of %#x reg %#x failed (errno %d): intr %#x fifo %#x control %#x transfer %#x transac %#x\n",
+		    addr7, reg, err, rd(I2C_REG(MTK_I2C_INTR_STAT)), rd(I2C_REG(MTK_I2C_FIFO_STAT)),
+		    rd(I2C_REG(MTK_I2C_CONTROL)), rd(I2C_REG(MTK_I2C_TRANSFER_LEN)), rd(I2C_REG(MTK_I2C_TRANSAC_LEN)));
 	}
 	return err;
 }
