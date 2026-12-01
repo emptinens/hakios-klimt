@@ -2262,13 +2262,31 @@ static unsigned mali_fault_probes;      /* fault dumps, at most 4 per boot */
  * kernel half, each chunk's first 8 bytes pointing at the chunk made before it (its VA | size >> 12), as
  * panthor_alloc_heap_chunk prepends: the last made is the head the firmware gets. Later chunks come from
  * hakios_mali_poll (TILER_OOM), up to max_chunks and 128 MB in all, each the new head.
+/*
+ * The tiler heap's GPU mapping: write-back cacheable (0x65b) by default; boot-arg mali_heap_uncached=1 maps it
+ * non-cacheable (0x457, as the kernel's shared pages), to test whether the late DATA_INVALID faults inside the heap
+ * come from the GPU's caches between the tiler and the fragment passes.
+ */
+static uint64_t
+mali_heap_leaf(void)
+{
+	static int uncached = -1;
+	if (uncached < 0) {
+		uint32_t v = 0;
+		(void)PE_parse_boot_argn("mali_heap_uncached", &v, sizeof(v));
+		uncached = v != 0;
+		hakios_say("mali: tiler heap mapped %s\n", uncached ? "non-cacheable (mali_heap_uncached=1)" : "cacheable");
+	}
+	return (uncached ? 0x457ULL : 0x65bULL) | (1ULL << 54);
+}
+
  * (A forward chain, tried in mesa51, faulted on the last chunk at the first frames.)
  */
 int
 hakios_mali_heap_create(uint32_t chunk_size, uint32_t chunks, uint32_t max_chunks, uint64_t *ctx_va,
     uint64_t *first_chunk_va)
 {
-	const uint64_t leaf_rw = 0x65bULL | (1ULL << 54);
+	const uint64_t leaf_rw = mali_heap_leaf();
 	uint32_t cap = max_chunks < MALI_HEAP_CHUNKS_MAX ? max_chunks : MALI_HEAP_CHUNKS_MAX;
 	/* chunk size in [128k, 8M] (panthor's UAPI); the header keeps size >> 12 in 12 bits */
 	if (!mali_api.vm_live || mali_api.heap_live || chunks == 0 || chunks > cap ||
@@ -2349,7 +2367,7 @@ mali_heap_grow(int *idx_out)
 	const uint32_t i = mali_api.heap_nchunks;
 	const uint32_t size = mali_api.heap_chunk_size;
 	const uint64_t va = MALI_KVA_HEAP_CHUNKS + (uint64_t)i * size;
-	const uint64_t leaf_rw = 0x65bULL | (1ULL << 54);
+	const uint64_t leaf_rw = mali_heap_leaf();
 	void *c = mali_kmem_alloc(size);
 	if (c == NULL) {
 		return 0;
