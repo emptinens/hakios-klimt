@@ -5,6 +5,8 @@
  *
  *   touchscreen=-1    a look: reads GPIO mode/dir/din for touch pins, writes nothing
  *   touchscreen=1     resets/probes Goodix GT9916 and posts touches to hakios_touch_post()
+ *   touch_spi=1       with touchscreen=1: the chip is read over the hardware SPI6 controller
+ *                     (see the SPI section) instead of the bit-bang; falls back to the bit-bang on errors
  */
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -224,6 +226,236 @@ bitbang_transfer(const uint8_t *tx, uint8_t *rx, uint32_t length)
 	return true;
 }
 
+/*
+ * Hardware SPI (boot-arg touch_spi=1): the SPI6 controller (0x161d0000) in polled PIO mode, in place of the bit-bang.
+ * Register offsets are the stock spi-mt65xx driver's (its spi_dump_reg and transfer code). Bit fields marked "stock" were
+ * read from that driver's code; the SCK divider fields and the source clock rate are NOT confirmed on this phone.
+ * The controller has no interrupt on this chip (fifo_no_irq_support), so every wait is a poll with a deadline.
+ */
+#define MTK_SPI_PHYS            0x161d0000ULL
+#define MTK_SPI_SIZE            0x100ULL
+#define MTK_SPI_PERI_PHYS       0x16640000ULL	/* pericfg_ao: read for the log only, never written here */
+#define MTK_SPI_PERI_SIZE       0x10ULL
+
+#define SPI_CFG0                0x00U		/* SCK_HIGH bits 0..7, SCK_LOW bits 8..15: (source cycles - 1) each */
+#define SPI_CFG1                0x04U		/* stock: bits 0..7 CS idle, 8..15 packet loop - 1, 16.. packet length - 1 */
+#define SPI_TX_DATA             0x10U		/* 32-bit word, byte k in bits 8k..8k+7 */
+#define SPI_RX_DATA             0x14U
+#define SPI_CMD                 0x18U
+#define SPI_STATUS0             0x1cU
+#define SPI_STATUS1             0x20U
+#define SPI_PAD_SEL             0x24U
+
+#define SPI_CFG0_SCK_LOW_SHIFT  8U
+#define SPI_CFG1_LOOP_SHIFT     8U
+#define SPI_CFG1_LEN_SHIFT      16U
+#define SPI_CMD_ACT             (1U << 0)	/* start the transfer */
+#define SPI_CMD_RESUME          (1U << 1)	/* continue a paused transfer */
+#define SPI_STAT_DONE           (1U << 0)	/* stock mtk_spi_interrupt: bit 0 is read first, set = transfer finished */
+#define SPI_STAT_PAUSE          (1U << 1)	/* stock: bit 1 set = paused (TX FIFO empty): refill and RESUME */
+#define SPI_FIFO_BYTES          32U
+#define SPI_PACKET_MAX          1024U		/* assumed width of the packet length field: longer frames use packet loops */
+#define SPI_LOOP_MAX            256U		/* assumed width of the packet loop field */
+#define SPI_TARGET_HZ           10000000U
+#define SPI_SRC_HZ              104000000U	/* ASSUMED source clock rate (sel-clk, dts clocks 0x31/0x1d): verify */
+#define SPI_XFER_US             5000ULL		/* a 1412-byte frame is about 1.2 ms at 10 MHz */
+#define SPI_FAIL_LIMIT          10U
+
+static vm_offset_t spi_base;
+static bool spi_active;
+static unsigned spi_fail_streak;
+static uint64_t spi_us_sum;			/* the transfer time since the last thp stat line */
+
+static void
+spi_log_regs(const char *when)
+{
+	for (uint32_t off = 0; off < 0x70U; off += 0x10U) {
+		hakios_say("goodix-spi: regs %s +%#04x: %#010x %#010x %#010x %#010x\n", when, off,
+		    rd(spi_base + off), rd(spi_base + off + 4U), rd(spi_base + off + 8U), rd(spi_base + off + 12U));
+	}
+}
+
+/* All-zero or all-one registers are a gated clock or a dead block: the bit-bang stays */
+static bool
+spi_regs_dead(void)
+{
+	uint32_t cfg0 = rd(spi_base + SPI_CFG0), cfg1 = rd(spi_base + SPI_CFG1);
+	uint32_t cmd = rd(spi_base + SPI_CMD), st0 = rd(spi_base + SPI_STATUS0), st1 = rd(spi_base + SPI_STATUS1);
+
+	return (cfg0 == 0 && cfg1 == 0 && cmd == 0 && st0 == 0 && st1 == 0) ||
+	    (cfg0 == 0xffffffffU && cfg1 == 0xffffffffU && cmd == 0xffffffffU && st0 == 0xffffffffU && st1 == 0xffffffffU);
+}
+
+static bool
+spi_enable(void)
+{
+	const uint32_t half = SPI_SRC_HZ / (2U * SPI_TARGET_HZ);	/* source cycles per half period: 5 */
+	vm_offset_t peri;
+	uint32_t cfg0;
+
+	spi_base = ml_io_map(MTK_SPI_PHYS, MTK_SPI_SIZE);
+	if (spi_base == 0) {
+		hakios_say("goodix-spi: failed to map spi6, bit-bang\n");
+		return false;
+	}
+	peri = ml_io_map(MTK_SPI_PERI_PHYS, MTK_SPI_PERI_SIZE);
+	if (peri != 0) {
+		hakios_say("goodix-spi: pericfg_ao %#010x %#010x %#010x %#010x\n",
+		    rd(peri), rd(peri + 4U), rd(peri + 8U), rd(peri + 12U));
+	}
+	spi_log_regs("probe");
+	if (spi_regs_dead()) {
+		hakios_say("goodix-spi: registers dead (no clock?), bit-bang\n");
+		return false;
+	}
+	/* The clock gate is not set here: the LK state is used (the probe log shows it). */
+	cfg0 = rd(spi_base + SPI_CFG0);
+	cfg0 &= ~0xffffU;
+	cfg0 |= ((half - 1U) << 0) | ((half - 1U) << SPI_CFG0_SCK_LOW_SHIFT);
+	wr(spi_base + SPI_CFG0, cfg0);
+	wr(spi_base + SPI_PAD_SEL, 1U);		/* mediatek,pad-select = 1 in the dts */
+	mtk_gpio_mode(PIN_CLK, 2);
+	mtk_gpio_mode(PIN_CS, 2);
+	mtk_gpio_mode(PIN_MOSI, 2);
+	mtk_gpio_mode(PIN_MISO, 2);
+	spi_fail_streak = 0;
+	spi_active = true;
+	spi_log_regs("enabled");
+	hakios_say("goodix-spi: enabled, SCK %u kHz (source %u MHz assumed), pins %u..%u mode 2\n",
+	    SPI_TARGET_HZ / 1000U, SPI_SRC_HZ / 1000000U, PIN_CLK, PIN_MISO);
+	return true;
+}
+
+/* Back to the bit-bang: the four pins to GPIO mode 0 first (the bit-bang may swap MOSI and MISO), then its directions */
+static void
+spi_fallback(const char *why)
+{
+	if (!spi_active) {
+		return;
+	}
+	spi_active = false;
+	mtk_gpio_mode(PIN_CLK, 0);
+	mtk_gpio_mode(PIN_CS, 0);
+	mtk_gpio_mode(PIN_MOSI, 0);
+	mtk_gpio_mode(PIN_MISO, 0);
+	bitbang_init();
+	hakios_say("goodix-spi: fallback (%s)\n", why);
+}
+
+/* A transfer that failed, or a frame that failed its checksum (good = false): SPI_FAIL_LIMIT in a row fall back */
+static void
+spi_note(bool good)
+{
+	if (!spi_active) {
+		return;
+	}
+	if (good) {
+		spi_fail_streak = 0;
+		return;
+	}
+	if (++spi_fail_streak >= SPI_FAIL_LIMIT) {
+		spi_fallback("10 failures in a row");
+	}
+}
+
+/* Packet loops for a transfer of length bytes: the packet length is length / loop, both within the assumed fields */
+static uint32_t
+spi_loops(uint32_t length)
+{
+	uint32_t loop = (length + SPI_PACKET_MAX - 1U) / SPI_PACKET_MAX;
+
+	while (loop <= SPI_LOOP_MAX && length % loop != 0) {
+		loop++;
+	}
+	return loop <= SPI_LOOP_MAX ? loop : 0;
+}
+
+/* Queue up to one FIFO of the next bytes (zeros when tx is NULL); only called when the TX FIFO is empty */
+static void
+spi_push(const uint8_t *tx, uint32_t length, uint32_t *pushed)
+{
+	uint32_t end = length - *pushed > SPI_FIFO_BYTES ? *pushed + SPI_FIFO_BYTES : length;
+
+	while (*pushed < end) {
+		uint32_t word = 0;
+
+		for (uint32_t k = 0; k < 4U && *pushed < end; k++, (*pushed)++) {
+			word |= (uint32_t)(tx ? tx[*pushed] : 0U) << (8U * k);
+		}
+		wr(spi_base + SPI_TX_DATA, word);
+	}
+}
+
+/* Take the received bytes up to pushed (the bytes clocked out), into rx when it is not NULL */
+static void
+spi_pop(uint8_t *rx, uint32_t *popped, uint32_t pushed)
+{
+	while (*popped < pushed) {
+		uint32_t word = rd(spi_base + SPI_RX_DATA);
+
+		for (uint32_t k = 0; k < 4U && *popped < pushed; k++, (*popped)++) {
+			if (rx) {
+				rx[*popped] = (uint8_t)(word >> (8U * k));
+			}
+		}
+	}
+}
+
+/* One chip-select assertion of length bytes over the hardware, in polled PIO with the pause/resume of the FIFO */
+static bool
+spi_xfer(const uint8_t *tx, uint8_t *rx, uint32_t length)
+{
+	const uint64_t began = now_us();
+	const uint64_t deadline = began + SPI_XFER_US;
+	const uint32_t loop = length != 0 ? spi_loops(length) : 0;
+	uint32_t pushed = 0, popped = 0;
+	bool done = false;
+
+	if (length == 0 || loop == 0) {
+		return false;
+	}
+	wr(spi_base + SPI_CFG1, (rd(spi_base + SPI_CFG1) & 0xffU) | ((length / loop - 1U) << SPI_CFG1_LEN_SHIFT) |
+	    ((loop - 1U) << SPI_CFG1_LOOP_SHIFT));
+	spi_push(tx, length, &pushed);
+	wr(spi_base + SPI_CMD, rd(spi_base + SPI_CMD) | SPI_CMD_ACT);
+	while (!done) {
+		uint32_t st = rd(spi_base + SPI_STATUS0);
+
+		if (st & SPI_STAT_DONE) {
+			done = true;
+		} else if (now_us() > deadline) {
+			break;
+		} else if (st & SPI_STAT_PAUSE) {
+			spi_pop(rx, &popped, pushed);
+			spi_push(tx, length, &pushed);
+			wr(spi_base + SPI_CMD, rd(spi_base + SPI_CMD) | SPI_CMD_RESUME);
+		}
+	}
+	spi_pop(rx, &popped, pushed);
+	wr(spi_base + SPI_CMD, rd(spi_base + SPI_CMD) & ~SPI_CMD_ACT);
+	if (!done || pushed != length || popped != length) {
+		return false;
+	}
+	spi_us_sum += now_us() - began;
+	return true;
+}
+
+/* The transfer in use: the hardware when it is on, else the bit-bang */
+static bool
+touch_xfer(const uint8_t *tx, uint8_t *rx, uint32_t length)
+{
+	bool ok;
+
+	if (!spi_active) {
+		return bitbang_transfer(tx, rx, length);
+	}
+	ok = spi_xfer(tx, rx, length);
+	if (!ok) {
+		spi_note(false);
+	}
+	return ok;
+}
+
 static uint8_t spi_tx[8 + GOODIX_MAX_READ];
 static uint8_t spi_rx[8 + GOODIX_MAX_READ];
 
@@ -242,7 +474,7 @@ goodix_read(uint32_t address, uint8_t *data, uint32_t length)
 	spi_tx[6] = 0xff;
 	spi_tx[7] = 0xff;
 	memset(spi_tx + 8, 0, length);
-	if (!bitbang_transfer(spi_tx, spi_rx, 8 + length)) {
+	if (!touch_xfer(spi_tx, spi_rx, 8 + length)) {
 		return false;
 	}
 	memcpy(data, spi_rx + 8, length);
@@ -261,7 +493,7 @@ goodix_write(uint32_t address, const uint8_t *data, uint32_t length)
 	spi_tx[3] = (uint8_t)(address >> 8);
 	spi_tx[4] = (uint8_t)address;
 	memcpy(spi_tx + 5, data, length);
-	return bitbang_transfer(spi_tx, NULL, 5 + length);
+	return touch_xfer(spi_tx, NULL, 5 + length);
 }
 
 static bool
@@ -597,8 +829,10 @@ thp_read_matrix(int16_t out[THP_NODES])
 	}
 	goodix_write(frame_address, &zero, 1);
 	if (!checksum_ok(frame_buf, frame_seg0)) {
+		spi_note(false);
 		return false;
 	}
+	spi_note(true);
 	for (uint32_t n = 0; n < THP_NODES; n++) {
 		uint32_t i = matrix_offset + n * 2U;
 		out[n] = (int16_t)(frame_buf[i] | ((uint16_t)frame_buf[i + 1] << 8));
@@ -723,12 +957,14 @@ thp_stat_tick(uint64_t now)
 	thp_st.lines++;
 	uint32_t n = thp_time.polls != 0 ? thp_time.polls : 1U;
 	hakios_say("goodix-mtk: thp stat frames=%u fail=%u hot=%u best_d=%d r=%u c=%u cur=%d base=%d curmin=%d curmax=%d down=%d "
-	    "poll_us=%u req_us=%u read_us=%u\n",
+	    "poll_us=%u req_us=%u read_us=%u spi_us=%u\n",
 	    thp_st.frames, thp_st.fails, thp_st.hot, thp_st.best_d, thp_st.r, thp_st.c,
 	    thp_st.cur, thp_st.base, thp_st.curmin, thp_st.curmax, contact[0].down ? 1 : 0,
-	    (uint32_t)(thp_time.poll / n), (uint32_t)(thp_time.req / n), (uint32_t)(thp_time.read / n));
+	    (uint32_t)(thp_time.poll / n), (uint32_t)(thp_time.req / n), (uint32_t)(thp_time.read / n),
+	    (uint32_t)(spi_us_sum / n));
 	thp_time.poll = thp_time.req = thp_time.read = 0;
 	thp_time.polls = 0;
+	spi_us_sum = 0;
 }
 
 /* One touch poll, timed (the averages go to the stat line) */
@@ -947,12 +1183,22 @@ goodix_mtk_thread(__unused void *parameter, __unused wait_result_t result)
 	mtk_gpio_set(PIN_RST, true);
 	sleep_ms(150);
 
+	{
+		int32_t spi_on = 0;
+
+		if (PE_parse_boot_argn("touch_spi", &spi_on, sizeof(spi_on)) && spi_on == 1) {
+			(void)spi_enable();
+		}
+	}
+
 	for (int attempt = 0; attempt < 2 && !ok; attempt++) {
 		uint8_t spi_mode = 1;
 		uint8_t read_back = 0;
 		pin_out_data = (attempt == 0) ? PIN_MOSI : PIN_MISO;
 		pin_in_data = (attempt == 0) ? PIN_MISO : PIN_MOSI;
-		bitbang_init();
+		if (!spi_active) {
+			bitbang_init();
+		}
 		/* BerlinD / GT9916 requires selecting SPI mode via 0xC900 <- 0x01 */
 		goodix_write(GOODIX_REG_SPI_MODE, &spi_mode, 1);
 		goodix_read(GOODIX_REG_SPI_MODE, &read_back, 1);
@@ -962,6 +1208,9 @@ goodix_mtk_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 		hakios_say("goodix-mtk: attempt %d 0xC900=%#x\n", attempt, read_back);
 		ok = probe_chip();
+		if (!ok && spi_active) {
+			spi_fallback("probe failed");
+		}
 	}
 
 	if (!ok) {
