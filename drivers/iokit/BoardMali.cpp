@@ -1152,11 +1152,22 @@ HakiosMaliUserClient::groupSubmit(struct drm_panthor_group_submit * r)
 		if (ret != kIOReturnSuccess) {
 			return ret;
 		}
-		/* the ring has 256 windows: no more than 200 jobs in flight (bounded: 2 s, then the job is let go on) */
-		for (uint32_t n = 0; n < 4000 && fGroup && !hakios_mali_seq_done(qs[i].queue_index, seq - 200); n++) {
+		/*
+		 * At most `depth` jobs in flight (boot-arg mali_depth, default 4, 1..200; the ring has 256 windows). The late
+		 * DATA_INVALID faults inside the tiler heap came with 12..37 jobs queued: this finds the depth they need.
+		 * Bounded: 2 s, then the job is let go on.
+		 */
+		static uint32_t depth;
+		if (depth == 0) {
+			uint32_t want = 4;
+			(void) PE_parse_boot_argn("mali_depth", &want, sizeof(want));
+			depth = want < 1 ? 1 : (want > 200 ? 200 : want);
+			IOLog("HakiosMali: at most %u jobs in flight (mali_depth)\n", depth);
+		}
+		for (uint32_t n = 0; n < 20000 && fGroup && !hakios_mali_seq_done(qs[i].queue_index, seq - depth); n++) {
 			hakios_mali_poll();
 			IOLockUnlock(gMaliLock);
-			hakios_mali_irq_sleep(500);
+			hakios_mali_irq_sleep(100);
 			IOLockLock(gMaliLock);
 			if (!fOwner) {
 				return kIOReturnNotOpen;
