@@ -460,6 +460,131 @@ battery_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 }
 
+/*
+ * klimt, boot-arg battery_klimt=1 (default 0): the battery read by the kernel itself, instead of the loader's cache.
+ * The fuel gauge (bq28z610 at 0x55, on the MT6991's I2C: mtk_i2c.c) gives the charge, voltage, current and
+ * temperature, and the MT6379 (mt6379_chg.c) the plug and the charger's state. Every 10 s. Only the first 30
+ * lines are logged. The registers are the standard ones of TI's gauges (SBS), from memory and not checked
+ * against the stock module's table: 0x06 temperature (0.1 K), 0x08 voltage (mV), 0x0c current (mA, signed,
+ * positive while the battery takes charge), 0x2c relative state of charge (%). Run with battmgr=0: the audio
+ * DSP's battery manager must not report too.
+ */
+#define KLIMT_GAUGE_ADDR        0x55U
+#define KLIMT_GAUGE_TEMP        0x06U
+#define KLIMT_GAUGE_VOLT        0x08U
+#define KLIMT_GAUGE_CURRENT     0x0cU
+#define KLIMT_GAUGE_RSOC        0x2cU
+#define KLIMT_PERIOD_MS         10000U
+#define KLIMT_LINES             30U
+#define KLIMT_CHARGE_FAST       4U              /* the charger's IC_STAT for fast charging (mt6379_chg.c) */
+
+extern int hakios_mtk_i2c_read_reg(uint8_t addr7, uint8_t reg, uint8_t *buf, unsigned len);
+extern int hakios_mt6379_status(uint8_t *ic_stat, int *plug);
+
+/* one 16-bit little-endian word of the gauge's register reg; 0, or the errno of the read */
+static int
+klimt_gauge_word(uint8_t reg, uint16_t *out)
+{
+	uint8_t b[2];
+	int err = hakios_mtk_i2c_read_reg(KLIMT_GAUGE_ADDR, reg, b, 2U);
+
+	if (err == 0) {
+		*out = (uint16_t)(b[0] | (b[1] << 8));
+	}
+	return err;
+}
+
+static void
+klimt_battery_tick(unsigned *lines)
+{
+	struct loader_battery s;
+	uint16_t rsoc = 0, mv = 0, temp = 0, cur = 0;
+	uint8_t ic_stat = 0;
+	int plug = 0, err, tenths_c, charging;
+
+	memset(&s, 0, sizeof(s));
+	err = klimt_gauge_word(KLIMT_GAUGE_RSOC, &rsoc);
+	if (err == 0) err = klimt_gauge_word(KLIMT_GAUGE_VOLT, &mv);
+	if (err == 0) err = klimt_gauge_word(KLIMT_GAUGE_CURRENT, &cur);
+	if (err == 0) err = klimt_gauge_word(KLIMT_GAUGE_TEMP, &temp);
+	if (err != 0) {
+		if (*lines < KLIMT_LINES) {
+			(*lines)++;
+			printf("battery: gauge %#x not read (errno %d): nothing reported this time\n", KLIMT_GAUGE_ADDR, err);
+		}
+		return;
+	}
+	if (hakios_mt6379_status(&ic_stat, &plug) != 0) {
+		plug = 0;
+		ic_stat = 0;
+	}
+	/* (temperature: tenths of a kelvin to whole degrees C; the loader's current is the other way round from the gauge's) */
+	tenths_c = (int)temp - 2731;
+	charging = ic_stat == KLIMT_CHARGE_FAST;
+	s.magic = LOADER_BATTERY_MAGIC;
+	s.version = LOADER_BATTERY_VERSION;
+	s.size = sizeof(s);
+	s.flags = LOADER_BATTERY_VALID | LOADER_BATTERY_PRESENT | LOADER_BATTERY_VOLTAGE_VALID |
+	    (plug ? LOADER_BATTERY_CHARGER_PRESENT : 0) | (charging ? LOADER_BATTERY_CHARGING : 0);
+	s.soc_percent = rsoc > 100 ? 100 : (int32_t)rsoc;
+	s.voltage_mv = (int32_t)mv;
+	s.current_ma = -(int32_t)(int16_t)cur;
+	s.temperature_c = battery_plausible_c(tenths_c / 10);
+	s.charger_action = ic_stat;
+
+	lck_mtx_lock(&battery_report_lock);
+	battery_soc_percent = s.soc_percent;
+	battery_voltage_mv = s.voltage_mv;
+	battery_current_ma = s.current_ma;
+	battery_temperature_c = s.temperature_c;
+	battery_present = 1;
+	battery_charger_present = plug;
+	battery_charging = charging;
+	battery_soc_estimated = 0;
+	battery_charger_action = ic_stat;
+	battery_updates++;
+	lck_mtx_unlock(&battery_report_lock);
+	battery_tell_ios(&s);
+
+	if (*lines < KLIMT_LINES) {
+		(*lines)++;
+		printf("battery: soc=%d%% mv=%d ma=%d temp=%d.%dC plug=%d chg_stat=%#x\n", s.soc_percent, s.voltage_mv,
+		    (int)(int16_t)cur, tenths_c / 10, (tenths_c < 0 ? -tenths_c : tenths_c) % 10, plug, ic_stat);
+	}
+}
+
+static void
+klimt_battery_thread(__unused void *parameter, __unused wait_result_t result)
+{
+	unsigned lines = 0;
+
+	for (;;) {
+		klimt_battery_tick(&lines);
+		delay_for_interval(KLIMT_PERIOD_MS, NSEC_PER_MSEC);
+	}
+}
+
+/* Started from the driver list (klimt only); boot-arg battery_klimt=1 turns it on. The loader's cache is not read then. */
+void hakios_battery_klimt_init(void);
+void
+hakios_battery_klimt_init(void)
+{
+	uint32_t enabled = 0;
+	thread_t thread;
+
+	if (!hakios_board_has(HAKIOS_HAS_GPU_MALI)) {
+		return;
+	}
+	if (!PE_parse_boot_argn("battery_klimt", &enabled, sizeof(enabled)) || enabled == 0) {
+		return;
+	}
+	printf("battery: klimt: the fuel gauge at %#x and the MT6379 are read by the kernel; polling every %u s\n",
+	    KLIMT_GAUGE_ADDR, KLIMT_PERIOD_MS / 1000U);
+	if (kernel_thread_start(klimt_battery_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+	}
+}
+
 void
 hakios_battery_init(void)
 {

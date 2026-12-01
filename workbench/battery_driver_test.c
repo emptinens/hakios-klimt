@@ -78,6 +78,10 @@ HakiosBatteryReport(const void *state, unsigned size)
 
 void hakios_tl(const char *format __unused, ...) {}
 
+/* the klimt gauge and charger reads (battery_klimt=1, mtk_i2c.c and mt6379_chg.c): not on this host, so they fail */
+int hakios_mtk_i2c_read_reg(uint8_t addr7 __unused, uint8_t reg __unused, uint8_t *buf __unused, unsigned len __unused) { return 6; }
+int hakios_mt6379_status(uint8_t *ic_stat __unused, int *plug __unused) { return 6; }
+
 /*
  * The driver's copy of the cache, which a test can have the loader write into while it is made: half of it
  * copied, then a whole update made (the sequence even before and after it), then the rest. What is copied

@@ -36,6 +36,9 @@ extern void hakios_mali_init(void);             /* bsd/dev/board/mali.c */
 extern void hakios_cpufreq_mtk_init(void);      /* bsd/dev/board/cpufreq_mtk.c */
 extern void hakios_lvts_init(void);             /* bsd/dev/board/lvts_mtk.c */
 extern void hakios_mt6379_chg_init(void);       /* bsd/dev/board/mt6379_chg.c */
+extern void hakios_pmif_init(void);             /* bsd/dev/board/mtk_pmif.c */
+extern void hakios_mtk_i2c_init(void);          /* bsd/dev/board/mtk_i2c.c */
+extern void hakios_battery_klimt_init(void);    /* bsd/dev/board/battery.c */
 extern void hakios_panel_init(void);            /* bsd/dev/board/klimt_panel.c */
 extern void hakios_goodix_mtk_init(void);       /* bsd/dev/board/goodix_mtk.c */
 
@@ -123,7 +126,10 @@ hakios_drivers_init(void)
 	}
 	hakios_cpufreq_mtk_init();     /* boot-arg cpu_opp=0 keeps it off: the MediaTek clusters' clock (klimt) */
 	hakios_lvts_init();            /* boot-arg lvts=0 keeps it off: the MT6991 temperature sensors, read only (klimt) */
-	hakios_mt6379_chg_init();      /* boot-arg charger=0 keeps it off: the MT6379 charger's registers, read only (klimt) */
+	hakios_pmif_init();            /* klimt: maps the PMIF before the PMIC drivers below read through it (mtk_pmif.c) */
+	hakios_mt6379_chg_init();      /* boot-arg charger=0 keeps it off: the MT6379 charger's state, read only (klimt) */
+	hakios_mtk_i2c_init();         /* klimt: maps the MediaTek I2C the fuel gauge is on (mtk_i2c.c), read only */
+	hakios_battery_klimt_init();   /* boot-arg battery_klimt=1 (default 0): the battery from the gauge and the charger (klimt) */
 	if (CONFIG_PANEL_SYNC) {
 		hakios_panel_init();    /* klimt: Darwin triggers the panel between frames; boot-arg panel_sync=0 keeps the shim's */
 	}
