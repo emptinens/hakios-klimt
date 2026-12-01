@@ -789,7 +789,7 @@ void klimt_boot_entry(uint64_t fdt_ptr, uint64_t load_pa) {
     ba->deviceTreeP = dt_pa - slide; // Virtual address in kernel space
     ba->deviceTreeLength = dt_len;
 
-    const char *args = "-v debug=0x14e keepsyms=1 cpus=7 mali=3 touchscreen=1 loader_return_after=90 serial=0 rd=md0 cs_enforcement_disable=1 amfi_get_out_of_my_way=1 ipc_legacy=1 launchd_unsecure_cache=1 gl=1 gl_finish=1 fb_hz=120 mali_heap_uncached=1";
+    const char *args = "-v debug=0x14e keepsyms=1 cpus=7 mali=3 touchscreen=1 loader_return_after=90 serial=0 rd=md0 cs_enforcement_disable=1 amfi_get_out_of_my_way=1 ipc_legacy=1 launchd_unsecure_cache=1 gl=1 gl_finish=1 fb_hz=120 mali_heap_uncached=1 metal=1 metal_procs=metal_api_test";
     k_memcpy(ba->commandLine, args, k_strlen(args) + 1);
 
     ramoops_print_hex("[HAKIOS-KLIMT] boot_args built at: ", ba_pa);
