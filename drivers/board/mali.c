@@ -767,6 +767,32 @@ mali_vm_enable(struct mali_vm *vm)
 	return wait_mask_clear(mali_base + MALI_AS_REG(vm->as, 0x28U), 1U, 10000);
 }
 
+/* Unmap AS vm->as (TRANSCFG unmapped, TRANSTAB 0, UPDATE). Each wait is bounded by polls and by 50 ms. */
+static bool
+mali_as_disable(unsigned as)
+{
+	uint64_t deadline = now_us() + 50000ULL;
+	for (unsigned i = 0; i < 5000U && now_us() < deadline; i++) {
+		if ((rd(mali_base + MALI_AS_REG(as, 0x28U)) & 1U) == 0U) {
+			break;
+		}
+		sleep_us(10);
+	}
+	if ((rd(mali_base + MALI_AS_REG(as, 0x28U)) & 1U) != 0U) {
+		return false;
+	}
+	wr64(mali_base + MALI_AS_REG(as, 0x30U), 0ULL);                       /* TRANSCFG: unmapped */
+	wr64(mali_base + MALI_AS_REG(as, 0x00U), 0ULL);                       /* TRANSTAB */
+	wr(mali_base + MALI_AS_REG(as, 0x18U), 1U);                           /* UPDATE */
+	for (unsigned i = 0; i < 5000U && now_us() < deadline; i++) {
+		if ((rd(mali_base + MALI_AS_REG(as, 0x28U)) & 1U) == 0U) {
+			return true;
+		}
+		sleep_us(10);
+	}
+	return false;
+}
+
 static bool
 csf_seg_layout(uint32_t va_start, uint64_t *sec_off_out, uint64_t *flags_out)
 {
@@ -1340,6 +1366,7 @@ extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler
 extern void gic_v3_spi_mask(uint32_t intid);
 
 static bool mali_irq_attached;
+static unsigned mali_bind_count;     /* completed csf_c2_bind_queue runs (the first one starts the service) */
 static uint32_t mali_irq_job_count, mali_irq_mmu_count, mali_irq_gpu_count;
 static uint32_t mali_irq_job_bits, mali_irq_mmu_bits, mali_irq_gpu_bits;
 static uint32_t mali_irq_mmu_faultstatus;   /* AS0 FAULTSTATUS seen at MMU interrupts, OR-ed */
@@ -1385,7 +1412,8 @@ mali_irq_attach(void)
 	wr(mali_base + MALI_JOB_IRQ_MASK, 0U);
 	wr(mali_base + MALI_MMU_IRQ_MASK, 0U);
 	wr(mali_base + MALI_GPU_IRQ_MASK, 0U);
-	for (unsigned i = 0; i < 3U; i++) {
+	/* Attach the lines once; a re-run after a recovery only rewrites the masks below */
+	for (unsigned i = 0; i < 3U && !mali_irq_attached; i++) {
 		kern_return_t kr = gic_v3_spi_attach(intids[i], false, mali_irq_handler, NULL);
 		if (kr != KERN_SUCCESS) {
 			hakios_say("mali: irq attach %u failed kr=%d\n", intids[i], kr);
@@ -1682,6 +1710,7 @@ static struct {
 	volatile uint8_t *uin_cpu[MALI_API_QUEUES], *uout_cpu[MALI_API_QUEUES];
 	uint64_t susp_va, protm_va;
 	bool vm_live;
+	bool vm_as1_on;                 /* AS1 is programmed in the MMU; false after a recovery reset until re-enabled */
 	struct mali_vm vm;
 	bool group_live;
 	unsigned nqueues;
@@ -1761,6 +1790,7 @@ hakios_mali_vm_create(void)
 		return -1;
 	}
 	mali_api.vm_live = true;
+	mali_api.vm_as1_on = true;
 	return 0;
 }
 
@@ -1925,30 +1955,24 @@ mali_as1_fault_recover(bool *fault_out)
 	return true;
 }
 
+static int mali_recover_locked(void);
+
 /*
- * Terminate whatever group is in CSG slot 0 (panthor's way to end a group: CSG_STATE_TERMINATE, then a
- * new group starts in the slot as in a fresh one). A pending AS1 fault is cleared first. Bounded: 100 ms.
- * Returns the slot's final state.
+ * One CSG_STATE_TERMINATE request for CSG slot 0 and its doorbell. Bounded: 1000 polls and 100 ms.
+ * Returns the slot's final state. Used by mali_api_slot_terminate and by the recovery (no recursion into either).
  */
 static uint32_t
-mali_api_slot_terminate(void)
+mali_slot0_terminate_once(void)
 {
 	uint64_t *pgd = mali_api.pgd;
 	bool ok = true;
 	const uint64_t csg_in_va = 0x4003000ULL, csg_out_va = 0x4007000ULL;
-	uint32_t ack = csf_read_gpu_u32(pgd, csg_out_va + 0x00U, &ok);
-	if ((ack & 0x7U) == 0U) {
-		return 0U;
-	}
-	bool as1_fault = false;
-	bool as1_ok = mali_as1_fault_recover(&as1_fault);
-	hakios_say("mali: api slot terminate start as1_fault=%d as1_ok=%d uptime=%llu ms\n", as1_fault ? 1 : 0,
-	    as1_ok ? 1 : 0, (unsigned long long)mali_uptime_ms());
 	uint32_t req = csf_read_gpu_u32(pgd, csg_in_va + 0x00U, &ok);
 	csf_write_gpu_u32(pgd, csg_in_va + 0x00U, req & ~0x7U);           /* STATE = TERMINATE (0) */
 	mali_api.glb_in[0x08U / 4U] = mali_api.glb_out[0x08U / 4U] ^ 1U;  /* GLB_DB_REQ slot 0 */
 	__asm__ volatile("dsb sy; isb" ::: "memory");
 	wr(mali_base + MALI_CSF_KERNEL_DB0, 1U);
+	uint32_t ack = 0U;
 	uint64_t deadline = now_us() + 100000ULL;
 	for (unsigned i = 0; i < 1000U && now_us() < deadline; i++) {
 		ack = csf_read_gpu_u32(pgd, csg_out_va + 0x00U, &ok);
@@ -1959,11 +1983,36 @@ mali_api_slot_terminate(void)
 	}
 	hakios_say("mali: api slot terminate: req=%#x ack=%#x state=%u uptime=%llu ms\n", req & ~0x7U, ack, ack & 0x7U,
 	    (unsigned long long)mali_uptime_ms());
-	if ((ack & 0x7U) != 0U && as1_fault) {
-		/* No reset path: boot_csf_mcu and soft_reset_gpu run once from mali_thread and cannot be re-run on a live VM */
-		hakios_say("mali: slot stuck after fault; no reset path uptime=%llu ms\n", (unsigned long long)mali_uptime_ms());
-	}
 	return ack & 0x7U;
+}
+
+/*
+ * Terminate whatever group is in CSG slot 0 (panthor's way to end a group: CSG_STATE_TERMINATE, then a
+ * new group starts in the slot as in a fresh one). A pending AS1 fault is cleared first. Bounded: 100 ms.
+ * If the slot is still not idle after that, the GPU is reset and the firmware rebooted (mali_recover_locked).
+ * Returns the slot's final state (0 after a successful recovery).
+ */
+static uint32_t
+mali_api_slot_terminate(void)
+{
+	bool ok = true;
+	uint32_t ack = csf_read_gpu_u32(mali_api.pgd, 0x4007000ULL + 0x00U, &ok);
+	if ((ack & 0x7U) == 0U) {
+		return 0U;
+	}
+	bool as1_fault = false;
+	bool as1_ok = mali_as1_fault_recover(&as1_fault);
+	hakios_say("mali: api slot terminate start as1_fault=%d as1_ok=%d uptime=%llu ms\n", as1_fault ? 1 : 0,
+	    as1_ok ? 1 : 0, (unsigned long long)mali_uptime_ms());
+	uint32_t state = mali_slot0_terminate_once();
+	if (state != 0U) {
+		hakios_say("mali: slot stuck after fault clear state=%u; recovering uptime=%llu ms\n", state,
+		    (unsigned long long)mali_uptime_ms());
+		if (mali_recover_locked() == 0) {
+			return 0U;
+		}
+	}
+	return state;
 }
 
 /*
@@ -1991,7 +2040,7 @@ hakios_mali_group_create(unsigned nqueues, uint64_t compute_mask, uint64_t fragm
 {
 	uint64_t *pgd = mali_api.pgd;
 	bool ok = true;
-	if (!mali_api.vm_live || mali_api.group_live || nqueues == 0 || nqueues > MALI_API_QUEUES) {
+	if (!mali_api.ready || !mali_api.vm_live || mali_api.group_live || nqueues == 0 || nqueues > MALI_API_QUEUES) {
 		return -1;
 	}
 	const uint64_t csg_in_va = 0x4003000ULL, csg_out_va = 0x4007000ULL;
@@ -2008,6 +2057,20 @@ hakios_mali_group_create(unsigned nqueues, uint64_t compute_mask, uint64_t fragm
 			uint32_t now = mali_api_slot_terminate();
 			hakios_say("mali: api group create: slot was running (state %u), now state %u\n", state, now);
 		}
+	}
+
+	/* a recovery in the slot check marked the previous group hung; no group is live here, so the new one starts clean */
+	mali_api.hung = false;
+
+	/* After a recovery reset AS1 is off in the MMU: re-enable it with the client's existing tables */
+	if (!mali_api.vm_as1_on) {
+		if (!mali_vm_enable(&mali_api.vm)) {
+			hakios_say("mali: api AS1 re-enable timed out uptime=%llu ms\n", (unsigned long long)mali_uptime_ms());
+			return -1;
+		}
+		mali_api.vm_as1_on = true;
+		hakios_say("mali: api AS1 re-enabled with the existing tables uptime=%llu ms\n",
+		    (unsigned long long)mali_uptime_ms());
 	}
 
 	if (mali_api.sync == NULL) {
@@ -2111,6 +2174,8 @@ hakios_mali_group_create(unsigned nqueues, uint64_t compute_mask, uint64_t fragm
 		sleep_us(100);
 	}
 	hakios_say("mali: api group start timed out\n");
+	/* The firmware did not take the start: reset and reboot it, so the next create can run (bounded by the recovery limit) */
+	(void)mali_recover_locked();
 	return -1;
 }
 
@@ -3379,13 +3444,28 @@ csf_c2_bind_queue(uint64_t *pgd, uint64_t pgd_pa, vm_offset_t glb_in_va, vm_offs
 		}
 	}
 	mali_api.ready = true;
-	hakios_say("mali: api ready, starting HakiosMali\n");
-	HakiosMaliStart();
+	if (mali_bind_count == 0U) {
+		hakios_say("mali: api ready, starting HakiosMali\n");
+		mali_bind_count++;
+		HakiosMaliStart();
+	} else {
+		/* a recovery rebound the queue on the rebooted firmware: the service is already running */
+		mali_bind_count++;
+		hakios_say("mali: api rebound after recovery (bind %u)\n", mali_bind_count);
+	}
 }
 
+/* What mali_fw_boot leaves for mali_global_init: the AS0 tables and the firmware's interface pages */
+static uint64_t *mali_fw_pgd;
+static uint64_t mali_fw_pgd_pa;
+static vm_offset_t mali_fw_shared_va, mali_fw_glb_in_va, mali_fw_glb_out_va;
+static bool mali_fw_booted;
+
+/* Load the firmware into the static pool, map AS0 and boot the MCU. Sets mali_fw_booted on success. */
 static void
-boot_csf_mcu(void)
+mali_fw_boot(void)
 {
+	mali_fw_booted = false;
 	uint64_t fw_size = 0;
 	const uint8_t *fw = hakios_image_file("fw", "mali_csffw.bin", &fw_size, NULL);
 
@@ -3630,10 +3710,37 @@ boot_csf_mcu(void)
 
 	hakios_say("mali: mcu booted segs=%u pages=%u GLB_VERSION=%#x MCU_STATUS=%u\n",
 	    mapped_segs, mapped_pages, glb_ver, mcu_sta);
-	if (global_init_on_boot(glb_in_va, glb_out_va)) {
-		csf_c1_discovery(pgd, shared_iface_va, glb_out_va);
-		(void)mali_irq_attach();
-		csf_c2_bind_queue(pgd, pgd_pa, glb_in_va, glb_out_va);
+	mali_fw_pgd = pgd;
+	mali_fw_pgd_pa = pgd_pa;
+	mali_fw_shared_va = shared_iface_va;
+	mali_fw_glb_in_va = glb_in_va;
+	mali_fw_glb_out_va = glb_out_va;
+	mali_fw_booted = true;
+}
+
+/*
+ * Global init on the booted MCU: GLB requests, the CSF discovery, the IRQ lines (masks re-written) and the
+ * queue bind (c2). Returns true when the bind ran to its end.
+ */
+static bool
+mali_global_init(void)
+{
+	unsigned before = mali_bind_count;
+	if (!global_init_on_boot(mali_fw_glb_in_va, mali_fw_glb_out_va)) {
+		return false;
+	}
+	csf_c1_discovery(mali_fw_pgd, mali_fw_shared_va, mali_fw_glb_out_va);
+	(void)mali_irq_attach();
+	csf_c2_bind_queue(mali_fw_pgd, mali_fw_pgd_pa, mali_fw_glb_in_va, mali_fw_glb_out_va);
+	return mali_bind_count != before;
+}
+
+static void
+boot_csf_mcu(void)
+{
+	mali_fw_boot();
+	if (mali_fw_booted) {
+		(void)mali_global_init();
 	}
 }
 
@@ -3653,6 +3760,90 @@ ensure_gpu_powered_for_reset(void)
 	hakios_say("mali: pre-reset power_ctrl(1) ret=%d GPU_ID=%#x\n",
 	    ret, rd(mali_base + MALI_GPU_ID));
 	return rd(mali_base + MALI_GPU_ID) != 0U;
+}
+
+/* GPU resets per boot; after the last one the service stops using the GPU */
+#define MALI_RECOVER_MAX        3U
+static unsigned mali_recoveries;
+
+static void
+mali_recover_step(const char *step, bool ok)
+{
+	hakios_say("mali: recover step=%s ok=%u uptime=%llu ms\n", step, ok ? 1U : 0U,
+	    (unsigned long long)mali_uptime_ms());
+}
+
+/*
+ * Reset the GPU with the service live and bring the firmware back with the boot's own functions: stop CSG slot 0,
+ * free the heap, unmap AS1, soft reset, MCU boot and global init (GLB requests, IRQ lines, queue bind). The static
+ * pool and the firmware image are reused; the client's AS1 tables are kept and AS1 is re-enabled by the next group
+ * create. The group is dead: hung stays set so its pending fences signal. Called under gMaliLock.
+ * Returns 0 when the GPU is back, -1 when it is not (the GPU is then left off for this boot).
+ */
+static int
+mali_recover_locked(void)
+{
+	if (!mali_api.ready) {
+		return -1;
+	}
+	if (mali_recoveries >= MALI_RECOVER_MAX) {
+		hakios_say("mali: recover limit reached (%u per boot), giving up uptime=%llu ms\n", MALI_RECOVER_MAX,
+		    (unsigned long long)mali_uptime_ms());
+		mali_api.ready = false;
+		return -1;
+	}
+	mali_recoveries++;
+	hakios_say("mali: recover start n=%u uptime=%llu ms\n", mali_recoveries, (unsigned long long)mali_uptime_ms());
+	mali_api.group_live = false;
+	mali_api.hung = true;
+
+	/* 1. stop CSG slot 0 (the only slot the service drives: its CSG_IN is fixed); the reset below stops the rest */
+	uint32_t st = mali_slot0_terminate_once();
+	mali_recover_step("terminate", st == 0U);
+
+	/* 2. free the heap while AS1 can still be flushed (Mesa re-creates it with the next group) */
+	hakios_mali_heap_destroy();
+	mali_recover_step("heap_free", true);
+
+	/* 3. unmap AS1 (the client's VM); the reset clears it anyway, so a failure here is logged and not fatal */
+	bool ok = mali_api.vm_as1_on ? mali_as_disable(1U) : true;
+	mali_api.vm_as1_on = false;
+	mali_recover_step("as1_disable", ok);
+
+	/* 4. GPU soft reset: RESET_COMPLETED irq, bounded in soft_reset_gpu */
+	ok = soft_reset_gpu();
+	mali_recover_step("soft_reset", ok);
+
+	/* 5. still powered (no GPUEB power cycle here: a live service keeps the GPU on) */
+	if (ok) {
+		ok = ensure_gpu_powered_for_reset();
+		mali_recover_step("power", ok);
+	}
+
+	/* 6. MCU firmware load, AS0 tables and MCU boot (the static pool is reused) */
+	if (ok) {
+		mali_fw_boot();
+		ok = mali_fw_booted;
+		mali_recover_step("mcu_boot", ok);
+	}
+
+	/* 7. global init: GLB requests, CSF discovery, IRQ lines (re-enabled), queue bind */
+	if (ok) {
+		ok = mali_global_init();
+		mali_recover_step("global_init", ok);
+	}
+	if (ok) {
+		mali_recover_step("irq", mali_irq_attached);
+	}
+
+	if (!ok) {
+		mali_api.ready = false;
+		hakios_say("mali: recover failed; GPU left off for this boot uptime=%llu ms\n",
+		    (unsigned long long)mali_uptime_ms());
+		return -1;
+	}
+	hakios_say("mali: recover done n=%u uptime=%llu ms\n", mali_recoveries, (unsigned long long)mali_uptime_ms());
+	return 0;
 }
 
 static void
