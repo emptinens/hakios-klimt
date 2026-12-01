@@ -1210,6 +1210,9 @@ goodix_mtk_thread(__unused void *parameter, __unused wait_result_t result)
 		ok = probe_chip();
 		if (!ok && spi_active) {
 			spi_fallback("probe failed");
+			/* the SPI try used up attempt 0: the chip is reset and attempt 0's wiring retried on the bit-bang (mesa62) */
+			goodix_hw_reset();
+			attempt--;
 		}
 	}
 
