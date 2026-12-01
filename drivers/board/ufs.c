@@ -53,6 +53,7 @@
 #include <sys/board/input.h>
 #include <libkern/crc.h>
 #include <vm/memory_types.h>
+#include <pexpert/device_tree.h>       /* /chosen "hakios,ufs-klimt" */
 #include "kernel.h"
 #include "ufshc.h"
 
