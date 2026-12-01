@@ -1662,7 +1662,8 @@ csf_c6_user_vm(uint64_t *pgd, volatile uint32_t *glb_in, const volatile uint32_t
 #define MALI_KVA_RING           0xffff00000000ULL       /* + queue * MALI_API_RING_SIZE */
 #define MALI_KVA_SYNC           0xffff00100000ULL       /* one page: queue q's seqno at +q * 8 */
 #define MALI_KVA_HEAP_CTX       0xffff00200000ULL       /* the tiler heap's context (one page) */
-#define MALI_KVA_HEAP_CHUNKS    0xffff01000000ULL       /* its chunks, one after the other */
+/* its chunks, one after the other; moved from 0xffff01000000 to tell a real heap fault from a +0x50000000 offset */
+#define MALI_KVA_HEAP_CHUNKS    0xffff10000000ULL
 #define MALI_HEAP_CHUNKS_MAX    64U
 #define MALI_HEAP_BYTES_MAX     (128ULL << 20)  /* the heap's chunks, initial and grown */
 
@@ -1843,9 +1844,91 @@ hakios_mali_vm_flush(uint64_t va, uint64_t size)
 	return 0;
 }
 
+#define MALI_AS1_FAULT_IRQ      ((1U << 1) | (1U << 17))  /* MMU_IRQ bits for AS1: page fault, bus fault */
+#define MALI_HEAP_TAIL_BIAS     0x50000000ULL            /* the offset seen on faulting chunk addresses */
+
+/* Uptime in ms for the fault and recovery log lines */
+static uint64_t
+mali_uptime_ms(void)
+{
+	return now_us() / 1000ULL;
+}
+
+/* Chunk index and offset of va in the heap window; -1 when va is outside the chunks in use */
+static int
+mali_heap_chunk_of(uint64_t va, uint64_t *off_out)
+{
+	*off_out = 0;
+	if (!mali_api.heap_live || mali_api.heap_chunk_size == 0 || va < MALI_KVA_HEAP_CHUNKS) {
+		return -1;
+	}
+	const uint64_t rel = va - MALI_KVA_HEAP_CHUNKS;
+	const uint64_t span = (uint64_t)mali_api.heap_nchunks * mali_api.heap_chunk_size;
+	if (rel >= span) {
+		return -1;
+	}
+	*off_out = rel % mali_api.heap_chunk_size;
+	return (int)(rel / mali_api.heap_chunk_size);
+}
+
+/* AS1 fault decoder: reads the faulting VA both as a heap address and as one biased by 0x50000000 */
+static void
+mali_as1_fault_decode(uint64_t addr)
+{
+	uint64_t off_a = 0, off_b = 0;
+	int ca = mali_heap_chunk_of(addr, &off_a);
+	int cb = addr >= MALI_HEAP_TAIL_BIAS ? mali_heap_chunk_of(addr - MALI_HEAP_TAIL_BIAS, &off_b) : -1;
+	hakios_say("mali: as1 fault addr=%#llx; minus chunk base: chunk=%d off=%#llx; minus 0x50000000: chunk=%d off=%#llx\n",
+	    (unsigned long long)addr, ca, (unsigned long long)off_a, cb, (unsigned long long)off_b);
+}
+
+/*
+ * AS1 fault recovery before a slot is terminated, as panthor clears a fault: clear the AS1 MMU_IRQ bits, then
+ * UNLOCK and FLUSH_MEM on AS1. The VM is left as it is: nothing is unmapped or re-enabled. Each wait is bounded.
+ * Returns false when AS1 stays busy and the recovery could not finish.
+ */
+static bool
+mali_as1_fault_recover(bool *fault_out)
+{
+	const uint32_t as = 1U;
+	uint32_t fs = rd(mali_base + MALI_AS_REG(as, 0x1cU));
+	uint32_t raw = rd(mali_base + MALI_MMU_IRQ_RAWSTAT) & MALI_AS1_FAULT_IRQ;
+	*fault_out = fs != 0U || raw != 0U;
+	if (!*fault_out) {
+		return true;
+	}
+	uint64_t addr = ((uint64_t)rd(mali_base + MALI_AS_REG(as, 0x24U)) << 32) | rd(mali_base + MALI_AS_REG(as, 0x20U));
+	hakios_say("mali: as1 fault pending fs=%#x raw=%#x addr=%#llx uptime=%llu ms\n", fs, raw,
+	    (unsigned long long)addr, (unsigned long long)mali_uptime_ms());
+	mali_as1_fault_decode(addr);
+	wr(mali_base + MALI_MMU_IRQ_CLEAR, MALI_AS1_FAULT_IRQ);
+	hakios_say("mali: as1 fault irq cleared uptime=%llu ms\n", (unsigned long long)mali_uptime_ms());
+	static const uint32_t cmds[2] = { 3U, 5U };                  /* UNLOCK, FLUSH_MEM */
+	static const char *const names[2] = { "UNLOCK", "FLUSH_MEM" };
+	for (unsigned i = 0; i < 2U; i++) {
+		if (!wait_mask_clear(mali_base + MALI_AS_REG(as, 0x28U), 1U, 10000)) {
+			hakios_say("mali: as1 %s: AS1 busy before command uptime=%llu ms\n", names[i],
+			    (unsigned long long)mali_uptime_ms());
+			return false;
+		}
+		wr(mali_base + MALI_AS_REG(as, 0x18U), cmds[i]);
+		if (!wait_mask_clear(mali_base + MALI_AS_REG(as, 0x28U), 1U, 10000)) {
+			hakios_say("mali: as1 %s: AS1 busy after command uptime=%llu ms\n", names[i],
+			    (unsigned long long)mali_uptime_ms());
+			return false;
+		}
+		hakios_say("mali: as1 %s done uptime=%llu ms\n", names[i], (unsigned long long)mali_uptime_ms());
+	}
+	hakios_say("mali: as1 fault after recover fs=%#x raw=%#x uptime=%llu ms\n",
+	    rd(mali_base + MALI_AS_REG(as, 0x1cU)), rd(mali_base + MALI_MMU_IRQ_RAWSTAT) & MALI_AS1_FAULT_IRQ,
+	    (unsigned long long)mali_uptime_ms());
+	return true;
+}
+
 /*
  * Terminate whatever group is in CSG slot 0 (panthor's way to end a group: CSG_STATE_TERMINATE, then a
- * new group starts in the slot as in a fresh one). Bounded: 100 ms. Returns the slot's final state.
+ * new group starts in the slot as in a fresh one). A pending AS1 fault is cleared first. Bounded: 100 ms.
+ * Returns the slot's final state.
  */
 static uint32_t
 mali_api_slot_terminate(void)
@@ -1857,6 +1940,10 @@ mali_api_slot_terminate(void)
 	if ((ack & 0x7U) == 0U) {
 		return 0U;
 	}
+	bool as1_fault = false;
+	bool as1_ok = mali_as1_fault_recover(&as1_fault);
+	hakios_say("mali: api slot terminate start as1_fault=%d as1_ok=%d uptime=%llu ms\n", as1_fault ? 1 : 0,
+	    as1_ok ? 1 : 0, (unsigned long long)mali_uptime_ms());
 	uint32_t req = csf_read_gpu_u32(pgd, csg_in_va + 0x00U, &ok);
 	csf_write_gpu_u32(pgd, csg_in_va + 0x00U, req & ~0x7U);           /* STATE = TERMINATE (0) */
 	mali_api.glb_in[0x08U / 4U] = mali_api.glb_out[0x08U / 4U] ^ 1U;  /* GLB_DB_REQ slot 0 */
@@ -1870,7 +1957,12 @@ mali_api_slot_terminate(void)
 		}
 		sleep_us(100);
 	}
-	hakios_say("mali: api slot terminate: req=%#x ack=%#x state=%u\n", req & ~0x7U, ack, ack & 0x7U);
+	hakios_say("mali: api slot terminate: req=%#x ack=%#x state=%u uptime=%llu ms\n", req & ~0x7U, ack, ack & 0x7U,
+	    (unsigned long long)mali_uptime_ms());
+	if ((ack & 0x7U) != 0U && as1_fault) {
+		/* No reset path: boot_csf_mcu and soft_reset_gpu run once from mali_thread and cannot be re-run on a live VM */
+		hakios_say("mali: slot stuck after fault; no reset path uptime=%llu ms\n", (unsigned long long)mali_uptime_ms());
+	}
 	return ack & 0x7U;
 }
 
