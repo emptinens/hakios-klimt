@@ -2152,6 +2152,19 @@ hakios_mali_irq_sleep(uint32_t us)
 	return __atomic_load_n(&mali_irq_job_count, __ATOMIC_ACQUIRE) != seen ? 1 : 0;
 }
 
+/* Per-chunk record for the fault diagnostics: where chunk i is, its first page's PA, the header written, and when (uptime, ms) */
+struct mali_heap_rec {
+	uint32_t idx;
+	uint64_t va;
+	uint64_t pa;
+	uint64_t hdr;
+	uint64_t t_ms;
+};
+static struct mali_heap_rec mali_heap_recs[MALI_HEAP_CHUNKS_MAX];
+static unsigned mali_heap_grows;        /* grows since the heap was created */
+static unsigned mali_grow_logged;       /* grow lines logged, at most 64 */
+static unsigned mali_fault_probes;      /* fault dumps, at most 4 per boot */
+
 /*
  * The tiler heap (panthor_heap.c's shape): a zeroed context page and `chunks` chunks in the user VM's
  * kernel half, each chunk's first 8 bytes pointing at the chunk made before it (its VA | size >> 12), as
@@ -2180,6 +2193,7 @@ hakios_mali_heap_create(uint32_t chunk_size, uint32_t chunks, uint32_t max_chunk
 	uint64_t prev = 0;
 	mali_api.heap_nchunks = 0;
 	mali_api.heap_chunk_size = chunk_size;
+	mali_heap_grows = 0;
 	for (uint32_t i = 0; i < chunks; i++) {
 		uint64_t va = MALI_KVA_HEAP_CHUNKS + (uint64_t)i * chunk_size;
 		void *c = mali_kmem_alloc(chunk_size);
@@ -2187,8 +2201,11 @@ hakios_mali_heap_create(uint32_t chunk_size, uint32_t chunks, uint32_t max_chunk
 			return -1;
 		}
 		mali_api.heap_chunk[mali_api.heap_nchunks++] = c;
-		*(volatile uint64_t *)c = prev == 0 ? 0ULL : ((prev & ~0xfffULL) | (chunk_size >> 12));
+		const uint64_t hdr = prev == 0 ? 0ULL : ((prev & ~0xfffULL) | (chunk_size >> 12));
+		*(volatile uint64_t *)c = hdr;
 		mali_flush_range(c, 64U);
+		mali_heap_recs[i] = (struct mali_heap_rec){ .idx = i, .va = va, .pa = (uint64_t)kvtophys((vm_offset_t)c),
+		    .hdr = hdr, .t_ms = now_us() / 1000ULL };
 		prev = va;
 	}
 	(void)hakios_mali_vm_flush(MALI_KVA_HEAP_CTX, MALI_KVA_HEAP_CHUNKS + (uint64_t)chunks * chunk_size - MALI_KVA_HEAP_CTX);
@@ -2250,14 +2267,99 @@ mali_heap_grow(int *idx_out)
 		return 0;
 	}
 	/* the new head points at the old one (the chunk made before it), as panthor_alloc_heap_chunk does */
-	*(volatile uint64_t *)c = ((va - size) & ~0xfffULL) | (size >> 12);
+	const uint64_t hdr = ((va - size) & ~0xfffULL) | (size >> 12);
+	*(volatile uint64_t *)c = hdr;
 	mali_flush_range(c, 64U);
 	(void)hakios_mali_vm_flush(va, size);
 	mali_api.heap_chunk[i] = c;
 	mali_api.heap_nchunks++;
 	*idx_out = (int)i;
+	const uint64_t t_ms = now_us() / 1000ULL;
+	mali_heap_recs[i] = (struct mali_heap_rec){ .idx = i, .va = va, .pa = (uint64_t)kvtophys((vm_offset_t)c),
+	    .hdr = hdr, .t_ms = t_ms };
+	mali_heap_grows++;
+	if (mali_grow_logged < 64U) {
+		mali_grow_logged++;
+		hakios_say("mali: heap grow chunk=%u va=%#llx t=%llu ms total=%u\n", i, (unsigned long long)va,
+		    (unsigned long long)t_ms, mali_api.heap_nchunks);
+	}
 	mali_api.heap_ptr = (va & ~0xfffULL) | (size >> 12);
 	return mali_api.heap_ptr;
+}
+
+/*
+ * Reads 64 bytes at p twice: first as they are (the CPU cache may hold them), then after a clean+invalidate
+ * of the same lines (memory as the GPU left it). Logs both when they differ (a coherency signal). The
+ * invalidated words go to w.
+ */
+static void
+mali_probe64(const char *tag, const void *p, uint64_t w[8])
+{
+	const volatile uint64_t *v = (const volatile uint64_t *)p;
+	uint64_t raw[8];
+	for (unsigned k = 0; k < 8U; k++) {
+		raw[k] = v[k];
+	}
+	mali_inval_range(p, 64U);
+	bool differ = false;
+	for (unsigned k = 0; k < 8U; k++) {
+		w[k] = v[k];
+		differ = differ || w[k] != raw[k];
+	}
+	hakios_say("mali: %s words=%#llx %#llx %#llx %#llx %#llx %#llx %#llx %#llx\n", tag, (unsigned long long)w[0],
+	    (unsigned long long)w[1], (unsigned long long)w[2], (unsigned long long)w[3], (unsigned long long)w[4],
+	    (unsigned long long)w[5], (unsigned long long)w[6], (unsigned long long)w[7]);
+	if (differ) {
+		hakios_say("mali: %s COHERENCY cached read differs: %#llx %#llx %#llx %#llx %#llx %#llx %#llx %#llx\n", tag,
+		    (unsigned long long)raw[0], (unsigned long long)raw[1], (unsigned long long)raw[2],
+		    (unsigned long long)raw[3], (unsigned long long)raw[4], (unsigned long long)raw[5],
+		    (unsigned long long)raw[6], (unsigned long long)raw[7]);
+	}
+}
+
+/*
+ * A CS fault, before it is acknowledged (at most 4 per boot): the ring depth, then where the fault address is. Inside
+ * the heap's chunks: the chunk and offset, its head (the header) and the line at info, with the header written against
+ * the header read. Elsewhere: the heap context, and hakios_mali_dump for the CS words. Under gMaliLock, thread context.
+ */
+static void
+mali_fault_probe(unsigned q, uint64_t info)
+{
+	if (mali_fault_probes >= 4U) {
+		return;
+	}
+	mali_fault_probes++;
+	bool ok = true;
+	const uint64_t uo = mali_api.uout_va[q];
+	const uint64_t extract = ((uint64_t)csf_read_gpu_u32(mali_api.pgd, uo + 0x04U, &ok) << 32) |
+	    csf_read_gpu_u32(mali_api.pgd, uo + 0x00U, &ok);
+	const uint64_t insert = mali_api.q[q].insert;
+	hakios_say("mali: fault probe %u q=%u info=%#llx ring depth=%lld insert=%#llx extract=%#llx grows=%u total=%u t=%llu ms\n",
+	    mali_fault_probes, q, (unsigned long long)info, (long long)(insert - extract), (unsigned long long)insert,
+	    (unsigned long long)extract, mali_heap_grows, mali_api.heap_nchunks,
+	    (unsigned long long)(now_us() / 1000ULL));
+	uint64_t w[8];
+	const uint64_t span = (uint64_t)mali_api.heap_nchunks * mali_api.heap_chunk_size;
+	if (mali_api.heap_live && info >= MALI_KVA_HEAP_CHUNKS && info - MALI_KVA_HEAP_CHUNKS < span) {
+		const uint64_t rel = info - MALI_KVA_HEAP_CHUNKS;
+		const uint32_t idx = (uint32_t)(rel / mali_api.heap_chunk_size);
+		const uint32_t off = (uint32_t)(rel % mali_api.heap_chunk_size);
+		uint8_t *head = (uint8_t *)mali_api.heap_chunk[idx];
+		hakios_say("mali: fault in heap chunk=%u offset=%#x (chunk va=%#llx)\n", idx, off,
+		    (unsigned long long)(MALI_KVA_HEAP_CHUNKS + (uint64_t)idx * mali_api.heap_chunk_size));
+		mali_probe64("chunk head", head, w);
+		const uint64_t hdr_w = mali_heap_recs[idx].hdr;
+		hakios_say("mali: hdr written=%#llx read=%#llx match=%d\n", (unsigned long long)hdr_w, (unsigned long long)w[0],
+		    hdr_w == w[0] ? 1 : 0);
+		mali_probe64("info line", head + (off & ~63U), w);
+	} else {
+		hakios_say("mali: fault info outside heap chunks (heap chunks=%u, live=%u)\n", mali_api.heap_nchunks,
+		    mali_api.heap_live ? 1U : 0U);
+		if (mali_api.heap_live) {
+			mali_probe64("heap ctx", mali_api.heap_ctx, w);
+		}
+		hakios_mali_dump(q, "cs fault");
+	}
 }
 
 /*
@@ -2295,6 +2397,8 @@ hakios_mali_poll(void)
 				    mali_api.sync[q * 2U], (unsigned long long)mali_api.q[q].insert,
 				    csf_read_gpu_u32(mali_api.pgd, mali_api.uout_va[q], &ok));
 			}
+			mali_fault_probe(q, ((uint64_t)csf_read_gpu_u32(mali_api.pgd, out + 0x8cU, &ok) << 32) |
+			    csf_read_gpu_u32(mali_api.pgd, out + 0x88U, &ok));
 			req = (req & ~CS_REQ_FAULT) | (ack & CS_REQ_FAULT);
 			csf_write_gpu_u32(mali_api.pgd, in + 0x00U, req);
 			csf_g0_ring_cs(mali_api.pgd, 0x4003000ULL, 0x4007000ULL, mali_api.glb_in, mali_api.glb_out, q);
@@ -2310,13 +2414,14 @@ hakios_mali_poll(void)
 		csf_write_gpu_u32(mali_api.pgd, in + CS_IN_HEAP_END + 4U, (uint32_t)(ptr >> 32));
 		csf_write_gpu_u32(mali_api.pgd, in + 0x00U, (req & ~CS_REQ_TILER_OOM) | (ack & CS_REQ_TILER_OOM));
 		csf_g0_ring_cs(mali_api.pgd, 0x4003000ULL, 0x4007000ULL, mali_api.glb_in, mali_api.glb_out, q);
-		if (mali_api.oom_logged < 8U) {
+		if (mali_api.oom_logged < 32U) {
 			mali_api.oom_logged++;
 			uint32_t vt_start = csf_read_gpu_u32(mali_api.pgd, out + CS_OUT_HEAP_VT_START, &ok);
 			uint32_t vt_end = csf_read_gpu_u32(mali_api.pgd, out + CS_OUT_HEAP_VT_END, &ok);
 			uint32_t frag_end = csf_read_gpu_u32(mali_api.pgd, out + CS_OUT_HEAP_FRAG_END, &ok);
-			hakios_say("mali: tiler oom q=%u chunk=%d total=%u ptr=%#llx vt=%u..%u frag_end=%u\n", q, idx,
-			    mali_api.heap_nchunks, ptr, vt_start, vt_end, frag_end);
+			hakios_say("mali: tiler oom q=%u chunk=%d total=%u ptr=%#llx vt=%u..%u frag_end=%u t=%llu ms\n", q, idx,
+			    mali_api.heap_nchunks, (unsigned long long)ptr, vt_start, vt_end, frag_end,
+			    (unsigned long long)(now_us() / 1000ULL));
 		}
 	}
 }
