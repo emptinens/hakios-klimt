@@ -1187,7 +1187,21 @@ HakiosMaliUserClient::heapCreate(struct drm_panthor_tiler_heap_create * r)
 		}
 		return kIOReturnBadArgument;
 	}
-	if (hakios_mali_heap_create(r->chunk_size, r->initial_chunk_count, r->max_chunks, &r->tiler_heap_ctx_gpu_va,
+	/*
+	 * Boot-arg mali_heap_chunks=N (default 32): at least N chunks from the start. The late DATA_INVALID faults in the
+	 * heap came with 5 chunks and no TILER_OOM ever seen (grows=0): this tests whether the heap runs out unnoticed.
+	 */
+	uint32_t initial = 32;
+	(void) PE_parse_boot_argn("mali_heap_chunks", &initial, sizeof(initial));
+	if (initial < r->initial_chunk_count) {
+		initial = r->initial_chunk_count;
+	}
+	if (r->max_chunks != 0 && initial > r->max_chunks) {
+		initial = r->max_chunks;
+	}
+	IOLog("HakiosMali: tiler heap %u chunks of %#x at start (Mesa asked %u, max %u)\n", initial, r->chunk_size,
+	    r->initial_chunk_count, r->max_chunks);
+	if (hakios_mali_heap_create(r->chunk_size, initial, r->max_chunks, &r->tiler_heap_ctx_gpu_va,
 	    &r->first_heap_chunk_gpu_va) != 0) {
 		return kIOReturnNoMemory;
 	}
