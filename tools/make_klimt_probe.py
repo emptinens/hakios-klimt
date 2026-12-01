@@ -13,9 +13,21 @@ PAGE_SIZE = 4096
 
 def main():
     args = sys.argv[1:]
+    # Optional "--out NAME": output file name inside hakios-klimt/ (default unchanged).
+    out_name = None
+    if "--out" in args:
+        i = args.index("--out")
+        if i + 1 >= len(args) or not args[i + 1] or "/" in args[i + 1]:
+            sys.exit(f"Usage: {Path(sys.argv[0]).name} --out NAME (bare file name)")
+        out_name = args[i + 1]
+        del args[i:i + 2]
+    # "--pmif-read-only": PMIF read-only probe (no PMIC/GPIO/GPU writes), defines PMIF_READ_ONLY.
+    pmif_read_only = args == ["--pmif-read-only"]
+    if pmif_read_only:
+        args = []
     modes = ([], ["--gpu-only"], ["--gpu-csf"], ["--gpu-csf-kbase-pte"], ["--gpu-csf-kbase-all"], ["--gpu-csf-kbase-mgm"], ["--gpu-csf-highmem-kbase-all"], ["--gpu-csf-highmem-leaf-rw"], ["--gpu-csf-highmem-kbase-ate"], ["--gpu-csf-lowmem-kbase-ate"])
     if args not in modes:
-        sys.exit(f"Usage: {Path(sys.argv[0]).name} [--gpu-only|--gpu-csf|--gpu-csf-kbase-pte|--gpu-csf-kbase-all|--gpu-csf-kbase-mgm|--gpu-csf-highmem-kbase-all|--gpu-csf-highmem-leaf-rw|--gpu-csf-highmem-kbase-ate|--gpu-csf-lowmem-kbase-ate]")
+        sys.exit(f"Usage: {Path(sys.argv[0]).name} [--pmif-read-only] [--out NAME] [--gpu-only|--gpu-csf|--gpu-csf-kbase-pte|--gpu-csf-kbase-all|--gpu-csf-kbase-mgm|--gpu-csf-highmem-kbase-all|--gpu-csf-highmem-leaf-rw|--gpu-csf-highmem-kbase-ate|--gpu-csf-lowmem-kbase-ate]")
     gpu_only = args != []
     gpu_highmem = args in (["--gpu-csf-highmem-kbase-all"], ["--gpu-csf-highmem-leaf-rw"], ["--gpu-csf-highmem-kbase-ate"])
     gpu_highmem_leaf_rw = args == ["--gpu-csf-highmem-leaf-rw"]
@@ -26,6 +38,10 @@ def main():
     gpu_kbase_table = args in (["--gpu-csf-kbase-all"], ["--gpu-csf-kbase-mgm"], ["--gpu-csf-highmem-kbase-all"], ["--gpu-csf-highmem-kbase-ate"], ["--gpu-csf-lowmem-kbase-ate"])
     gpu_kbase_mgm = args in (["--gpu-csf-kbase-mgm"], ["--gpu-csf-highmem-kbase-all"], ["--gpu-csf-highmem-kbase-ate"], ["--gpu-csf-lowmem-kbase-ate"])
     output_name = "gpu_csf_lowmem_ate_probe_boot.img" if gpu_lowmem_ate else "gpu_csf_highmem_ate_probe_boot.img" if gpu_highmem_ate else "gpu_csf_highmem_leaf_rw_probe_boot.img" if gpu_highmem_leaf_rw else "gpu_csf_highmem_probe_boot.img" if gpu_highmem else "gpu_csf_kbase_mgm_probe_boot.img" if args == ["--gpu-csf-kbase-mgm"] else "gpu_csf_kbaseall_probe_boot.img" if args == ["--gpu-csf-kbase-all"] else "gpu_csf_kbasepte_probe_boot.img" if args == ["--gpu-csf-kbase-pte"] else "gpu_csf_probe_boot.img" if gpu_csf else "gpu_probe_boot.img" if gpu_only else "probe_boot.img"
+    if pmif_read_only:
+        output_name = "probe_pmif.img"
+    if out_name is not None:
+        output_name = out_name
     output_img = KLIMT_DIR / output_name
 
     if not BOOT_BACKUP.is_file():
@@ -44,6 +60,8 @@ def main():
     subprocess.run(["clang", "--target=aarch64-none-elf", "-c", str(shim_s), "-o", str(shim_o)], check=True)
     compile_args = ["clang", "--target=aarch64-none-elf", "-ffreestanding", "-fno-builtin", "-nostdlib",
                     "-mgeneral-regs-only", "-mstrict-align", "-O2"]
+    if pmif_read_only:
+        compile_args.append("-DPMIF_READ_ONLY")
     if gpu_only:
         compile_args.append("-DGPU_ONLY")
     if gpu_csf:

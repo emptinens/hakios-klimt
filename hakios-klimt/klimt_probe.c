@@ -89,6 +89,12 @@ void xnu_early_trap(uint64_t a, uint64_t b, uint64_t reason, uint64_t esr, uint6
     while (1) __asm__ volatile("wfe");
 }
 
+#ifdef PMIF_READ_ONLY
+// Read-only build: core 1 parks. The stock loop writes DSI/display registers.
+void core1_refresh_loop(void) {
+    while (1) __asm__ volatile("wfe");
+}
+#else
 void core1_refresh_loop(void) {
     while (1) {
         mmio_w32(0x1C010008ULL, 0x1971U);
@@ -103,6 +109,7 @@ void core1_refresh_loop(void) {
         for (volatile int d = 0; d < 400000; d++) __asm__ volatile("" ::: "memory");
     }
 }
+#endif
 #endif
 
 static int64_t psci_cpu_on(uint64_t target_cpu, uint64_t entry_point) {
@@ -294,6 +301,8 @@ static int pmif_read8(uint8_t sid, uint16_t addr, uint8_t *out) {
     return 0;
 }
 
+#ifndef PMIF_READ_ONLY
+// Stock PMIC write path. Compiled out in PMIF_READ_ONLY builds.
 static int pmif_write8(uint8_t sid, uint16_t addr, uint8_t val, uint32_t *out_sta) {
     uint64_t acc_reg = pmif_cur_base + 0x0800U + pmif_cur_chan_off;
     uint64_t wdat_reg = pmif_cur_base + 0x0804U + pmif_cur_chan_off;
@@ -306,8 +315,119 @@ static int pmif_write8(uint8_t sid, uint16_t addr, uint8_t val, uint32_t *out_st
     if (out_sta) *out_sta = mmio_r32(sta_reg);
     return pmif_wait_idle();
 }
+#endif
 
-// --- GPIO ---
+#ifdef PMIF_READ_ONLY
+// --- Read-only PMIF report (PMIF_READ_ONLY builds) ---
+// Only PMIF ACC/RDAT/VLD_CLR/STA accesses (inside pmif_read8) and framebuffer/ramoops output.
+// Minimal lowercase hex/text formatter; keeps this file free of printf.
+static void pmif_ro_str(char **p, const char *s) {
+    while (*s) *(*p)++ = *s++;
+}
+
+static void pmif_ro_hex(char **p, uint64_t v, int width) {
+    char tmp[16];
+    int n = 0;
+    do {
+        uint8_t d = (uint8_t)(v & 0xFU);
+        tmp[n++] = (char)((d < 10) ? ('0' + d) : ('a' + d - 10));
+        v >>= 4;
+    } while (v && n < 16);
+    while (n < width && n < 16) tmp[n++] = '0';
+    while (n) *(*p)++ = tmp[--n];
+}
+
+// Prints: pmif ch=%x sid=%x reg=%03x ok=%d val=%02x sta=%08x
+static void pmif_ro_report(uint32_t ch_off, uint8_t sid, uint16_t reg, int ok, uint8_t val, uint32_t sta) {
+    char buf[96];
+    char *p = buf;
+    pmif_ro_str(&p, "pmif ch=");  pmif_ro_hex(&p, ch_off, 1);
+    pmif_ro_str(&p, " sid=");     pmif_ro_hex(&p, sid, 1);
+    pmif_ro_str(&p, " reg=");     pmif_ro_hex(&p, reg, 3);
+    pmif_ro_str(&p, " ok=");      pmif_ro_hex(&p, ok ? 1U : 0U, 1);
+    pmif_ro_str(&p, " val=");     pmif_ro_hex(&p, val, 2);
+    pmif_ro_str(&p, " sta=");     pmif_ro_hex(&p, sta, 8);
+    *p = 0;
+    fb_line(buf, ok ? 0xFFE2E8F0U : 0xFFF87171U);
+}
+
+// Prints: pmif sta ch=%x sta=%08x (raw STA of a SWINF channel, read only)
+static void pmif_ro_sta_line(uint32_t ch_off, uint32_t sta) {
+    char buf[64];
+    char *p = buf;
+    pmif_ro_str(&p, "pmif sta ch=");  pmif_ro_hex(&p, ch_off, 1);
+    pmif_ro_str(&p, " sta=");         pmif_ro_hex(&p, sta, 8);
+    *p = 0;
+    fb_line(buf, 0xFFE2E8F0U);
+}
+
+static const uint32_t pmif_ro_chan_offs[2] = { 0x00U, 0x80U }; // SWINF_0 and SWINF channel 2
+static const uint16_t pmif_ro_e_regs[8] = {
+    0x114, 0x121, 0x10E, 0x10B, 0x3E1, 0x155, 0x156, 0x070
+};
+
+// Watchdog kick (TOPRGU WDT_RESTART key). Called before every bounded read.
+static void pmif_ro_kick(void) {
+    mmio_w32(0x1C010008ULL, 0x1971U);
+}
+
+static void pmif_read_only_probe(void) {
+    fb_line("=== HAKIOS KLIMT PMIF READ-ONLY PROBE ===", 0xFF38BDF8U);
+    fb_line("READ-ONLY BUILD: NO PMIC/GPIO/GPU WRITES", 0xFFFACC15U);
+
+    // STA of SWINF channels 0..3 before any access (channel stride 0x40).
+    for (uint32_t c = 0; c < 4; c++) {
+        pmif_ro_sta_line(c * 0x40U, mmio_r32(PMIF_BASE + 0x0828U + c * 0x40U));
+    }
+
+    for (uint32_t k = 0; k < 2; k++) {
+        pmif_cur_base = PMIF_BASE;
+        pmif_cur_chan_off = pmif_ro_chan_offs[k];
+
+        uint8_t val = 0;
+        pmif_ro_kick();
+        int ok = pmif_read8(5, 0x0008, &val); // MT6373 CID (sanity)
+        pmif_ro_report(pmif_cur_chan_off, 5, 0x0008, ok, val,
+                       mmio_r32(PMIF_BASE + 0x0828U + pmif_cur_chan_off));
+
+        for (uint32_t i = 0; i < 8; i++) {
+            val = 0;
+            pmif_ro_kick();
+            ok = pmif_read8(0x0E, pmif_ro_e_regs[i], &val);
+            pmif_ro_report(pmif_cur_chan_off, 0x0E, pmif_ro_e_regs[i], ok, val,
+                           mmio_r32(PMIF_BASE + 0x0828U + pmif_cur_chan_off));
+        }
+    }
+
+    fb_line("=== PMIF READ DONE ===", 0xFF38BDF8U);
+    fb_line("WARM REBOOT IN 4S (HOLD VOL- FOR FASTBOOT)", 0xFFFACC15U);
+
+    // Keep the watchdog kicked while waiting.
+    for (uint32_t t = 0; t < 8; t++) {
+        delay_ms(500);
+        mmio_w32(0x1C010008ULL, 0x1971U);
+    }
+
+    dsb_sy();
+    for (uint64_t p = RAMOOPS_RING_BASE; p < RAMOOPS_RING_BASE + 0x10000ULL; p += 64) {
+        __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
+    }
+    dsb_sy();
+
+    // MediaTek TOPRGU WDT_SWRST warm reset (preserves DRAM ramoops)
+    mmio_w32(0x1C010014ULL, 0x1209U);
+    dsb_sy();
+    delay_ms(500);
+
+    // Fallback PSCI SYSTEM_RESET
+    register uint64_t r0 __asm__("x0") = 0x84000009ULL;
+    __asm__ volatile("smc #0" : "+r"(r0) :: "memory");
+    while (1) __asm__ volatile("wfe");
+}
+#endif
+
+#ifndef PMIF_READ_ONLY
+// --- GPIO --- (stock builds only; PMIF_READ_ONLY compiles out all GPIO access)
 static uint32_t gpio_get_mode(uint32_t pin) {
     return (mmio_r32(GPIO_MODE(pin)) >> ((pin % 8U) * 4U)) & 0xFU;
 }
@@ -343,6 +463,7 @@ static void bb_xfer(const uint8_t *tx, uint8_t *rx, uint32_t len, uint32_t out_p
     delay_us(2);
     gpio_set(82, 1);
 }
+#endif /* !PMIF_READ_ONLY */
 
 static uint16_t probe_le16(const uint8_t *p) {
     return (uint16_t)p[0] | (uint16_t)p[1] << 8;
@@ -355,6 +476,8 @@ static int thp_header_checksum_ok(const uint8_t *frame, uint32_t length) {
     return (uint16_t)sum == probe_le16(frame + length - 2);
 }
 
+#ifndef PMIF_READ_ONLY
+// Touch (GT9916) bit-bang path over GPIO: stock builds only.
 static int goodix_request_frame(uint32_t command_addr, uint32_t frame_addr, uint8_t ack[16],
     uint8_t *frame_state, uint32_t *frame_polls) {
     // Android brl_get_frame_data sends command 0x9005 with arg 0x81; checksum follows the payload.
@@ -391,6 +514,7 @@ static int goodix_request_frame(uint32_t command_addr, uint32_t frame_addr, uint
     }
     return 0;
 }
+#endif /* !PMIF_READ_ONLY */
 
 static void gpu_dump_mbox_words(const char *prefix, uint64_t base) {
     for (uint32_t i = 0; i < 8; i++) {
@@ -1339,14 +1463,22 @@ static int gpu_boot_csf(void) {
 #ifndef SPRINGBOARD_PROBE_CALL
 void klimt_boot_entry(uint64_t fdt_ptr, uint64_t load_pa) {
     (void)fdt_ptr; (void)load_pa;
-    // Disable WDT first
     uint32_t wdt = mmio_r32(0x1C010000ULL);
-    mmio_w32(0x1C010008ULL, 0x1971U);
+    mmio_w32(0x1C010008ULL, 0x1971U); // WDT kick
+#ifndef PMIF_READ_ONLY
+    // Disable WDT first (stock builds only; read-only build leaves WDT config alone)
     mmio_w32(0x1C010000ULL, (wdt & ~1U) | 0x22000000U);
+#else
+    (void)wdt;
+#endif
 
     fb_clear();
     psci_cpu_on(0x300, (uint64_t)(uintptr_t)&_secondary_entry);
 
+#ifdef PMIF_READ_ONLY
+    // Read-only PMIF report; ends with a warm reboot and never returns.
+    pmif_read_only_probe();
+#else
 #ifdef GPU_ONLY
     fb_line("=== KLIMT GPU-ONLY PROBE ===", 0xFF38BDF8U);
 #else
@@ -1779,6 +1911,7 @@ void klimt_boot_entry(uint64_t fdt_ptr, uint64_t load_pa) {
     register uint64_t r0 __asm__("x0") = 0x84000009ULL;
     __asm__ volatile("smc #0" : "+r"(r0) :: "memory");
     while (1) __asm__ volatile("wfe");
+#endif /* !PMIF_READ_ONLY */
 }
 #endif
 
