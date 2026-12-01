@@ -20,7 +20,9 @@ struct ufshc_loader {
 };
 
 bool ufshc_probe(const struct ufshc_loader *loader, bool only);
-bool ufshc_klimt_start(uint64_t hc_pa, uint64_t window_pa, uint8_t lun, uint64_t first, uint64_t blocks);
+bool ufshc_klimt_start(uint64_t hc_pa, uint64_t window_pa, uint8_t lun, uint64_t first, uint64_t blocks, uint64_t wfirst,
+    uint64_t wend);
+int ufshc_write_klimt(uint8_t lun, uint64_t lba, uint32_t blocks, const uint8_t *src);
 bool ufshc_available(void);
 void ufshc_set_luns(uint32_t mask);
 int ufshc_switch_in(bool prove);

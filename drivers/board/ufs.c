@@ -172,7 +172,11 @@ static bool ufs_native_mapped;
 static uint32_t ufs_native_luns;                /* how many units are mapped (LUN 0..n-1) */
 static volatile bool ufs_native_on;
 static bool ufs_klimt_on;                       /* ufs_klimt=1: xnusys only, through this kernel's own driver, no loader */
-static uint64_t ufs_klimt_bytes;
+static uint64_t ufs_klimt_bytes;                /* the xnusys partition from GPT: the whole read fence */
+/* klimt, ufs_write=1: the write fence, absolute LBAs [ufs_klimt_wfirst, ufs_klimt_wend) of xnusys's LUN; 0, 0: no writes */
+static bool ufs_klimt_write;
+static uint64_t ufs_klimt_wfirst, ufs_klimt_wend;
+#define UFS_KLIMT_WBLOCKS 32u           /* one write's blocks: 128 KB, the slot's buffer (ufshc.c KLIMT_BUF) */
 static uint64_t ufs_native_fallbacks, ufs_mailbox_refused;
 
 static LCK_GRP_DECLARE(ufs_lck_grp, "hakios-ufs");
@@ -736,7 +740,7 @@ static int
 ufs_open(dev_t dev, int flags, __unused int devtype, __unused proc_t p)
 {
 	if (ufs_klimt_on && (flags & FWRITE) != 0) {
-		return EROFS;                   /* klimt: read only, the write path is not built for it */
+		return EROFS;                   /* klimt: read only (the character node's FWRITE is cleared in ufs_copen) */
 	}
 	if (!ufs_ready || (uint32_t)minor(dev) >= ufs_parts || (ufs_page->part[minor(dev)].flags & BLOCK_PART_UNIT)) {
 		return ENXIO;
@@ -753,6 +757,9 @@ ufs_copen(dev_t dev, int flags, int devtype, proc_t p)
 {
 	if ((flags & FWRITE) && ufs_write_part >= 0 && (uint32_t)minor(dev) == (uint32_t)ufs_write_part) {
 		flags &= ~FWRITE;
+	}
+	if ((flags & FWRITE) && ufs_klimt_on && ufs_klimt_write && (uint32_t)minor(dev) == 0) {
+		flags &= ~FWRITE;               /* klimt, ufs_write=1: the xnusys character node takes writes (ufs_cwrite) */
 	}
 	return ufs_open(dev, flags, devtype, p);
 }
@@ -986,6 +993,60 @@ ufs_cread(dev_t dev, struct uio *uio, __unused int ioflag)
 }
 
 /*
+ * klimt, ufs_write=1: one run of whole blocks at offset (relative to xnusys) through this kernel's own
+ * driver, into the write fence and nothing else. Every chunk is read back and compared before the next;
+ * a mismatch is EIO. Anything outside the fence is refused with EACCES before a command is built.
+ */
+static int
+ufs_write_klimt(uint64_t offset, const uint8_t *src, uint64_t len)
+{
+	uint64_t nbs = 4096, abs_lba, count, done = 0;
+	uint8_t *back;
+	int error = 0;
+
+	if (!ufs_klimt_on || !ufs_klimt_write || len == 0 || offset % nbs != 0 || len % nbs != 0) {
+		return EINVAL;
+	}
+	abs_lba = ufs_lun_offset[0] / nbs + offset / nbs;
+	if (abs_lba < ufs_klimt_wfirst || abs_lba + len / nbs > ufs_klimt_wend || offset > ufs_klimt_bytes ||
+	    len > ufs_klimt_bytes - offset) {
+		ufs_write_refused++;
+		return EACCES;
+	}
+	back = kalloc_data(UFS_KLIMT_WBLOCKS * nbs, Z_WAITOK);
+	if (back == NULL) {
+		return ENOMEM;
+	}
+	lck_mtx_lock(&ufs_write_mtx);
+	while (done < len && error == 0) {
+		count = (len - done) / nbs;
+		if (count > UFS_KLIMT_WBLOCKS) {
+			count = UFS_KLIMT_WBLOCKS;
+		}
+		error = ufshc_write_klimt(ufs_lun[0], abs_lba + done / nbs, (uint32_t)count, src + done);
+		if (error == 0) {
+			error = ufs_read_native(0, offset + done, back, count * nbs);
+			if (error == 0 && memcmp(back, src + done, (size_t)(count * nbs)) != 0) {
+				printf("ufs: klimt: read back after the write at block %llu differs\n", abs_lba + done / nbs);
+				error = EIO;
+			}
+		}
+		if (error != 0) {
+			ufs_write_errors++;
+			break;
+		}
+		done += count * nbs;
+	}
+	lck_mtx_unlock(&ufs_write_mtx);
+	if (error == 0) {
+		ufs_writes++;
+		ufs_write_bytes += len;
+	}
+	kfree_data(back, UFS_KLIMT_WBLOCKS * nbs);
+	return error;
+}
+
+/*
  * A write to /dev/rufs_darwin: whole blocks, out of user memory a bufferful at a time and into the
  * partition. Nothing of this driver is held while user memory is touched -- a fault there can come
  * back as a read of the storage -- so the bytes are taken first and written after.
@@ -993,6 +1054,46 @@ ufs_cread(dev_t dev, struct uio *uio, __unused int ioflag)
 static int
 ufs_cwrite(dev_t dev, struct uio *uio, __unused int ioflag)
 {
+	if (ufs_klimt_on) {
+		/* klimt: the same claim and the same whole blocks, but the write goes through ufs_write_klimt */
+		uint64_t kat;
+		user_ssize_t kwant;
+		uint8_t *kbounce;
+		int kerror = 0;
+
+		if (!ufs_ready || (uint32_t)minor(dev) != 0 || !ufs_klimt_write) {
+			return EROFS;
+		}
+		if (ufs_var_busy_pid != proc_selfpid()) {
+			ufs_write_refused++;
+			return EPERM;
+		}
+		if (uio_offset(uio) < 0 || (uint64_t)uio_offset(uio) % 4096 != 0 || (uint64_t)uio_resid(uio) % 4096 != 0) {
+			return EINVAL;
+		}
+		kbounce = kalloc_data(UFS_KLIMT_WBLOCKS * 4096, Z_WAITOK);
+		if (kbounce == NULL) {
+			return ENOMEM;
+		}
+		while (kerror == 0 && uio_resid(uio) > 0) {
+			kwant = uio_resid(uio);
+			kat = (uint64_t)uio_offset(uio);
+			if (kwant > (user_ssize_t)(UFS_KLIMT_WBLOCKS * 4096)) {
+				kwant = (user_ssize_t)(UFS_KLIMT_WBLOCKS * 4096);
+			}
+			kerror = uiomove((caddr_t)kbounce, (int)kwant, uio);
+			if (kerror == 0) {
+				kerror = ufs_write_klimt(kat, kbounce, (uint64_t)kwant);
+				if (kerror != 0) {
+					uio_setoffset(uio, (off_t)kat);
+					uio_setresid(uio, uio_resid(uio) + kwant);
+				}
+			}
+		}
+		kfree_data(kbounce, UFS_KLIMT_WBLOCKS * 4096);
+		return kerror;
+	}
+
 	uint32_t part = (uint32_t)minor(dev);
 	uint64_t nbs;
 	uint8_t *bounce;
@@ -1695,6 +1796,34 @@ ufs_klimt_selftest(__unused void *arg, __unused wait_result_t wr)
 	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
 	printf("ufs: klimt: read %llu MB in %llu ms: %llu KB/s\n", done >> 20, ns / 1000000,
 	    ns != 0 ? (done / 1024) * NSEC_PER_SEC / ns : 0);
+	if (ufs_klimt_write) {
+		/* ufs_write=1: one block at the write fence's start, written, read back, put back, read back again */
+		uint64_t boff = (ufs_klimt_wfirst - ufs_lun_offset[0] / 4096) * 4096ULL;
+		uint8_t *tb = kalloc_data(3 * 4096, Z_WAITOK);
+		uint8_t *old = tb, *pat = tb + 4096, *got = tb + 8192;
+		int ok = 0;
+
+		if (tb != NULL) {
+			for (uint32_t i = 0; i < 4096; i++) {
+				pat[i] = (uint8_t)(0xa5 ^ i ^ (i >> 8));
+			}
+			if (ufs_read_native(0, boff, old, 4096) != 0) {
+				printf("ufs: klimt: write test: the block could not be read first\n");
+			} else if (ufs_write_klimt(boff, pat, 4096) != 0) {
+				printf("ufs: klimt: write test: the write failed\n");
+			} else if (ufs_read_native(0, boff, got, 4096) != 0 || memcmp(got, pat, 4096) != 0) {
+				printf("ufs: klimt: write test: the pattern did not read back\n");
+			} else if (ufs_write_klimt(boff, old, 4096) != 0) {
+				printf("ufs: klimt: write test: the old block could not be put back\n");
+			} else if (ufs_read_native(0, boff, got, 4096) != 0 || memcmp(got, old, 4096) != 0) {
+				printf("ufs: klimt: write test: the old block did not read back after the restore\n");
+			} else {
+				ok = 1;
+			}
+			kfree_data(tb, 3 * 4096);
+		}
+		printf("ufs: klimt: write test ok=%d lba=%llu\n", ok, ufs_klimt_wfirst);
+	}
 	kfree_data(blk, 8192);
 	kfree_data(chunk, 1 << 20);
 	thread_terminate(current_thread());
@@ -1706,7 +1835,11 @@ ufs_klimt_init(void)
 	DTEntry chosen;
 	const void *value;
 	unsigned int size;
-	uint64_t v[6];                  /* controller, DMA window, LUN, LBA size, xnusys first LBA, blocks */
+	uint64_t v[7];                  /* controller, DMA window, LUN, LBA size, partition's first LBA and blocks (GPT),
+	                                 * the Darwin image's blocks (the NXSB's count, from the partition's start) */
+	uint64_t wfirst = 0, wend = 0, rel;
+	uint32_t check = 0;
+	bool want_write = false;
 
 	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
 	    SecureDTGetProperty(chosen, "hakios,ufs-klimt", &value, &size) != kSuccess || size != sizeof(v)) {
@@ -1714,12 +1847,25 @@ ufs_klimt_init(void)
 		return false;
 	}
 	memcpy(v, value, sizeof(v));
-	if (v[2] > 7 || v[3] != 4096 || v[5] == 0 || v[4] + v[5] < v[4]) {
+	if (v[2] > 7 || v[3] != 4096 || v[5] == 0 || v[4] + v[5] < v[4] || v[6] == 0 || v[6] > v[5]) {
 		printf("ufs: klimt: the shim's description of xnusys is not one this kernel knows (LUN %llu, block %llu, "
-		    "first %llu, blocks %llu)\n", v[2], v[3], v[4], v[5]);
+		    "first %llu, blocks %llu, image %llu)\n", v[2], v[3], v[4], v[5], v[6]);
 		return false;
 	}
-	if (!ufshc_klimt_start(v[0], v[1], (uint8_t)v[2], v[4], v[5])) {
+	/*
+	 * ufs_write=1: the write fence is from the image's end, rounded up to a 1 MiB boundary (256 blocks) and
+	 * one more 1 MiB guard, to the partition's end. Relative to the partition; absolute below.
+	 */
+	check = 0;
+	if (PE_parse_boot_argn("ufs_write", &check, sizeof(check)) && check == 1) {
+		rel = (v[6] + 255) / 256 * 256 + 256;
+		if (rel < v[5]) {
+			wfirst = v[4] + rel;
+			wend = v[4] + v[5];
+			want_write = true;
+		}
+	}
+	if (!ufshc_klimt_start(v[0], v[1], (uint8_t)v[2], v[4], v[5], wfirst, wend)) {
 		printf("ufs: klimt: this kernel's own driver is not used; xnusys is not offered\n");
 		return false;
 	}
@@ -1741,6 +1887,9 @@ ufs_klimt_init(void)
 	ufs_lun[0] = (uint8_t)v[2];
 	ufs_lun_offset[0] = v[4] * 4096ULL;
 	ufs_klimt_bytes = v[5] * 4096ULL;
+	ufs_klimt_write = want_write;
+	ufs_klimt_wfirst = want_write ? wfirst : 0;
+	ufs_klimt_wend = want_write ? wend : 0;
 	ufs_klimt_on = true;            /* (ufs_native_on stays off: ufs_read sends every read here, not to the loader) */
 
 	ufs_bmajor = bdevsw_add(-1, &ufs_bdevsw);
@@ -1756,9 +1905,21 @@ ufs_klimt_init(void)
 		printf("ufs: klimt: no node for ufs_xnusys\n");
 	}
 	(void)devfs_make_node(makedev(ufs_cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "%s", "rufs_xnusys");
+	/*
+	 * The name /var store opens (init/var_store.c, DEVICE): on klimt the Darwin volume is xnusys, so the same
+	 * minor is also /dev/rufs_darwin and /dev/ufs_darwin. Nothing else changes for it.
+	 */
+	(void)devfs_make_node(makedev(ufs_bmajor, 0), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "%s", "ufs_darwin");
+	(void)devfs_make_node(makedev(ufs_cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "%s", "rufs_darwin");
 	ufs_ready = true;
-	printf("ufs: klimt: /dev/ufs_xnusys and /dev/rufs_xnusys, read only: LUN %llu, blocks %llu..%llu of %llu KB, "
+	printf("ufs: klimt: /dev/rufs_xnusys and /dev/rufs_darwin (the same partition), LUN %llu, blocks %llu..%llu of %llu KB, "
 	    "through this kernel's own driver\n", v[2], v[4], v[4] + v[5] - 1, v[5] * 4);
+	if (want_write) {
+		printf("ufs: klimt: ufs_write=1: writes to blocks %llu..%llu only (Darwin image %llu blocks from %llu; "
+		    "the 1 MiB guard is past it); everything else read only\n", wfirst, wend - 1, v[6], v[4]);
+	} else {
+		printf("ufs: klimt: read only (ufs_write=1 not asked for, or no room past the image)\n");
+	}
 	{
 		thread_t th;
 

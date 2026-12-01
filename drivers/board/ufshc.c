@@ -128,6 +128,7 @@ extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
 #define UCD_PRDT            1024
 #define PRD_MAX             (256u << 10)        /* the most one table entry describes */
 #define SLOT_BUFFER_DEFAULT (256u << 10)
+#define KLIMT_BUF           (128u << 10)        /* klimt: each slot's buffer (ufshc_klimt_start); the most one write carries */
 #define BLOCK               4096u               /* the logical block size of every unit here */
 
 #define TIMEOUT_MS          10000
@@ -170,7 +171,9 @@ static bool hc_usable;
 static bool hc_klimt;
 static uint8_t hc_fence_lun;
 static uint64_t hc_fence_first, hc_fence_end;
-static uint32_t hc_leave;                       /* ufs_native_leave=1 (a test): the list left in at the end, for the loader */
+/* klimt, ufs_write=1 only: the blocks of that LUN writes may go to, [hc_wfirst, hc_wend) inside the read fence (0, 0: none) */
+static uint64_t hc_wfirst, hc_wend;
+static uint32_t hc_leave;                      /* ufs_native_leave=1 (a test): the list left in at the end, for the loader */
 static volatile bool hc_in, hc_closed, hc_dead;
 static uint32_t hc_is_in, hc_cnr_in;            /* IS and UTRLCNR when this kernel's list went in */
 static uint64_t hc_requests, hc_errors, hc_bytes, hc_wait_us, hc_refused, hc_most_in_flight, hc_proofs;
@@ -321,6 +324,36 @@ hc_refusal(const uint8_t *upiu, uint32_t dw0, uint32_t lun_mask, bool any_comman
 	}
 }
 
+/*
+ * klimt's write, and no other: WRITE(10) to LUN hc_fence_lun, whole blocks inside [hc_wfirst, hc_wend) (which is itself
+ * inside the read fence). Nothing else with data from the host is ever permitted; reads keep hc_refusal's rules.
+ */
+static bool
+hc_write_permitted(const uint8_t *upiu, uint32_t dw0)
+{
+	const uint8_t *cdb = upiu + 16;
+	uint64_t lba = (uint64_t)cdb[2] << 24 | (uint64_t)cdb[3] << 16 | (uint64_t)cdb[4] << 8 | cdb[5];
+	uint64_t blocks = (uint64_t)cdb[7] << 8 | cdb[8];
+	uint64_t expected = (uint64_t)upiu[12] << 24 | (uint64_t)upiu[13] << 16 | (uint64_t)upiu[14] << 8 | upiu[15];
+
+	return hc_klimt && hc_wend > hc_wfirst && (dw0 & UTRD_CT_MASK) == UTRD_CT_UFS && (dw0 & UTRD_DD_MASK) == UTRD_DD_OUT &&
+	    (upiu[0] & 0x3f) == UPIU_COMMAND && upiu[1] == UPIU_FLAG_WRITE && upiu[2] == hc_fence_lun && (upiu[4] & 0x0f) == 0 &&
+	    cdb[0] == 0x2a && cdb[1] == 0 && cdb[6] == 0 && cdb[9] == 0 && blocks != 0 && blocks * BLOCK <= KLIMT_BUF &&
+	    expected == blocks * BLOCK && lba >= hc_wfirst && lba + blocks <= hc_wend;
+}
+
+static bool ufshc_permitted(const uint8_t *upiu, uint32_t dw0);
+
+/* the write permit of hc_place: the writing one for a host-to-device command, the read whitelist for all others */
+static bool
+hc_cmd_permitted(const uint8_t *upiu, uint32_t dw0)
+{
+	if ((dw0 & UTRD_DD_MASK) == UTRD_DD_OUT) {
+		return hc_write_permitted(upiu, dw0);
+	}
+	return ufshc_permitted(upiu, dw0);
+}
+
 static bool
 ufshc_permitted(const uint8_t *upiu, uint32_t dw0)
 {
@@ -358,6 +391,31 @@ hc_make_read(struct hc_cmd *c, uint8_t lun, uint8_t tag, uint32_t lba, uint32_t 
 	c->upiu[23] = (uint8_t)(blocks >> 8);
 	c->upiu[24] = (uint8_t)blocks;
 	c->dw0 = UTRD_CT_UFS | UTRD_DD_IN;      /* no interrupt, no inline encryption */
+}
+
+/* klimt's WRITE(10), the only command with data from the host; hc_write_permitted says whether it may go in */
+static void
+hc_make_write(struct hc_cmd *c, uint8_t lun, uint8_t tag, uint32_t lba, uint32_t blocks)
+{
+	uint32_t bytes = blocks * BLOCK;
+
+	bzero(c, sizeof(*c));
+	c->upiu[0] = UPIU_COMMAND;
+	c->upiu[1] = UPIU_FLAG_WRITE;
+	c->upiu[2] = lun;
+	c->upiu[3] = tag;
+	c->upiu[12] = (uint8_t)(bytes >> 24);
+	c->upiu[13] = (uint8_t)(bytes >> 16);
+	c->upiu[14] = (uint8_t)(bytes >> 8);
+	c->upiu[15] = (uint8_t)bytes;
+	c->upiu[16] = 0x2a;                     /* WRITE(10) */
+	c->upiu[18] = (uint8_t)(lba >> 24);
+	c->upiu[19] = (uint8_t)(lba >> 16);
+	c->upiu[20] = (uint8_t)(lba >> 8);
+	c->upiu[21] = (uint8_t)lba;
+	c->upiu[23] = (uint8_t)(blocks >> 8);
+	c->upiu[24] = (uint8_t)blocks;
+	c->dw0 = UTRD_CT_UFS | UTRD_DD_OUT;    /* from the host: the buffer is written before the command rings */
 }
 
 static void
@@ -491,7 +549,7 @@ hc_place(struct hc_slot *s, const struct hc_cmd *c, uint32_t bytes)
 {
 	uint32_t n = 0, back[8];
 
-	if (!ufshc_permitted(c->upiu, c->dw0)) {
+	if (!hc_cmd_permitted(c->upiu, c->dw0)) {
 		return EPERM;
 	}
 	hc_put(s->ucd, c->upiu, sizeof(c->upiu));
@@ -521,7 +579,7 @@ hc_place(struct hc_slot *s, const struct hc_cmd *c, uint32_t bytes)
 		back[i] = s->ucd[i];
 	}
 	if (memcmp(back, c->upiu, sizeof(back)) != 0 || s->utrd[0] != c->dw0 ||
-	    !ufshc_permitted((const uint8_t *)back, s->utrd[0])) {
+	    !hc_cmd_permitted((const uint8_t *)back, s->utrd[0])) {
 		hc_say("ufs: native: slot %u does not hold what was put in it: not rung\n", s->number);
 		hc_refused++;
 		return EPERM;
@@ -859,6 +917,47 @@ ufshc_read(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len)
 		}
 	}
 	return error;
+}
+
+/*
+ * klimt, ufs_write=1: one WRITE(10) of n blocks of LUN lun at lba (absolute), from src. The fence is hc_wfirst..hc_wend,
+ * checked here and again in hc_write_permitted before the command goes into a slot. Returns when the controller is done.
+ */
+int
+ufshc_write_klimt(uint8_t lun, uint64_t lba, uint32_t blocks, const uint8_t *src)
+{
+	uint32_t bytes = blocks * BLOCK;
+	struct hc_slot *s;
+	struct hc_cmd c;
+	int e, r;
+
+	if (!hc_klimt || !hc_usable || !hc_in || hc_dead || hc_closed) {
+		return ENXIO;
+	}
+	if (blocks == 0 || bytes > KLIMT_BUF || lun != hc_fence_lun || lba < hc_wfirst || lba + blocks > hc_wend) {
+		hc_refused++;
+		return EACCES;
+	}
+	s = hc_take(true);
+	if (s == NULL) {
+		return ENXIO;
+	}
+	memcpy(s->data, src, bytes);
+	FlushPoC_DcacheRegion((vm_offset_t)s->data, (size_t)bytes);
+	hc_make_write(&c, lun, (uint8_t)s->number, (uint32_t)lba, blocks);
+	e = hc_place(s, &c, bytes);
+	if (e == 0) {
+		e = hc_ring(s);
+	}
+	if (e != 0) {
+		hc_give(s);
+		return e;
+	}
+	r = hc_complete(s, "klimt write", false);
+	if (r != ETIMEDOUT) {
+		hc_give(s);                             /* (a slot that never came back is not used again) */
+	}
+	return r;
 }
 
 /* ---- the proof, and the switches ---- */
@@ -1364,13 +1463,13 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 #define KLIMT_UCD_SIZE      0x480u                  /* UCD_PRDT + 16 PRD entries for a 128 KB buffer, rounded to 128 */
 #define KLIMT_DATA_OFF      0x10000u
 #define KLIMT_DATA_STRIDE   0x20000u
-#define KLIMT_BUF           (128u << 10)
 
 static volatile uint32_t klimt_take_back, klimt_list_in, klimt_cnr;
 static uint32_t klimt_switched_in, klimt_switched_out;
 
 bool
-ufshc_klimt_start(uint64_t hc_pa, uint64_t window_pa, uint8_t lun, uint64_t first, uint64_t blocks)
+ufshc_klimt_start(uint64_t hc_pa, uint64_t window_pa, uint8_t lun, uint64_t first, uint64_t blocks, uint64_t wfirst,
+    uint64_t wend)
 {
 	vm_offset_t area;
 	uint32_t cap, hce, hcs, is, db, lo, hi;
@@ -1473,6 +1572,13 @@ ufshc_klimt_start(uint64_t hc_pa, uint64_t window_pa, uint8_t lun, uint64_t firs
 	hc_fence_lun = lun;
 	hc_fence_first = first;
 	hc_fence_end = first + blocks;
+	/* the write fence, inside the read fence; empty unless the caller (ufs_write=1) asks for one */
+	if (wend > wfirst && wfirst >= first && wend <= first + blocks) {
+		hc_wfirst = wfirst;
+		hc_wend = wend;
+	} else {
+		hc_wfirst = hc_wend = 0;
+	}
 	{
 		thread_t th;
 
