@@ -10,6 +10,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <sys/stat.h>
 
 #include "GL/gl.h"
 #include "glapi/glapi.h"
@@ -121,6 +123,17 @@ osmesa_screen(void)
 {
 	if (fscreen != NULL) {
 		return fscreen;
+	}
+	/* in-boot shader cache: one file, under the boot-persistent tmp, unless the caller picked a dir */
+	if (getenv("MESA_SHADER_CACHE_DIR") == NULL) {
+		static const char cache_dir[] = "/private/var/tmp/hakios-shader-cache";
+		if (mkdir(cache_dir, 0700) == 0 || errno == EEXIST) {
+			setenv("MESA_SHADER_CACHE_DIR", cache_dir, 0);
+			setenv("MESA_DISK_CACHE_SINGLE_FILE", "1", 0);
+			printf("hakios-osmesa: shader cache %s\n", cache_dir);
+		} else {
+			fprintf(stderr, "hakios-osmesa: no shader cache (%s: %s)\n", cache_dir, strerror(errno));
+		}
 	}
 	int fd = hakios_drm_open();
 	if (fd < 0) {
