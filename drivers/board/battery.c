@@ -477,36 +477,49 @@ battery_thread(__unused void *parameter, __unused wait_result_t result)
 #define KLIMT_PERIOD_MS         10000U
 #define KLIMT_LINES             30U
 #define KLIMT_CHARGE_FAST       4U              /* the charger's IC_STAT for fast charging (mt6379_chg.c) */
+#define KLIMT_RAW_LINES         10U             /* the raw bytes of the first reads, one line a period */
+#define KLIMT_MV_MIN            3000
+#define KLIMT_MV_MAX            4600
+#define KLIMT_TENTHS_C_MIN      (-200)          /* -20 C */
+#define KLIMT_TENTHS_C_MAX      700             /* 70 C */
 
 extern int hakios_mtk_i2c_read_reg(uint8_t addr7, uint8_t reg, uint8_t *buf, unsigned len);
 extern int hakios_mt6379_status(uint8_t *ic_stat, int *plug);
 
-/* one 16-bit little-endian word of the gauge's register reg; 0, or the errno of the read */
+/* one 16-bit little-endian word of the gauge's register reg, its two bytes in raw; 0, or the errno of the read */
 static int
-klimt_gauge_word(uint8_t reg, uint16_t *out)
+klimt_gauge_word(uint8_t reg, uint16_t *out, uint8_t raw[2])
 {
-	uint8_t b[2];
-	int err = hakios_mtk_i2c_read_reg(KLIMT_GAUGE_ADDR, reg, b, 2U);
+	int err = hakios_mtk_i2c_read_reg(KLIMT_GAUGE_ADDR, reg, raw, 2U);
 
 	if (err == 0) {
-		*out = (uint16_t)(b[0] | (b[1] << 8));
+		*out = (uint16_t)(raw[0] | (raw[1] << 8));
 	}
 	return err;
 }
+
+static unsigned klimt_raw_lines;
 
 static void
 klimt_battery_tick(unsigned *lines)
 {
 	struct loader_battery s;
 	uint16_t rsoc = 0, mv = 0, temp = 0, cur = 0;
+	uint8_t raw[4][2];
 	uint8_t ic_stat = 0;
 	int plug = 0, err, tenths_c, charging;
 
 	memset(&s, 0, sizeof(s));
-	err = klimt_gauge_word(KLIMT_GAUGE_RSOC, &rsoc);
-	if (err == 0) err = klimt_gauge_word(KLIMT_GAUGE_VOLT, &mv);
-	if (err == 0) err = klimt_gauge_word(KLIMT_GAUGE_CURRENT, &cur);
-	if (err == 0) err = klimt_gauge_word(KLIMT_GAUGE_TEMP, &temp);
+	memset(raw, 0, sizeof(raw));
+	err = klimt_gauge_word(KLIMT_GAUGE_RSOC, &rsoc, raw[0]);
+	if (err == 0) err = klimt_gauge_word(KLIMT_GAUGE_VOLT, &mv, raw[1]);
+	if (err == 0) err = klimt_gauge_word(KLIMT_GAUGE_CURRENT, &cur, raw[2]);
+	if (err == 0) err = klimt_gauge_word(KLIMT_GAUGE_TEMP, &temp, raw[3]);
+	if (klimt_raw_lines < KLIMT_RAW_LINES) {
+		klimt_raw_lines++;
+		printf("battery: raw rsoc %02x%02x volt %02x%02x cur %02x%02x temp %02x%02x errno %d\n",
+		    raw[0][0], raw[0][1], raw[1][0], raw[1][1], raw[2][0], raw[2][1], raw[3][0], raw[3][1], err);
+	}
 	if (err != 0) {
 		if (*lines < KLIMT_LINES) {
 			(*lines)++;
@@ -520,6 +533,16 @@ klimt_battery_tick(unsigned *lines)
 	}
 	/* (temperature: tenths of a kelvin to whole degrees C; the loader's current is the other way round from the gauge's) */
 	tenths_c = (int)temp - 2731;
+	/* sanity gate: a value outside its range is a bad read, and nothing is reported from it */
+	if ((int)mv < KLIMT_MV_MIN || (int)mv > KLIMT_MV_MAX || rsoc > 100 ||
+	    tenths_c < KLIMT_TENTHS_C_MIN || tenths_c > KLIMT_TENTHS_C_MAX) {
+		if (*lines < KLIMT_LINES) {
+			(*lines)++;
+			printf("battery: gauge values out of range (mv %d soc %d temp %d.%dC): nothing reported\n", (int)mv,
+			    (int)rsoc, tenths_c / 10, (tenths_c < 0 ? -tenths_c : tenths_c) % 10);
+		}
+		return;
+	}
 	charging = ic_stat == KLIMT_CHARGE_FAST;
 	s.magic = LOADER_BATTERY_MAGIC;
 	s.version = LOADER_BATTERY_VERSION;
