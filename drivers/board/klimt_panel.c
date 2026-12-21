@@ -26,6 +26,7 @@
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -41,6 +42,7 @@
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void thread_terminate_self(void);        /* the diagnostic thread's exit; not visible through kern/thread.h here */
+extern void thread_set_thread_name(thread_t thread, const char *name);
 
 /* Called by the framebuffer (drivers/iokit/MiniIOMobileFramebuffer.cpp) */
 bool hakios_panel_frame_begin(uint32_t us_max);
@@ -51,6 +53,9 @@ bool hakios_panel_db_wanted(void);
 void hakios_panel_db_attach(uint8_t * front, uint8_t * back, uint64_t back_pa);
 uint8_t * hakios_panel_back_buffer(void);
 uint64_t hakios_panel_back_pa(void);
+bool hakios_panel_te_ticks(uint64_t *last_rise_abs, uint64_t *period_us);
+uint8_t * hakios_panel_async_wait_back(uint32_t us_max);
+void hakios_panel_async_commit(void);
 
 #define PANEL_CTL_MAGIC         0x48434c4bU     /* the shim's refresh control word: "KLCH" */
 #define PANEL_CTL_OWNS          4U              /* offsets in it */
@@ -72,6 +77,8 @@ static const uint64_t panel_trigger_block[3] = { 0x32020000ULL, 0x32420000ULL, 0
 #define PANEL_BUSY_DIAG_READS   1000000U        /* ... and its read bound */
 #define PANEL_NEVER_BUSY        20U             /* transfers with no busy bit seen, before the fallback */
 #define PANEL_TIMER_MS          250U
+#define PANEL_TEXT_MS           30U             /* the timer's step, and its period while the text console draws */
+extern uint32_t hakios_vc_text_drawn;
 #define PANEL_STATS_US          5000000ULL
 #define PANEL_STATS_LINES       24U
 #define PANEL_TE_OFF            0x220U          /* the TE word in the pinctrl "gpio" page (0x1002d000) */
@@ -80,9 +87,11 @@ static const uint64_t panel_trigger_block[3] = { 0x32020000ULL, 0x32420000ULL, 0
 #define PANEL_TE_LEAD_US        300ULL          /* the sleep before the predicted edge ends this far before it */
 #define PANEL_TE_DEADLINE_US    10000ULL        /* a wait for the edge gives up after this */
 #define PANEL_TE_MAX_READS      4000000U        /* ... or after this many reads */
+#define PANEL_ASYNC_WAIT_US     16000U          /* transfer wait budget inside async presenter thread */
 
 static LCK_GRP_DECLARE(panel_grp, "hakios-panel");
 static LCK_MTX_DECLARE(panel_mtx, &panel_grp);
+static LCK_MTX_DECLARE(panel_async_mtx, &panel_grp);    /* never nested with panel_mtx */
 
 /*
  * Double buffering (boot-arg panel_db, default on): the display engine scans out the address held in one register. The
@@ -145,6 +154,7 @@ static struct {
 	bool te_on;             /* triggers wait for the TE rising edge (boot-arg panel_te, default on) */
 	vm_offset_t te;         /* the TE word, mapped */
 	uint64_t te_last_us;    /* when the last rising edge was seen (0: none yet) */
+	uint64_t te_last_abs;   /* mach_absolute_time() of the last TE rising edge (atomic release/acquire) */
 	uint64_t te_wait_sum, te_wait_max;      /* how long a trigger waited for the edge (us) */
 	uint32_t te_waits;
 	uint32_t te_misses;     /* waits that ran out before the edge */
@@ -162,6 +172,8 @@ static struct {
 	uint64_t db_pa[2];      /* their physical addresses (the second one below 2^36, 4 KB aligned) */
 	uint32_t db_cur;        /* the one the panel reads: index into db_va and db_pa */
 	bool clear;             /* the last frame_begin() ended with the transfer in flight over (not timed out) */
+	bool async_on;          /* async double-buffer presenter thread active (boot-arg panel_async, default on) */
+	bool pending_flip;      /* guarded by panel_async_mtx (atomic mirror for panel_timer) */
 } P;
 
 static inline bool
@@ -240,6 +252,7 @@ panel_te_wait_locked(void)
 	uint64_t deadline = began + PANEL_TE_DEADLINE_US;
 	uint64_t predicted = 0;
 	uint64_t rise = 0;
+	uint64_t rise_abs = 0;
 	uint32_t reads = 0;
 	bool armed = false;
 
@@ -266,6 +279,7 @@ panel_te_wait_locked(void)
 		if (((v >> PANEL_TE_BIT) & 1U) == 0) {
 			armed = true;
 		} else if (armed) {
+			rise_abs = mach_absolute_time();
 			rise = now;
 			break;
 		}
@@ -278,6 +292,7 @@ panel_te_wait_locked(void)
 	}
 	if (rise != 0) {
 		P.te_last_us = rise;
+		__atomic_store_n(&P.te_last_abs, rise_abs, __ATOMIC_RELEASE);
 	} else {
 		P.te_misses++;
 	}
@@ -460,13 +475,10 @@ panel_db_disable_locked(const char *why)
 	hakios_say("panel-db: disabled (%s)\n", why);
 }
 
-/* The framebuffer is written: trigger the panel with it, and release the lock taken by hakios_panel_frame_begin(). */
-void
-hakios_panel_frame_end(bool held)
+/* Flip double-buffer register (when clear), trigger panel present, and emit periodic stats. Lock held. */
+static void
+panel_flip_and_present_locked(void)
 {
-	if (!held) {
-		return;
-	}
 	if (P.db_on && P.clear) {
 		/* the transfer in flight is over (the lock is held): the panel reads the other framebuffer from this trigger on */
 		bool trial;
@@ -499,7 +511,97 @@ hakios_panel_frame_end(bool held)
 	}
 	panel_present();
 	panel_stats();
+}
+
+/* The framebuffer is written: trigger the panel with it, and release the lock taken by hakios_panel_frame_begin(). */
+void
+hakios_panel_frame_end(bool held)
+{
+	if (!held) {
+		return;
+	}
+	panel_flip_and_present_locked();
 	lck_mtx_unlock(&panel_mtx);
+}
+
+/* Returns exact mach_absolute_time() of the last TE rising edge and its period in us (false if unavailable). */
+bool
+hakios_panel_te_ticks(uint64_t *last_rise_abs, uint64_t *period_us)
+{
+	uint64_t t;
+
+	if (!P.on || !P.te_on) {
+		return false;
+	}
+	t = __atomic_load_n(&P.te_last_abs, __ATOMIC_ACQUIRE);
+	if (t == 0) {
+		return false;
+	}
+	*last_rise_abs = t;
+	*period_us = PANEL_TE_PERIOD_US;
+	return true;
+}
+
+/*
+ * Wait until any previous async present has flipped and started on the wire (releasing the opposite buffer for CPU writes),
+ * then return the non-displayed panel back buffer VA. Returns NULL when async double-buffering is off or timed out.
+ */
+uint8_t *
+hakios_panel_async_wait_back(uint32_t us_max)
+{
+	uint64_t delta, deadline;
+	uint8_t * back = NULL;
+
+	if (!P.on || !P.async_on || !P.db_on) {
+		return NULL;
+	}
+	nanoseconds_to_absolutetime((uint64_t)us_max * NSEC_PER_USEC, &delta);
+	deadline = mach_absolute_time() + delta;
+	lck_mtx_lock(&panel_async_mtx);
+	while (P.pending_flip) {
+		if (lck_mtx_sleep_deadline(&panel_async_mtx, LCK_SLEEP_DEFAULT, (event_t)&P.pending_flip,
+		    THREAD_UNINT, deadline) == THREAD_TIMED_OUT) {
+			break;
+		}
+	}
+	if (!P.pending_flip && P.db_on) {
+		back = P.db_va[P.db_cur ^ 1];
+	}
+	lck_mtx_unlock(&panel_async_mtx);
+	return back;
+}
+
+/* Signal the async presenter thread to wait for previous DSI transfer, flip to the new buffer, and trigger DSI0 on TE. */
+void
+hakios_panel_async_commit(void)
+{
+	__builtin_arm_dsb(0xF);
+	lck_mtx_lock(&panel_async_mtx);
+	__atomic_store_n(&P.pending_flip, true, __ATOMIC_RELEASE);
+	thread_wakeup((event_t)&P.pending_flip);
+	lck_mtx_unlock(&panel_async_mtx);
+}
+
+static void
+panel_presenter(__unused void *parameter, __unused wait_result_t result)
+{
+	for (;;) {
+		lck_mtx_lock(&panel_async_mtx);
+		while (!P.pending_flip) {
+			lck_mtx_sleep(&panel_async_mtx, LCK_SLEEP_DEFAULT, (event_t)&P.pending_flip, THREAD_UNINT);
+		}
+		lck_mtx_unlock(&panel_async_mtx);
+
+		lck_mtx_lock(&panel_mtx);
+		panel_wait_locked(PANEL_ASYNC_WAIT_US);
+		panel_flip_and_present_locked();
+		lck_mtx_unlock(&panel_mtx);
+
+		lck_mtx_lock(&panel_async_mtx);
+		__atomic_store_n(&P.pending_flip, false, __ATOMIC_RELEASE);
+		thread_wakeup((event_t)&P.pending_flip);
+		lck_mtx_unlock(&panel_async_mtx);
+	}
 }
 
 bool
@@ -574,20 +676,33 @@ hakios_panel_back_buffer(void)
 static void
 panel_timer(__unused void *parameter, __unused wait_result_t result)
 {
+	uint32_t text_shown = 0;
+
 	for (;;) {
 		uint64_t now;
+		uint32_t text = __atomic_load_n(&hakios_vc_text_drawn, __ATOMIC_ACQUIRE);
+		uint64_t period_ms = text != text_shown ? PANEL_TEXT_MS : PANEL_TIMER_MS;
 
-		sleep_ms(PANEL_TIMER_MS);
+		/* the text console paints 30 times a second (osfmk/console/video_console.c): shown as often while it does */
+		for (uint32_t slept = 0; slept < period_ms; slept += PANEL_TEXT_MS) {
+			sleep_ms(PANEL_TEXT_MS);
+			text = __atomic_load_n(&hakios_vc_text_drawn, __ATOMIC_ACQUIRE);
+			if (text != text_shown) {
+				period_ms = PANEL_TEXT_MS;
+			}
+		}
 		P.beat++;
 		wr(P.ctl + PANEL_CTL_BEAT, P.beat);
 		lck_mtx_lock(&panel_mtx);
 		now = now_us();
-		if (now - P.presented_us >= PANEL_TIMER_MS * 1000ULL &&
+		if (!__atomic_load_n(&P.pending_flip, __ATOMIC_ACQUIRE) &&
+		    now - P.presented_us >= period_ms * 1000ULL &&
 		    (!P.inflight || panel_transfer_over(now - P.sent_us))) {
 			if (P.inflight) {
 				panel_transfer_end(now);
 			}
 			panel_present();
+			text_shown = text;
 		}
 		panel_stats();
 		lck_mtx_unlock(&panel_mtx);
@@ -908,6 +1023,7 @@ void
 hakios_panel_init(void)
 {
 	uint32_t te_arg = 1;
+	uint32_t async_arg = 1;
 	uint32_t diag = 0;
 	thread_t thread;
 
@@ -935,6 +1051,12 @@ hakios_panel_init(void)
 		return;
 	}
 	thread_deallocate(thread);
+	(void)PE_parse_boot_argn("panel_async", &async_arg, sizeof(async_arg));
+	if (async_arg != 0 && kernel_thread_start(panel_presenter, NULL, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "klimt-panel-presenter");
+		thread_deallocate(thread);
+		P.async_on = true;
+	}
 	lck_mtx_lock(&panel_mtx);
 	/* a transfer the shim started is let finish before the first trigger of ours (bounded: 100 steps of 200 us) */
 	for (unsigned i = 0; i < 100 && panel_busy(); i++) {
@@ -944,8 +1066,8 @@ hakios_panel_init(void)
 	P.on = true;
 	(void) panel_db_once_locked();  /* the scan, unless the framebuffer's start already ran it (its result is kept) */
 	lck_mtx_unlock(&panel_mtx);
-	hakios_say("panel: Darwin triggers the panel (the shim kicks the watchdog only); TE wait %s\n",
-	    P.te_on ? "on" : "off (panel_te=0)");
+	hakios_say("panel: Darwin triggers the panel (the shim kicks the watchdog only); TE wait %s; async=%s\n",
+	    P.te_on ? "on" : "off (panel_te=0)", P.async_on ? "on" : "off");
 	if (PE_parse_boot_argn("panel_te_diag", &diag, sizeof(diag)) && diag != 0 &&
 	    kernel_thread_start(panel_te_diag, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);

@@ -414,6 +414,7 @@ defaultBytesPerElement(uint32_t format)
 	case FOURCC('y', 'u', 'v', 'f'):
 	case FOURCC('L', '0', '1', '6'):
 	case FOURCC('L', '0', '0', 'h'):
+	case FOURCC('L', 'A', '0', '8'):
 		return 2;
 	case FOURCC('R', 'G', 'h', 'A'):
 		return 8;
@@ -558,6 +559,9 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		*error = kIOReturnNoMemory;
 		return NULL;
 	}
+	s->maliClient = 0;
+	s->maliGen = 0;
+	s->maliQueues = 0;
 	info = &s->info;
 
 	planeInfo = onePlane ? NULL : OSDynamicCast(OSArray, props->getObject("IOSurfacePlaneInfo"));
@@ -644,6 +648,9 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	if (bpr == 0) {
 		bpr = planeCount ? s->planes[0].bytesPerRow
 		    : alignUp((uint64_t) ((width + ew - 1) / ew) * bpe, MINISURF_ROW_ALIGN);
+	}
+	if (wrapped == NULL && planeCount == 0 && bpe == 4 && (bpr & (MINISURF_ROW_ALIGN - 1)) != 0) {
+		bpr = alignUp(bpr, MINISURF_ROW_ALIGN);
 	}
 	/*
 	 * A surface around its maker's memory gets a copy of that memory (`snapshot`, below) with four

@@ -35,6 +35,7 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
 extern processor_t thread_bind(processor_t processor);
 extern int hakios_bind_core(unsigned n);                /* osfmk/arm64/psci_smp.c: the n-th processor that is up, bound to */
+extern void hakios_lvts_read(uint32_t *cpu_raw, uint32_t *gpu_raw, uint32_t *soc_raw);
 
 #define CPUFREQ_MTK_BLOCK_PA    0x0c2c0000ULL   /* the three blocks lie in this 8 KB */
 #define CPUFREQ_MTK_BLOCK_SIZE  0x2000U
@@ -54,15 +55,25 @@ extern int hakios_bind_core(unsigned n);                /* osfmk/arm64/psci_smp.
 #define CPUFREQ_MTK_LATER_US    30000000U
 #define CPUFREQ_MTK_CHAIN_ADDS  200000U
 #define CPUFREQ_MTK_RUNS        3U
+#define CPUFREQ_MTK_GOV_MS      100U
 
-static const struct cpufreq_mtk_domain {
+struct cpufreq_mtk_domain {
 	uint32_t phys;          /* the block */
 	uint32_t top_mhz;       /* its cluster's highest frequency: the table's first row must be it */
-	uint32_t target_mhz;    /* what the cluster is asked for */
-} domains[CPUFREQ_MTK_DOMAINS] = {
-	{ 0x0c2c0f20, 2400, 2000 },     /* cpu0-3 */
-	{ 0x0c2c1040, 3300, 2500 },     /* cpu4-6 */
-	{ 0x0c2c1160, 3730, 2600 },     /* cpu7 */
+	uint32_t target_mhz;    /* current requested frequency */
+};
+
+static struct cpufreq_mtk_domain domains[CPUFREQ_MTK_DOMAINS] = {
+	{ 0x0c2c0f20, 2400, 2400 },     /* cpu0-3 (A720) */
+	{ 0x0c2c1040, 3300, 3200 },     /* cpu4-6 (X4) */
+	{ 0x0c2c1160, 3730, 3600 },     /* cpu7   (X925) */
+};
+
+static const uint32_t cpu_tier_mhz[4][CPUFREQ_MTK_DOMAINS] = {
+	{ 2400, 3200, 3600 }, /* Cool */
+	{ 2200, 3000, 3300 }, /* Warm */
+	{ 2000, 2600, 2900 }, /* Hot */
+	{ 1500, 1900, 2100 }, /* Critical */
 };
 
 struct cpufreq_mtk_state {
@@ -77,6 +88,16 @@ static unsigned
 cluster_of(unsigned cpu)
 {
 	return cpu < 4 ? 0 : (cpu < 7 ? 1 : 2);
+}
+
+/* Logical CPU index in XNU when Core 3 is reserved by the bootloader (cpus=7): 0..2=A720, 3..5=X4, 6=X925 */
+static unsigned
+logical_cluster_of(unsigned cpu, bool seven_cpus)
+{
+	if (!seven_cpus) {
+		return cluster_of(cpu);
+	}
+	return cpu < 3 ? 0 : (cpu < 6 ? 1 : 2);
 }
 
 /* the table of a block: read, logged, and whether it is the known one */
@@ -172,13 +193,14 @@ log_measure(const char *label, const uint32_t mhz[CPUFREQ_MTK_CPUS], const bool 
 	char line[256];
 	unsigned len = 0;
 	bool ok = true;
+	bool seven_cpus = !present[7];
 
 	for (unsigned c = 0; c < CPUFREQ_MTK_CPUS; c++) {
 		if (!present[c]) {
 			continue;
 		}
 		len += (unsigned)snprintf(line + len, sizeof(line) - len, " cpu%u=%u", c, mhz[c]);
-		if (mhz[c] * 100U < domains[cluster_of(c)].target_mhz * 85U) {
+		if (mhz[c] * 100U < domains[logical_cluster_of(c, seven_cpus)].target_mhz * 85U) {
 			ok = false;
 		}
 	}
@@ -196,6 +218,56 @@ fdvfs_word(unsigned cpu)
 	uint32_t khz = domains[cluster_of(cpu)].target_mhz * 1000U;
 
 	return (khz + 26000U - 1U) / 26000U;
+}
+
+static void
+apply_cpu_targets(struct cpufreq_mtk_state st[CPUFREQ_MTK_DOMAINS], vm_offset_t fdvfs, bool use_fdvfs)
+{
+	if (use_fdvfs) {
+		for (unsigned c = 0; c < CPUFREQ_MTK_CPUS; c++) {
+			wr(fdvfs + 4U * c, fdvfs_word(c));
+		}
+	} else {
+		for (unsigned d = 0; d < CPUFREQ_MTK_DOMAINS; d++) {
+			uint32_t want = 0;
+
+			if (!st[d].usable) {
+				continue;
+			}
+			while (want + 1U < st[d].n && st[d].mhz[want] > domains[d].target_mhz) {
+				want++;
+			}
+			if (!(rd(st[d].reg + CPUFREQ_MTK_ENABLE) & 1U)) {
+				wr(st[d].reg + CPUFREQ_MTK_ENABLE, 1U);
+			}
+			wr(st[d].reg + CPUFREQ_MTK_PERF, want);
+		}
+	}
+}
+
+/* Compute next thermal tier (0=cool .. 3=critical) with 0x60-count LVTS hysteresis. */
+static unsigned
+eval_thermal_tier(unsigned cur_tier, uint32_t raw_min)
+{
+	if (raw_min < 0x1000U) {
+		return cur_tier;
+	}
+	if (raw_min < 0x3500U) {
+		return 3U;
+	}
+	if (raw_min < 0x3640U) {
+		return (cur_tier == 3U && raw_min < 0x3500U + 0x60U) ? 3U : 2U;
+	}
+	if (raw_min < 0x3780U) {
+		if (cur_tier >= 2U && raw_min < 0x3640U + 0x60U) {
+			return 2U;
+		}
+		return 1U;
+	}
+	if (cur_tier >= 1U && raw_min < 0x3780U + 0x60U) {
+		return 1U;
+	}
+	return 0U;
 }
 
 static void
@@ -280,14 +352,50 @@ cpufreq_mtk_thread(__unused void *parameter, __unused wait_result_t result)
 	measure_all(mhz_after, present);
 	log_measure("MHz after", mhz_after, present, true);
 
-	sleep_us(CPUFREQ_MTK_LATER_US);
-	measure_all(mhz_after, present);
-	log_measure("MHz at 30 s", mhz_after, present, false);
+	unsigned tier = 0U;
+	uint32_t ticks = 0U;
+	bool logged30 = false, logged60 = false;
 
-	sleep_us(CPUFREQ_MTK_LATER_US);
-	measure_all(mhz_after, present);
-	log_measure("MHz at 60 s", mhz_after, present, false);
+	for (;;) {
+		uint32_t cpu_raw = 0U, soc_raw = 0U, hottest_raw = 0U;
+		unsigned next_tier;
 
+		sleep_ms(CPUFREQ_MTK_GOV_MS);
+		ticks++;
+		hakios_lvts_read(&cpu_raw, NULL, &soc_raw);
+		if (cpu_raw < 0x1000U) {
+			cpu_raw = 0U;
+		}
+		if (soc_raw < 0x1000U) {
+			soc_raw = 0U;
+		}
+		if (cpu_raw != 0U && soc_raw != 0U) {
+			hottest_raw = cpu_raw < soc_raw ? cpu_raw : soc_raw;
+		} else {
+			hottest_raw = cpu_raw != 0U ? cpu_raw : soc_raw;
+		}
+		next_tier = eval_thermal_tier(tier, hottest_raw);
+		if (next_tier != tier) {
+			tier = next_tier;
+			for (unsigned d = 0; d < CPUFREQ_MTK_DOMAINS; d++) {
+				domains[d].target_mhz = cpu_tier_mhz[tier][d];
+			}
+			apply_cpu_targets(st, fdvfs, use_fdvfs);
+			hakios_say("mtk cpufreq: thermal tier %u (%u/%u/%u MHz, lvts cpu=%#x soc=%#x)\n",
+			    tier, domains[0].target_mhz, domains[1].target_mhz, domains[2].target_mhz,
+			    cpu_raw, soc_raw);
+		}
+		if (!logged30 && ticks * CPUFREQ_MTK_GOV_MS >= 30000U) {
+			logged30 = true;
+			measure_all(mhz_after, present);
+			log_measure("MHz at 30 s", mhz_after, present, false);
+		}
+		if (!logged60 && ticks * CPUFREQ_MTK_GOV_MS >= 60000U) {
+			logged60 = true;
+			measure_all(mhz_after, present);
+			log_measure("MHz at 60 s", mhz_after, present, false);
+		}
+	}
 	thread_terminate(current_thread());
 }
 

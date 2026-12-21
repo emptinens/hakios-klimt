@@ -244,7 +244,7 @@ SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_write_refused, CTLFLAG_RD | CTLFLAG_LOCK
 static int
 ufs_sysctl_var_save(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
-	int value = ufs_var_save, error;
+	int value = ufs_var_save, prev = ufs_var_save, error;
 
 	error = sysctl_io_number(req, value, sizeof(value), &value, NULL);
 	if (error != 0 || req->newptr == 0) {
@@ -259,6 +259,7 @@ ufs_sysctl_var_save(__unused struct sysctl_oid *oidp, __unused void *arg1, __unu
 	} else {
 		return EINVAL;
 	}
+	printf("var_store: kernel var_save %d -> %d (pid %d)\n", prev, ufs_var_save, proc_selfpid());
 	return 0;
 }
 
@@ -903,7 +904,7 @@ ufs_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused proc
 {
 	uint32_t part = (uint32_t)minor(dev), native;
 
-	if (!ufs_ready || part >= ufs_parts) {
+	if (!ufs_ready || part >= ufs_parts || ufs_buffer_size == 0) {
 		return ENXIO;
 	}
 	native = ufs_page->part[part].block_size;
@@ -963,7 +964,7 @@ ufs_cread(dev_t dev, struct uio *uio, __unused int ioflag)
 	uint8_t *bounce;
 	int error = 0;
 
-	if (!ufs_ready || part >= ufs_parts) {
+	if (!ufs_ready || part >= ufs_parts || ufs_buffer_size == 0) {
 		return ENXIO;
 	}
 	size = ufs_part_bytes(part);
@@ -1177,7 +1178,9 @@ hakios_var_save_on_return(void)
 	uint32_t ms = VAR_SAVE_MS;
 	uint64_t waited = 0;
 
-	if (!ufs_ready || ufs_write_part < 0 || ufs_var_save != VAR_SAVE_IDLE) {
+	printf("var_store: return check ready=%d wpart=%d klimt=%d/%d var_save=%d\n",
+	    ufs_ready, ufs_write_part, ufs_klimt_on, ufs_klimt_write, ufs_var_save);
+	if (!ufs_ready || (ufs_write_part < 0 && !(ufs_klimt_on && ufs_klimt_write)) || ufs_var_save != VAR_SAVE_IDLE) {
 		return;
 	}
 	PE_parse_boot_argn("var_save_ms", &ms, sizeof(ms));
@@ -1796,7 +1799,8 @@ ufs_klimt_selftest(__unused void *arg, __unused wait_result_t wr)
 	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
 	printf("ufs: klimt: read %llu MB in %llu ms: %llu KB/s\n", done >> 20, ns / 1000000,
 	    ns != 0 ? (done / 1024) * NSEC_PER_SEC / ns : 0);
-	if (ufs_klimt_write) {
+	char vs_arg[8] = "";
+	if (ufs_klimt_write && !PE_parse_boot_arg_str("var_store", vs_arg, sizeof(vs_arg))) {
 		/* ufs_write=1: one block at the write fence's start, written, read back, put back, read back again */
 		uint64_t boff = (ufs_klimt_wfirst - ufs_lun_offset[0] / 4096) * 4096ULL;
 		uint8_t *tb = kalloc_data(3 * 4096, Z_WAITOK);
@@ -1880,8 +1884,10 @@ ufs_klimt_init(void)
 	ufs_klimt_page.part[0].blocks = v[5];
 	ufs_klimt_page.part[0].start_lba = v[4];
 	ufs_klimt_page.part[0].lun = (uint8_t)v[2];
+	ufs_klimt_page.buffer_size = UFS_KLIMT_WBLOCKS * 4096;
 	ufs_page = &ufs_klimt_page;
 	ufs_parts = 1;
+	ufs_buffer_size = ufs_klimt_page.buffer_size;
 	ufs_bsize[0] = 4096;
 	memset(ufs_lun, 0xff, sizeof(ufs_lun));
 	ufs_lun[0] = (uint8_t)v[2];

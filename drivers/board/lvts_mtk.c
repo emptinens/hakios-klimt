@@ -68,6 +68,7 @@ group_of(uint32_t n)
 }
 
 static vm_offset_t lvts_base[LVTS_BLOCKS];
+static uint32_t lvts_latest[GROUP_COUNT];
 
 /* sensor n's raw code, 16 bits, from the block's readings */
 static uint32_t
@@ -77,6 +78,56 @@ sensor_raw(uint32_t n)
 	uint32_t msr = rd(lvts_base[block] + LVTS_MSR0 + 4U * (k / 2U));
 
 	return (msr >> (16U * (k & 1U))) & 0xffffU;
+}
+
+static void
+lvts_sample(uint32_t hottest[GROUP_COUNT])
+{
+	for (unsigned g = 0; g < GROUP_COUNT; g++) {
+		hottest[g] = 0;
+	}
+	for (uint32_t n = 0; n < LVTS_SENSORS; n++) {
+		enum lvts_group g = group_of(n);
+		uint32_t raw;
+
+		if (g == GROUP_OTHER || lvts_base[n / LVTS_SENSORS_PER_BLOCK] == 0) {
+			continue;
+		}
+		raw = sensor_raw(n);
+		/* MTK LVTS raw ADC decreases as temperature rises: minimum non-zero raw is hottest. */
+		if (raw > 0U && (hottest[g] == 0U || raw < hottest[g])) {
+			hottest[g] = raw;
+		}
+	}
+	for (unsigned g = 0; g < GROUP_COUNT; g++) {
+		__atomic_store_n(&lvts_latest[g], hottest[g], __ATOMIC_RELEASE);
+	}
+}
+
+void hakios_lvts_read(uint32_t *cpu_raw, uint32_t *gpu_raw, uint32_t *soc_raw);
+void
+hakios_lvts_read(uint32_t *cpu_raw, uint32_t *gpu_raw, uint32_t *soc_raw)
+{
+	uint32_t c = __atomic_load_n(&lvts_latest[GROUP_CPU], __ATOMIC_ACQUIRE);
+	uint32_t g = __atomic_load_n(&lvts_latest[GROUP_GPU], __ATOMIC_ACQUIRE);
+	uint32_t s = __atomic_load_n(&lvts_latest[GROUP_SOC], __ATOMIC_ACQUIRE);
+
+	if (c == 0U && s == 0U) {
+		uint32_t tmp[GROUP_COUNT];
+		lvts_sample(tmp);
+		c = tmp[GROUP_CPU];
+		g = tmp[GROUP_GPU];
+		s = tmp[GROUP_SOC];
+	}
+	if (cpu_raw != NULL) {
+		*cpu_raw = c;
+	}
+	if (gpu_raw != NULL) {
+		*gpu_raw = g;
+	}
+	if (soc_raw != NULL) {
+		*soc_raw = s;
+	}
 }
 
 static void
@@ -98,28 +149,17 @@ lvts_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	uint32_t hottest[GROUP_COUNT];
 	unsigned lines = LVTS_BLOCKS;   /* the four block lines were said by the caller */
+	unsigned tick = 0;
 
 	for (;;) {
-		for (unsigned g = 0; g < GROUP_COUNT; g++) {
-			hottest[g] = 0;
+		lvts_sample(hottest);
+		if (lines < LVTS_LINES && (tick % 5U) == 0U) {
+			hakios_say("lvts: cpu=%#x gpu=%#x soc=%#x (raw codes)\n",
+			    hottest[GROUP_CPU], hottest[GROUP_GPU], hottest[GROUP_SOC]);
+			lines++;
 		}
-		for (uint32_t n = 0; n < LVTS_SENSORS; n++) {
-			enum lvts_group g = group_of(n);
-			uint32_t raw;
-
-			if (g == GROUP_OTHER || lvts_base[n / LVTS_SENSORS_PER_BLOCK] == 0) {
-				continue;
-			}
-			raw = sensor_raw(n);
-			if (raw > hottest[g]) {
-				hottest[g] = raw;
-			}
-		}
-		hakios_say("lvts: cpu=%#x gpu=%#x soc=%#x (raw codes)\n", hottest[GROUP_CPU], hottest[GROUP_GPU], hottest[GROUP_SOC]);
-		if (++lines >= LVTS_LINES) {
-			break;
-		}
-		sleep_ms(LVTS_PERIOD_MS);
+		tick++;
+		sleep_ms(1000U);
 	}
 	thread_terminate(current_thread());
 }

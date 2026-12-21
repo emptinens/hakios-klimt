@@ -45,6 +45,9 @@ extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
 #define IOLog(...) hakios_tl(__VA_ARGS__)
 
 extern "C" bool hakios_board_has(uint32_t feature);
+extern "C" void hakios_mali_surface_snapshot(MiniIOSurface * s, uint32_t * client, uint32_t * gen, uint8_t * queues, uint32_t seq[4]);     /* BoardMali.cpp */
+extern "C" bool hakios_mali_surface_wait_snap(uint32_t client, uint32_t gen, uint8_t queues, const uint32_t seq[4], uint32_t us_max);     /* BoardMali.cpp */
+#define SWAP_MALI_US            200000u         /* longest a swap waits for the GPU's work on a surface (BoardMali) */
 #define HAKIOS_HAS_GPU_MALI_BIT (1u << 22)      /* board.h's HAKIOS_HAS_GPU_MALI */
 
 /* This board has the Mali GPU and it is on (boot-arg mali, as mali.c reads it): its frames are drawn by BoardMali */
@@ -248,7 +251,7 @@ static TUNABLE(uint32_t, gCopyThreads, "fb_copy_threads", 4);
 #define COPY_STRIPE     (256u * 1024u)          /* bytes a copier takes at a time */
 #define COPY_WAIT_US    8000U                   /* the presenter waits this long at most for the copiers' pieces */
 #define SWAP_QUEUE              2                       /* frames that may wait for the panel at most (fb_queue) */
-static TUNABLE(uint32_t, gQueue, "fb_queue", 2);
+static TUNABLE(uint32_t, gQueue, "fb_queue", 1);
 static inline unsigned
 swapQueue(void)
 {
@@ -315,6 +318,9 @@ extern "C" bool hakios_panel_db_wanted(void);
 extern "C" void hakios_panel_db_attach(uint8_t * front, uint8_t * back, uint64_t back_pa);
 extern "C" uint8_t * hakios_panel_back_buffer(void);
 extern "C" uint64_t hakios_panel_back_pa(void);
+extern "C" bool hakios_panel_te_ticks(uint64_t *last_rise_abs, uint64_t *period_us);
+extern "C" uint8_t * hakios_panel_async_wait_back(uint32_t us_max);
+extern "C" void hakios_panel_async_commit(void);
 extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 /* The 16 MB reserved for the second panel framebuffer (klimt_panel.c PANEL_DB_BACK_SIZE): the size must fit */
 #define PANEL_BACK_RESERVED 0x1000000ULL
@@ -533,6 +539,12 @@ public:
 	IOLock *        fSwapLock;              /* around the next five */
 	uint8_t         fSwap[SWAP_QUEUE][SWAP_SIZE];   /* the swaps on their way to the panel (fb_queue), from fSwapFirst on */
 	MiniIOSurface * fSwapSurfaces[SWAP_QUEUE][SWAP_LAYERS]; /* ... their surfaces, held from SwapEnd on: their maker may let go of them */
+	struct MaliSnap {
+		uint32_t client, gen;
+		uint32_t seq[4];
+		uint8_t  queues;
+	};
+	struct MaliSnap fSwapMali[SWAP_QUEUE][SWAP_LAYERS];
 	unsigned        fSwapFirst, fSwapsWaiting;
 	/*
 	 * ... and not whenever the GPU happens to be done, but on a beat of the refresh rate
@@ -589,7 +601,7 @@ public:
 	void publishModes(void);
 	MiniIOSurface * defaultSurface(void);
 	void present(const uint8_t * swap);
-	void show(const uint8_t * swap, MiniIOSurface ** surfaces);
+	void show(const uint8_t * swap, MiniIOSurface ** surfaces, const struct MaliSnap * maliSnaps);
 	void presenter(void);
 	static void presenterMain(void * self, wait_result_t result);
 	void reportFrameTimes(void);
@@ -598,6 +610,8 @@ public:
 	void drawRows(const struct RowJob * job, int32_t y0, int32_t y1, uint32_t * blendRow);
 	void drawShare(const struct RowJob * job, unsigned share, uint32_t * blendRow);
 	static void helperMain(void * self, wait_result_t result);
+	void ensureCopiers(void);
+	void copyToPanelBack(uint8_t * back, const uint8_t * from, size_t bytes);
 	void copyBackBuffer(void);
 	void copyShared(uint8_t * to, const uint8_t * from, size_t bytes);
 	bool copyNext(uint64_t gen);
@@ -963,12 +977,11 @@ IOMobileFramebuffer::start(IOService * provider)
 
 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
 	/*
-	 * For who draws with the GPU (userland/src/eagl.c): a frame need not be waited for before it is handed over. Not on a board
-	 * with the Mali GPU (BoardMali): nothing here waits for its work, so the program waits for it (glFinish) before it hands over.
+	 * For who draws with the GPU (userland/src/eagl.c): a frame need not be waited for before it is handed over. Also on the
+	 * Mali GPU (BoardMali): show() waits for the GPU's work on each surface it reads (hakios_mali_surface_wait), so the
+	 * program need not wait for it (glFinish) before it hands over.
 	 */
-	if (!boardHasMali()) {
-		setProperty("HakiosWaitsForGPU", kOSBooleanTrue);
-	}
+	setProperty("HakiosWaitsForGPU", kOSBooleanTrue);
 	publishModes();
 	setName("disp0");
 	registerService();
@@ -1395,6 +1408,38 @@ IOMobileFramebuffer::redrawForLight(void)
 }
 
 void
+IOMobileFramebuffer::ensureCopiers(void)
+{
+	if (fCopiersTried) {
+		return;
+	}
+	fCopiersTried = true;
+	fCopyLock = IOLockAlloc();
+	for (unsigned i = 0; fCopyLock != NULL && i < gCopyThreads && i < 8; i++) {
+		thread_t thread;
+
+		if (kernel_thread_start(&IOMobileFramebuffer::copyMain, this, &thread) != KERN_SUCCESS) {
+			break;
+		}
+		thread_set_thread_name(thread, "frames to the panel: a copier");
+		thread_deallocate(thread);
+		fCopiers++;
+	}
+	IOLog("MiniIOMobileFramebuffer: %u copiers for the klimt panel's copies (fb_copy_threads)\n", fCopiers);
+}
+
+void
+IOMobileFramebuffer::copyToPanelBack(uint8_t * back, const uint8_t * from, size_t bytes)
+{
+	ensureCopiers();
+	if (fCopiers != 0 && hakios_panel_active() && hakios_backlight_dim() >= 256) {
+		copyShared(back, from, bytes);
+	} else {
+		toPanel(back, from, bytes);
+	}
+}
+
+void
 IOMobileFramebuffer::copyBackBuffer(void)
 {
 	if (fBackBuffer == NULL || !fGraphics) {
@@ -1406,28 +1451,7 @@ IOMobileFramebuffer::copyBackBuffer(void)
 	 */
 	uint8_t * back = hakios_panel_back_buffer();
 	if (back != NULL) {
-		size_t bytes = (size_t) fPanelHeight * fRowBytes;
-
-		if (!fCopiersTried) {           /* (lazily: klimt's panel is not up yet when the framebuffer starts) */
-			fCopiersTried = true;
-			fCopyLock = IOLockAlloc();
-			for (unsigned i = 0; fCopyLock != NULL && i < gCopyThreads && i < 8; i++) {
-				thread_t thread;
-
-				if (kernel_thread_start(&IOMobileFramebuffer::copyMain, this, &thread) != KERN_SUCCESS) {
-					break;
-				}
-				thread_set_thread_name(thread, "frames to the panel: a copier");
-				thread_deallocate(thread);
-				fCopiers++;
-			}
-			IOLog("MiniIOMobileFramebuffer: %u copiers for the klimt panel's copies (fb_copy_threads)\n", fCopiers);
-		}
-		if (fCopiers != 0 && hakios_panel_active() && hakios_backlight_dim() >= 256) {
-			copyShared(back, fBackBuffer, bytes);
-		} else {
-			toPanel(back, fBackBuffer, bytes);
-		}
+		copyToPanelBack(back, fBackBuffer, (size_t) fPanelHeight * fRowBytes);
 		return;
 	}
 	if (fThreads <= 1 || fHelpersStarted + 1 < fThreads) {
@@ -1880,10 +1904,17 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 	unsigned slot = (fSwapFirst + fSwapsWaiting) % SWAP_QUEUE;
 
 	memcpy(fSwap[slot], swap, SWAP_SIZE);
+	bool hasMali = boardHasMali();
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
 
 		fSwapSurfaces[slot][layer] = sid != 0 ? MiniIOSurfaceCopy(sid) : NULL;
+		if (hasMali && fSwapSurfaces[slot][layer] != NULL) {
+			hakios_mali_surface_snapshot(fSwapSurfaces[slot][layer], &fSwapMali[slot][layer].client,
+			    &fSwapMali[slot][layer].gen, &fSwapMali[slot][layer].queues, fSwapMali[slot][layer].seq);
+		} else {
+			fSwapMali[slot][layer].queues = 0;
+		}
 	}
 	fSwapsWaiting++;
 	IOLockWakeup(fSwapLock, fSwap, true);
@@ -1901,6 +1932,7 @@ IOMobileFramebuffer::presenter(void)
 {
 	static uint8_t swap[SWAP_SIZE];         /* (one thread) */
 	MiniIOSurface * surfaces[SWAP_LAYERS];
+	struct MaliSnap maliSnaps[SWAP_LAYERS];
 	bool bound = false;
 
 	for (;;) {
@@ -1910,12 +1942,13 @@ IOMobileFramebuffer::presenter(void)
 		}
 		memcpy(swap, fSwap[fSwapFirst], SWAP_SIZE);
 		memcpy(surfaces, fSwapSurfaces[fSwapFirst], sizeof(surfaces));
+		memcpy(maliSnaps, fSwapMali[fSwapFirst], sizeof(maliSnaps));
 		IOLockUnlock(fSwapLock);
 		if (!bound) {
 			bound = true;           /* (at the first frame: every core is up by then) */
 			bindDrawer(0, "the presenter");
 		}
-		show(swap, surfaces);
+		show(swap, surfaces, maliSnaps);
 		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 			if (surfaces[layer] != NULL) {
 				MiniIOSurfaceDrop(surfaces[layer]);
@@ -1927,7 +1960,7 @@ IOMobileFramebuffer::presenter(void)
 
 /* A swap's surfaces onto the panel, once the GPU is done with them. */
 void
-IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, const struct MaliSnap * maliSnaps)
 {
 	uint32_t set = swapWord(swap, SWAP_LAYERS_SET);
 	uint64_t began = mach_absolute_time(), nanos, ready, shown, composed, drawn;
@@ -2065,150 +2098,269 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		    swapWord(swap, SWAP_ID), fSwapsShown, swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)),
 		    swapWord(swap, SWAP_SURFACE(2)), swapWord(swap, SWAP_SURFACE(3)), set, swapWord(swap, SWAP_LAYERS_CLEARED));
 	}
-	/* the GPU's pixels are what it drew (BoardMali): the CPU's cache lines of them are synced before they are read here */
+	/*
+	 * The GPU's pixels are what it drew (BoardMali): the GPU's work on each surface is waited for (not longer than
+	 * SWAP_MALI_US; then it is read as it is), and the CPU's cache lines of it are synced before they are read here.
+	 */
 	{
 		uint64_t synced = mach_absolute_time();
+		bool mali = boardHasMali();
 
 		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+			if (mali && surfaces[layer] != NULL &&
+			    !hakios_mali_surface_wait_snap(maliSnaps[layer].client, maliSnaps[layer].gen,
+			    maliSnaps[layer].queues, maliSnaps[layer].seq, SWAP_MALI_US)) {
+				static unsigned maliLateReports;
+
+				if (maliLateReports < 4) {
+					maliLateReports++;
+					printf("MiniIOMobileFramebuffer: swap %u: the GPU is not done with surface %u after %u us; shown as it is\n",
+					    swapWord(swap, SWAP_ID), swapWord(swap, SWAP_SURFACE(layer)), SWAP_MALI_US);
+				}
+			}
 			MiniIOSurfaceCPUSync(surfaces[layer]);
 		}
 		fStatSync += mach_absolute_time() - synced;
 	}
 	/*
-	 * The panel reads the framebuffer out while its transfer is on the wire: nothing may be written to it then (klimt_panel.c).
-	 * With a back buffer that is the copy below; without one, the composition itself is written to the panel's memory.
+	 * Fast path (1 fullscreen 32-bit 1:1 layer + async double-buffered panel): copy directly from the IOSurface into
+	 * the non-displayed panel buffer in parallel stripes, skipping fBackBuffer compose and intermediate copy.
 	 */
-	bool panelHeld = fBackBuffer == NULL && hakios_panel_frame_begin(PANEL_WAIT_US);
-	fOver = false;
-	/* fb_yuv: the video layers first, under the rest (see gYUV) */
-	for (unsigned layer = 0; gYUV != 0 && layer < SWAP_LAYERS; layer++) {
-		MiniIOSurface * s = surfaces[layer];
-		int32_t src[4], dst[4];
+	uint8_t * asyncBack = NULL;
+	bool directFullScreen = false;
 
-		if (s == NULL || s->info.planeCount != 2) {
-			continue;
-		}
-		memcpy(src, swap + SWAP_SOURCE(layer), sizeof(src));
-		memcpy(dst, swap + SWAP_DEST(layer), sizeof(dst));
-		OSIncrementAtomic((volatile SInt32 *) &s->shownReading);
-		if (drawYUV(s, src, dst)) {
-			fOver = true;
-		}
-		OSDecrementAtomic((volatile SInt32 *) &s->shownReading);
-	}
-	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
-		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
-		int32_t src[4], dst[4];
-		MiniIOSurface * s;
+	if (!fDiff && fBackBuffer != NULL && hakios_panel_active() && hakios_backlight_dim() >= 256 &&
+	    fWidth == fPanelWidth && fHeight == fPanelHeight) {
+		uint32_t sid0 = swapWord(swap, SWAP_SURFACE(0));
+		MiniIOSurface * s0 = surfaces[0];
+		bool onlyLayer0 = sid0 != 0 && s0 != NULL && s0->info.bytesPerElement == 4 && s0->info.planeCount == 0 &&
+		    s0->pixels() != NULL && s0->info.bytesPerRow == fRowBytes;
 
-		layers |= sid != 0 ? 1u << layer : 0;
-		/* the frames' surfaces: is it a few, in turn? */
-		for (unsigned i = 0; layer == 0 && sid != 0 && i < 8; i++) {
-			if (fStatSurfaces[i] == 0 || fStatSurfaces[i] == sid) {
-				fStatSurfaces[i] = sid;
-				break;
+		for (unsigned l = 1; l < SWAP_LAYERS && onlyLayer0; l++) {
+			if (swapWord(swap, SWAP_SURFACE(l)) != 0) {
+				onlyLayer0 = false;
 			}
 		}
-		if (sid == 0) {
-			/* the bottom layer taken away: nothing is shown, the screen is black */
-			if (layer == 0 && (set & 1) && fGraphics && !fOver) {        /* (fb_yuv: not over the video drawn) */
-				/*
-				 * Plain aligned stores, not bzero: the panel's memory is device memory under the phone's
-				 * hypervisor, and bzero's DC ZVA and unaligned stores fault there ("Unaligned kernel data
-				 * abort" in IOMobileFramebuffer::show, the first time SpringBoard dropped the bottom layer).
-				 */
-				for (uint32_t y = 0; y < fPanelHeight; y++) {
-					if (fBackBuffer != NULL) {
-						bzero(fBackBuffer + (size_t) y * fRowBytes, (size_t) fPanelWidth * 4);
-					} else {
-						volatile uint64_t *row = (volatile uint64_t *) (fBase + (size_t) y * fRowBytes);
-						for (uint32_t x = 0; x < fPanelWidth / 2; x++) {
-							row[x] = 0;
+		if (onlyLayer0) {
+			int32_t src0[4], dst0[4];
+
+			memcpy(src0, swap + SWAP_SOURCE(0), sizeof(src0));
+			memcpy(dst0, swap + SWAP_DEST(0), sizeof(dst0));
+			if (src0[2] <= 0 || src0[3] <= 0) {
+				src0[0] = src0[1] = 0;
+				src0[2] = (int32_t) s0->info.width;
+				src0[3] = (int32_t) s0->info.height;
+			}
+			if (dst0[2] <= 0 || dst0[3] <= 0) {
+				dst0[0] = dst0[1] = 0;
+				dst0[2] = (int32_t) fWidth;
+				dst0[3] = (int32_t) fHeight;
+			}
+			if (src0[0] == 0 && src0[1] == 0 && (uint32_t) src0[2] == fPanelWidth && (uint32_t) src0[3] == fPanelHeight &&
+			    dst0[0] == 0 && dst0[1] == 0 && (uint32_t) dst0[2] == fPanelWidth && (uint32_t) dst0[3] == fPanelHeight &&
+			    s0->holds((uint64_t) (fPanelHeight - 1) * fRowBytes, (uint64_t) fPanelWidth * 4)) {
+				uint64_t at = mach_absolute_time();
+
+				asyncBack = hakios_panel_async_wait_back(PANEL_WAIT_US);
+				panelled += mach_absolute_time() - at;
+				if (asyncBack != NULL) {
+					static bool directLogged;
+
+					directFullScreen = true;
+					fOver = false;
+					layers = 1;
+					for (unsigned i = 0; i < 8; i++) {
+						if (fStatSurfaces[i] == 0 || fStatSurfaces[i] == sid0) {
+							fStatSurfaces[i] = sid0;
+							break;
+						}
+					}
+					if (!directLogged) {
+						directLogged = true;
+						IOLog("MiniIOMobileFramebuffer: 1-layer direct copy to async panel active\n");
+					}
+					if (report) {
+						printf("MiniIOMobileFramebuffer: swap %u layer 0: surface %u (%ux%u '%c%c%c%c') "
+						    "from %d,%d %dx%d to %d,%d %dx%d, layers set 0x%x (direct)\n",
+						    swapWord(swap, SWAP_ID), sid0, s0->info.width, s0->info.height,
+						    (int) (s0->info.pixelFormat >> 24 & 0xff), (int) (s0->info.pixelFormat >> 16 & 0xff),
+						    (int) (s0->info.pixelFormat >> 8 & 0xff), (int) (s0->info.pixelFormat & 0xff),
+						    src0[0], src0[1], src0[2], src0[3], dst0[0], dst0[1], dst0[2], dst0[3], set);
+					}
+					if (!fGraphics) {
+						fGraphics = true;
+						PE_initialize_console(NULL, kPEGraphicsMode);
+						PE_initialize_console(NULL, kPEReleaseScreen);
+					}
+					composed = mach_absolute_time();
+					at = mach_absolute_time();
+					OSIncrementAtomic((volatile SInt32 *) &s0->shownReading);
+					copyToPanelBack(asyncBack, s0->pixels(), (size_t) fPanelHeight * fRowBytes);
+					OSDecrementAtomic((volatile SInt32 *) &s0->shownReading);
+					copied += mach_absolute_time() - at;
+					recorded = s0;
+				}
+			}
+		}
+	}
+
+	bool panelHeld = false;
+
+	if (!directFullScreen) {
+		/*
+		 * The panel reads the framebuffer out while its transfer is on the wire: nothing may be written to it then (klimt_panel.c).
+		 * With a back buffer that is the copy below; without one, the composition itself is written to the panel's memory.
+		 */
+		panelHeld = fBackBuffer == NULL && hakios_panel_frame_begin(PANEL_WAIT_US);
+		fOver = false;
+		/* fb_yuv: the video layers first, under the rest (see gYUV) */
+		for (unsigned layer = 0; gYUV != 0 && layer < SWAP_LAYERS; layer++) {
+			MiniIOSurface * s = surfaces[layer];
+			int32_t src[4], dst[4];
+
+			if (s == NULL || s->info.planeCount != 2) {
+				continue;
+			}
+			memcpy(src, swap + SWAP_SOURCE(layer), sizeof(src));
+			memcpy(dst, swap + SWAP_DEST(layer), sizeof(dst));
+			OSIncrementAtomic((volatile SInt32 *) &s->shownReading);
+			if (drawYUV(s, src, dst)) {
+				fOver = true;
+			}
+			OSDecrementAtomic((volatile SInt32 *) &s->shownReading);
+		}
+		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+			uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
+			int32_t src[4], dst[4];
+			MiniIOSurface * s;
+
+			layers |= sid != 0 ? 1u << layer : 0;
+			/* the frames' surfaces: is it a few, in turn? */
+			for (unsigned i = 0; layer == 0 && sid != 0 && i < 8; i++) {
+				if (fStatSurfaces[i] == 0 || fStatSurfaces[i] == sid) {
+					fStatSurfaces[i] = sid;
+					break;
+				}
+			}
+			if (sid == 0) {
+				/* the bottom layer taken away: nothing is shown, the screen is black */
+				if (layer == 0 && (set & 1) && fGraphics && !fOver) {        /* (fb_yuv: not over the video drawn) */
+					/*
+					 * Plain aligned stores, not bzero: the panel's memory is device memory under the phone's
+					 * hypervisor, and bzero's DC ZVA and unaligned stores fault there ("Unaligned kernel data
+					 * abort" in IOMobileFramebuffer::show, the first time SpringBoard dropped the bottom layer).
+					 */
+					for (uint32_t y = 0; y < fPanelHeight; y++) {
+						if (fBackBuffer != NULL) {
+							bzero(fBackBuffer + (size_t) y * fRowBytes, (size_t) fPanelWidth * 4);
+						} else {
+							volatile uint64_t *row = (volatile uint64_t *) (fBase + (size_t) y * fRowBytes);
+							for (uint32_t x = 0; x < fPanelWidth / 2; x++) {
+								row[x] = 0;
+							}
 						}
 					}
 				}
+				continue;
 			}
-			continue;
-		}
-		memcpy(src, swap + SWAP_SOURCE(layer), sizeof(src));
-		memcpy(dst, swap + SWAP_DEST(layer), sizeof(dst));
-		s = surfaces[layer];
-		if (report) {
-			printf("MiniIOMobileFramebuffer: swap %u layer %u: surface %u%s (%ux%u '%c%c%c%c') "
-			    "from %d,%d %dx%d to %d,%d %dx%d, layers set 0x%x\n", swapWord(swap, SWAP_ID), layer, sid,
-			    s ? "" : " MISSING", s ? s->info.width : 0, s ? s->info.height : 0,
-			    s ? (int) (s->info.pixelFormat >> 24 & 0xff) : '?', s ? (int) (s->info.pixelFormat >> 16 & 0xff) : '?',
-			    s ? (int) (s->info.pixelFormat >> 8 & 0xff) : '?', s ? (int) (s->info.pixelFormat & 0xff) : '?',
-			    src[0], src[1], src[2], src[3], dst[0], dst[1], dst[2], dst[3], set);
-		}
-		if (s == NULL) {
-			continue;
-		}
-		if (s->info.bytesPerElement == 4 && s->info.planeCount == 0 && fOver) {
-			/* fb_yuv: how much of this layer lets the video through, row by row, for the first swaps with one */
-			static unsigned profiled;
+			memcpy(src, swap + SWAP_SOURCE(layer), sizeof(src));
+			memcpy(dst, swap + SWAP_DEST(layer), sizeof(dst));
+			s = surfaces[layer];
+			if (report) {
+				printf("MiniIOMobileFramebuffer: swap %u layer %u: surface %u%s (%ux%u '%c%c%c%c') "
+				    "from %d,%d %dx%d to %d,%d %dx%d, layers set 0x%x\n", swapWord(swap, SWAP_ID), layer, sid,
+				    s ? "" : " MISSING", s ? s->info.width : 0, s ? s->info.height : 0,
+				    s ? (int) (s->info.pixelFormat >> 24 & 0xff) : '?', s ? (int) (s->info.pixelFormat >> 16 & 0xff) : '?',
+				    s ? (int) (s->info.pixelFormat >> 8 & 0xff) : '?', s ? (int) (s->info.pixelFormat & 0xff) : '?',
+				    src[0], src[1], src[2], src[3], dst[0], dst[1], dst[2], dst[3], set);
+			}
+			if (s == NULL) {
+				continue;
+			}
+			if (s->info.bytesPerElement == 4 && s->info.planeCount == 0 && fOver) {
+				/* fb_yuv: how much of this layer lets the video through, row by row, for the first swaps with one */
+				static unsigned profiled;
 
-			if (profiled < 3 && s->info.height != 0 &&
-			    s->holds((uint64_t) (s->info.height - 1) * s->info.bytesPerRow, (uint64_t) s->info.width * 4)) {
-				char line[512];
-				size_t n = 0;
-				const uint8_t * px = s->pixels();
+				if (profiled < 3 && s->info.height != 0 &&
+				    s->holds((uint64_t) (s->info.height - 1) * s->info.bytesPerRow, (uint64_t) s->info.width * 4)) {
+					char line[512];
+					size_t n = 0;
+					const uint8_t * px = s->pixels();
 
-				profiled++;
-				for (uint32_t y = 0; px != NULL && y < s->info.height && n + 16 < sizeof(line); y += s->info.height >= 24 ? s->info.height / 24 : 1) {
-					const uint32_t * row = (const uint32_t *) (px + (size_t) y * s->info.bytesPerRow);
-					uint32_t clear = 0, solid = 0;
+					profiled++;
+					for (uint32_t y = 0; px != NULL && y < s->info.height && n + 16 < sizeof(line); y += s->info.height >= 24 ? s->info.height / 24 : 1) {
+						const uint32_t * row = (const uint32_t *) (px + (size_t) y * s->info.bytesPerRow);
+						uint32_t clear = 0, solid = 0;
 
-					for (uint32_t x = 0; x < s->info.width; x += 8) {
-						uint32_t a = row[x] >> 24;
-						clear += a == 0;
-						solid += a == 255;
+						for (uint32_t x = 0; x < s->info.width; x += 8) {
+							uint32_t a = row[x] >> 24;
+							clear += a == 0;
+							solid += a == 255;
+						}
+						n += (size_t) snprintf(line + n, sizeof(line) - n, " %u:%u/%u", y, clear, solid);
 					}
-					n += (size_t) snprintf(line + n, sizeof(line) - n, " %u:%u/%u", y, clear, solid);
+					IOLog("MiniIOMobileFramebuffer: fb_yuv: layer %u over the video (%ux%u), row: clear/opaque of every 8th pixel:%s\n",
+					    layer, s->info.width, s->info.height, line);
 				}
-				IOLog("MiniIOMobileFramebuffer: fb_yuv: layer %u over the video (%ux%u), row: clear/opaque of every 8th pixel:%s\n",
-				    layer, s->info.width, s->info.height, line);
+			}
+			if (s->info.bytesPerElement == 4 && s->info.planeCount == 0) {
+				if (!fGraphics) {
+					/* the first picture: the kernel's text console must stop drawing over it */
+					fGraphics = true;
+					PE_initialize_console(NULL, kPEGraphicsMode);
+					PE_initialize_console(NULL, kPEReleaseScreen);
+				}
+				OSIncrementAtomic((volatile SInt32 *) &s->shownReading);
+				drawLayer(s, src, dst);
+				OSDecrementAtomic((volatile SInt32 *) &s->shownReading);
+				if (layer == 0) {
+					recorded = s;   /* (recorded once the frame is in the panel's memory: see below) */
+				}
 			}
 		}
-		if (s->info.bytesPerElement == 4 && s->info.planeCount == 0) {
-			if (!fGraphics) {
-				/* the first picture: the kernel's text console must stop drawing over it */
-				fGraphics = true;
-				PE_initialize_console(NULL, kPEGraphicsMode);
-				PE_initialize_console(NULL, kPEReleaseScreen);
+		composed = mach_absolute_time();
+		/*
+		 * With the second panel framebuffer the copy goes into the one the panel is not reading, so it runs before the wait
+		 * for the transfer in flight; the wait then only gates the address switch and the trigger (frame_end).
+		 */
+		if (fBackBuffer != NULL && hakios_panel_active()) {
+			uint64_t at = mach_absolute_time();
+
+			asyncBack = hakios_panel_async_wait_back(PANEL_WAIT_US);
+			panelled += mach_absolute_time() - at;
+		}
+		if (asyncBack != NULL) {
+			uint64_t at = mach_absolute_time();
+
+			if (fGraphics) {
+				copyToPanelBack(asyncBack, fBackBuffer, (size_t) fPanelHeight * fRowBytes);
 			}
-			OSIncrementAtomic((volatile SInt32 *) &s->shownReading);
-			drawLayer(s, src, dst);
-			OSDecrementAtomic((volatile SInt32 *) &s->shownReading);
-			if (layer == 0) {
-				recorded = s;   /* (recorded once the frame is in the panel's memory: see below) */
+			copied += mach_absolute_time() - at;
+		} else {
+			bool doubled = fBackBuffer != NULL && hakios_panel_back_buffer() != NULL;
+			uint64_t at = mach_absolute_time();
+
+			if (doubled) {
+				copyBackBuffer();
+				copied += mach_absolute_time() - at;
+			}
+			at = mach_absolute_time();
+			if (fBackBuffer != NULL) {
+				panelHeld = hakios_panel_frame_begin(PANEL_WAIT_US);
+			}
+			panelled = mach_absolute_time() - at;
+			if (!doubled) {
+				at = mach_absolute_time();
+				copyBackBuffer();
+				copied += mach_absolute_time() - at;
 			}
 		}
 	}
-	composed = mach_absolute_time();
-	/*
-	 * With the second panel framebuffer the copy goes into the one the panel is not reading, so it runs before the wait
-	 * for the transfer in flight; the wait then only gates the address switch and the trigger (frame_end).
-	 */
-	bool doubled = fBackBuffer != NULL && hakios_panel_back_buffer() != NULL;
-
-	uint64_t at = mach_absolute_time();
-
-	if (doubled) {
-		copyBackBuffer();
-		copied += mach_absolute_time() - at;
+	if (asyncBack != NULL) {
+		hakios_panel_async_commit();
+	} else {
+		hakios_panel_frame_end(panelHeld);
 	}
-	at = mach_absolute_time();
-	if (fBackBuffer != NULL) {
-		panelHeld = hakios_panel_frame_begin(PANEL_WAIT_US);
-	}
-	panelled = mach_absolute_time() - at;
-	if (!doubled) {
-		at = mach_absolute_time();
-		copyBackBuffer();
-		copied += mach_absolute_time() - at;
-	}
-	hakios_panel_frame_end(panelHeld);
 	if (fScanTarget != 0) {
 		uint64_t up = usToAbs(500), down = usToAbs(100), floor = usToAbs(1000), ceiling = usToAbs(8000);
 
@@ -2507,6 +2659,31 @@ IOMobileFramebufferUserClient::armVSync(void)
 		if (gPanel.ok) {
 			uint64_t next = scanNextStart(now + usToAbs(500));
 
+			if (fVSyncTime != 0 && next < fVSyncTime + period / 2) {
+				next += period;
+			}
+			fVSyncTime = next;
+			thread_call_enter_delayed(fVSyncCall, fVSyncTime);
+			return;
+		}
+	}
+	{
+		uint64_t teLast = 0, tePeriodUs = 0;
+
+		if (hakios_panel_te_ticks(&teLast, &tePeriodUs) && tePeriodUs >= 4000 && tePeriodUs <= 20000) {
+			static bool teSyncedLogged;
+
+			if (!teSyncedLogged) {
+				teSyncedLogged = true;
+				printf("MiniIOMobileFramebuffer: VSync locked to panel TE (%llu us)\n", tePeriodUs);
+			}
+			period = usToAbs(tePeriodUs);
+			uint64_t want = now + usToAbs(500);
+			uint64_t next = teLast + period;
+
+			if (next < want) {
+				next += ((want - next + period - 1) / period) * period;
+			}
 			if (fVSyncTime != 0 && next < fVSyncTime + period / 2) {
 				next += period;
 			}

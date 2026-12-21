@@ -25,7 +25,7 @@
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
 extern void sched_set_kernel_thread_priority(thread_t thread, int new_priority);   /* osfmk/kern/priority.c */
-#define GOODIX_MTK_PRIORITY     40              /* test: below the UI (was 46, just under the window server's 47), to see whether this thread takes CPU from it */
+#define GOODIX_MTK_PRIORITY     63              /* above UI (BASEPRI_FOREGROUND = 47) so swipe polling is never starved */
 
 #define MTK_PIO_PHYS            0x1002d000ULL
 #define MTK_PIO_SIZE            0x1000ULL
@@ -89,7 +89,7 @@ extern void sched_set_kernel_thread_priority(thread_t thread, int new_priority);
 #define THP_REBASE_US           2000000ULL
 #define THP_LIFT_US             250000ULL	/* as fts.c FTS_LIFT_US */
 #define THP_CONFIRM_SPAN        2U
-#define THP_JUMP_SPAN           6U
+#define THP_JUMP_SPAN           14U
 #define THP_JUMP_FRAMES         3U
 #define THP_EVENT_LOG           12U
 #define THP_STAT_LINES          80U
@@ -227,38 +227,40 @@ bitbang_transfer(const uint8_t *tx, uint8_t *rx, uint32_t length)
 }
 
 /*
- * Hardware SPI (boot-arg touch_spi=1): the SPI6 controller (0x161d0000) in polled PIO mode, in place of the bit-bang.
- * Register offsets are the stock spi-mt65xx driver's (its spi_dump_reg and transfer code). Bit fields marked "stock" were
- * read from that driver's code; the SCK divider fields and the source clock rate are NOT confirmed on this phone.
- * The controller has no interrupt on this chip (fifo_no_irq_support), so every wait is a poll with a deadline.
+ * Hardware SPI (boot-arg touch_spi=1): the SPI6 controller (0x161d0000) in polled FIFO PIO mode,
+ * using the exact MT6991 register layout verified from stock spi-mt65xx.ko (mt6991_compat).
+ * CS (GPIO 82) is driven as a GPIO across 32-byte FIFO bursts so transfers of any length run without pause/resume.
  */
 #define MTK_SPI_PHYS            0x161d0000ULL
 #define MTK_SPI_SIZE            0x100ULL
 #define MTK_SPI_PERI_PHYS       0x16640000ULL	/* pericfg_ao: read for the log only, never written here */
 #define MTK_SPI_PERI_SIZE       0x10ULL
 
-#define SPI_CFG0                0x00U		/* SCK_HIGH bits 0..7, SCK_LOW bits 8..15: (source cycles - 1) each */
-#define SPI_CFG1                0x04U		/* stock: bits 0..7 CS idle, 8..15 packet loop - 1, 16.. packet length - 1 */
-#define SPI_TX_DATA             0x10U		/* 32-bit word, byte k in bits 8k..8k+7 */
-#define SPI_RX_DATA             0x14U
+#define SPI_CFG0                0x00U		/* MT6991 enhance_timing: CS_HOLD [15:0], CS_SETUP [31:16] */
+#define SPI_CFG1                0x04U		/* bits 0..7 CS idle, 16..31 packet length - 1 (lo16) */
+#define SPI_TX_DATA             0x10U		/* 32-bit LE FIFO write port */
+#define SPI_RX_DATA             0x14U		/* 32-bit LE FIFO read port */
 #define SPI_CMD                 0x18U
-#define SPI_STATUS0             0x1cU
-#define SPI_STATUS1             0x20U
-#define SPI_PAD_SEL             0x24U
+#define SPI_STATUS0             0x1cU		/* read to clear completion flags */
+#define SPI_STATUS1             0x20U		/* polled non-zero for burst completion */
+#define SPI_PAD_SEL             0x24U		/* mediatek,pad-select = <1> */
+#define SPI_CFG2                0x28U		/* MT6991 ip_mode: SCK_HIGH [15:0], SCK_LOW [31:16] */
+#define SPI_PAD_SEL_EX          0x5cU		/* MT6991 multi-pad mux */
+#define SPI_CFG3                0x68U		/* MT6991 ip_mode: packet length - 1 (hi16) */
 
-#define SPI_CFG0_SCK_LOW_SHIFT  8U
-#define SPI_CFG1_LOOP_SHIFT     8U
-#define SPI_CFG1_LEN_SHIFT      16U
-#define SPI_CMD_ACT             (1U << 0)	/* start the transfer */
-#define SPI_CMD_RESUME          (1U << 1)	/* continue a paused transfer */
-#define SPI_STAT_DONE           (1U << 0)	/* stock mtk_spi_interrupt: bit 0 is read first, set = transfer finished */
-#define SPI_STAT_PAUSE          (1U << 1)	/* stock: bit 1 set = paused (TX FIFO empty): refill and RESUME */
+#define SPI_CMD_ACT             (1U << 0)	/* start FIFO burst */
+#define SPI_CMD_RST             (1U << 2)	/* soft reset */
+#define SPI_CMD_TXMSBF          (1U << 12)
+#define SPI_CMD_RXMSBF          (1U << 13)
+#define SPI_CMD_NONIDLE         ((1U << 18) | (1U << 19))	/* mt6991_compat[7]=1 */
+#define SPI_CMD_TICKDLY_SHIFT   22U
+#define SPI_CMD_TICKDLY         0x17U		/* DTS mediatek,tickdly = <0x17 0x17> */
+#define SPI_CMD_BASE            ((SPI_CMD_TICKDLY << SPI_CMD_TICKDLY_SHIFT) | SPI_CMD_NONIDLE | SPI_CMD_TXMSBF | SPI_CMD_RXMSBF)
+
 #define SPI_FIFO_BYTES          32U
-#define SPI_PACKET_MAX          1024U		/* assumed width of the packet length field: longer frames use packet loops */
-#define SPI_LOOP_MAX            256U		/* assumed width of the packet loop field */
 #define SPI_TARGET_HZ           10000000U
-#define SPI_SRC_HZ              104000000U	/* ASSUMED source clock rate (sel-clk, dts clocks 0x31/0x1d): verify */
-#define SPI_XFER_US             5000ULL		/* a 1412-byte frame is about 1.2 ms at 10 MHz */
+#define SPI_SRC_HZ              104000000U	/* DTS univpll / spi6 sel-clk */
+#define SPI_XFER_US             8000ULL		/* a 1412-byte frame is ~1.2 ms at 10 MHz */
 #define SPI_FAIL_LIMIT          10U
 
 static vm_offset_t spi_base;
@@ -289,9 +291,12 @@ spi_regs_dead(void)
 static bool
 spi_enable(void)
 {
-	const uint32_t half = SPI_SRC_HZ / (2U * SPI_TARGET_HZ);	/* source cycles per half period: 5 */
+	const uint32_t div = (SPI_SRC_HZ + SPI_TARGET_HZ - 1U) / SPI_TARGET_HZ;
+	const uint32_t half = (div + 1U) / 2U;
+	const uint32_t sck = half > 1U ? half - 1U : 0U;
+	const uint32_t cs = 2U * half - 1U;
 	vm_offset_t peri;
-	uint32_t cfg0;
+	uint32_t v5c;
 
 	spi_base = ml_io_map(MTK_SPI_PHYS, MTK_SPI_SIZE);
 	if (spi_base == 0) {
@@ -308,21 +313,29 @@ spi_enable(void)
 		hakios_say("goodix-spi: registers dead (no clock?), bit-bang\n");
 		return false;
 	}
-	/* The clock gate is not set here: the LK state is used (the probe log shows it). */
-	cfg0 = rd(spi_base + SPI_CFG0);
-	cfg0 &= ~0xffffU;
-	cfg0 |= ((half - 1U) << 0) | ((half - 1U) << SPI_CFG0_SCK_LOW_SHIFT);
-	wr(spi_base + SPI_CFG0, cfg0);
-	wr(spi_base + SPI_PAD_SEL, 1U);		/* mediatek,pad-select = 1 in the dts */
+	wr(spi_base + SPI_CMD, SPI_CMD_RST);
+	spin_us(5);
+	wr(spi_base + SPI_CMD, 0U);
+	wr(spi_base + SPI_CFG2, (sck & 0xffffU) | ((sck & 0xffffU) << 16));
+	wr(spi_base + SPI_CFG0, (cs & 0xffffU) | ((cs & 0xffffU) << 16));
+	wr(spi_base + SPI_PAD_SEL, 1U);
+	v5c = rd(spi_base + SPI_PAD_SEL_EX);
+	v5c = (v5c & ~0x3fU) | ((1U << 1U) & ~0x38U) | (8U << 1U);
+	wr(spi_base + SPI_PAD_SEL_EX, v5c);
+	wr(spi_base + SPI_CMD, SPI_CMD_BASE);
+	(void)rd(spi_base + SPI_STATUS0);
+
+	/* Keep CS in GPIO mode 0 so multi-burst transfers stay under one CS assertion (pmx_gt_cs_gpio_mode) */
+	mtk_gpio_mode(PIN_CS, 0);
+	mtk_gpio_dir_out(PIN_CS, true);
 	mtk_gpio_mode(PIN_CLK, 2);
-	mtk_gpio_mode(PIN_CS, 2);
 	mtk_gpio_mode(PIN_MOSI, 2);
 	mtk_gpio_mode(PIN_MISO, 2);
 	spi_fail_streak = 0;
 	spi_active = true;
 	spi_log_regs("enabled");
-	hakios_say("goodix-spi: enabled, SCK %u kHz (source %u MHz assumed), pins %u..%u mode 2\n",
-	    SPI_TARGET_HZ / 1000U, SPI_SRC_HZ / 1000000U, PIN_CLK, PIN_MISO);
+	hakios_say("goodix-mtk: spi6 enabled (cmd=%#x cfg0=%#x cfg2=%#x pad=%#x)\n",
+	    rd(spi_base + SPI_CMD), rd(spi_base + SPI_CFG0), rd(spi_base + SPI_CFG2), v5c);
 	return true;
 }
 
@@ -358,82 +371,59 @@ spi_note(bool good)
 	}
 }
 
-/* Packet loops for a transfer of length bytes: the packet length is length / loop, both within the assumed fields */
-static uint32_t
-spi_loops(uint32_t length)
-{
-	uint32_t loop = (length + SPI_PACKET_MAX - 1U) / SPI_PACKET_MAX;
-
-	while (loop <= SPI_LOOP_MAX && length % loop != 0) {
-		loop++;
-	}
-	return loop <= SPI_LOOP_MAX ? loop : 0;
-}
-
-/* Queue up to one FIFO of the next bytes (zeros when tx is NULL); only called when the TX FIFO is empty */
-static void
-spi_push(const uint8_t *tx, uint32_t length, uint32_t *pushed)
-{
-	uint32_t end = length - *pushed > SPI_FIFO_BYTES ? *pushed + SPI_FIFO_BYTES : length;
-
-	while (*pushed < end) {
-		uint32_t word = 0;
-
-		for (uint32_t k = 0; k < 4U && *pushed < end; k++, (*pushed)++) {
-			word |= (uint32_t)(tx ? tx[*pushed] : 0U) << (8U * k);
-		}
-		wr(spi_base + SPI_TX_DATA, word);
-	}
-}
-
-/* Take the received bytes up to pushed (the bytes clocked out), into rx when it is not NULL */
-static void
-spi_pop(uint8_t *rx, uint32_t *popped, uint32_t pushed)
-{
-	while (*popped < pushed) {
-		uint32_t word = rd(spi_base + SPI_RX_DATA);
-
-		for (uint32_t k = 0; k < 4U && *popped < pushed; k++, (*popped)++) {
-			if (rx) {
-				rx[*popped] = (uint8_t)(word >> (8U * k));
-			}
-		}
-	}
-}
-
-/* One chip-select assertion of length bytes over the hardware, in polled PIO with the pause/resume of the FIFO */
+/* One chip-select assertion of length bytes over MT6991 SPI6 FIFO in 32-byte bursts */
 static bool
 spi_xfer(const uint8_t *tx, uint8_t *rx, uint32_t length)
 {
 	const uint64_t began = now_us();
 	const uint64_t deadline = began + SPI_XFER_US;
-	const uint32_t loop = length != 0 ? spi_loops(length) : 0;
-	uint32_t pushed = 0, popped = 0;
-	bool done = false;
+	static bool timeout_logged;
+	bool ok = true;
 
-	if (length == 0 || loop == 0) {
+	if (length == 0) {
 		return false;
 	}
-	wr(spi_base + SPI_CFG1, (rd(spi_base + SPI_CFG1) & 0xffU) | ((length / loop - 1U) << SPI_CFG1_LEN_SHIFT) |
-	    ((loop - 1U) << SPI_CFG1_LOOP_SHIFT));
-	spi_push(tx, length, &pushed);
-	wr(spi_base + SPI_CMD, rd(spi_base + SPI_CMD) | SPI_CMD_ACT);
-	while (!done) {
-		uint32_t st = rd(spi_base + SPI_STATUS0);
+	mtk_gpio_set(PIN_CS, false);
+	spin_us(1);
+	for (uint32_t off = 0; off < length && ok;) {
+		uint32_t chunk = (length - off > SPI_FIFO_BYTES) ? SPI_FIFO_BYTES : (length - off);
 
-		if (st & SPI_STAT_DONE) {
-			done = true;
-		} else if (now_us() > deadline) {
-			break;
-		} else if (st & SPI_STAT_PAUSE) {
-			spi_pop(rx, &popped, pushed);
-			spi_push(tx, length, &pushed);
-			wr(spi_base + SPI_CMD, rd(spi_base + SPI_CMD) | SPI_CMD_RESUME);
+		wr(spi_base + SPI_CFG1, (rd(spi_base + SPI_CFG1) & 0xffU) | ((chunk - 1U) << 16));
+		wr(spi_base + SPI_CFG3, (chunk - 1U) >> 16);
+		for (uint32_t i = 0; i < chunk; i += 4U) {
+			uint32_t word = 0;
+
+			for (uint32_t k = 0; k < 4U && i + k < chunk; k++) {
+				word |= (uint32_t)(tx ? tx[off + i + k] : 0U) << (8U * k);
+			}
+			wr(spi_base + SPI_TX_DATA, word);
 		}
+		wr(spi_base + SPI_CMD, SPI_CMD_BASE | SPI_CMD_ACT);
+		while (rd(spi_base + SPI_STATUS1) == 0U) {
+			if (now_us() > deadline) {
+				ok = false;
+				if (!timeout_logged) {
+					timeout_logged = true;
+					spi_log_regs("timeout");
+				}
+				break;
+			}
+		}
+		(void)rd(spi_base + SPI_STATUS0);
+		for (uint32_t i = 0; i < chunk; i += 4U) {
+			uint32_t word = rd(spi_base + SPI_RX_DATA);
+
+			if (rx != NULL) {
+				for (uint32_t k = 0; k < 4U && i + k < chunk; k++) {
+					rx[off + i + k] = (uint8_t)(word >> (8U * k));
+				}
+			}
+		}
+		off += chunk;
 	}
-	spi_pop(rx, &popped, pushed);
-	wr(spi_base + SPI_CMD, rd(spi_base + SPI_CMD) & ~SPI_CMD_ACT);
-	if (!done || pushed != length || popped != length) {
+	spin_us(1);
+	mtk_gpio_set(PIN_CS, true);
+	if (!ok) {
 		return false;
 	}
 	spi_us_sum += now_us() - began;
@@ -950,7 +940,7 @@ thp_take_baseline(const char *why)
 static void
 thp_stat_tick(uint64_t now)
 {
-	if (thp_st.lines >= THP_STAT_LINES || now - thp_st.at_us < 1000000ULL) {
+	if (contact[0].down || thp_st.lines >= THP_STAT_LINES || now - thp_st.at_us < 1000000ULL) {
 		return;
 	}
 	thp_st.at_us = now;
@@ -1227,8 +1217,12 @@ goodix_mtk_thread(__unused void *parameter, __unused wait_result_t result)
 		thp_take_baseline("init");
 		while (!__atomic_load_n(&leaving, __ATOMIC_SEQ_CST)) {
 			thp_poll();
-			/* a touch down or pending: poll faster */
-			sleep_us(contact[0].down || thp_pend ? 1000 : 2000);   /* a read is 21 ms: idle naps no longer lose taps */
+			/* a touch down: poll immediately without 2.5ms beat-frequency sleep */
+			if (spi_active) {
+				sleep_us(contact[0].down ? 200 : (thp_pend ? 2000 : 5000));
+			} else {
+				sleep_us(contact[0].down || thp_pend ? 1000 : 2000);   /* a read is 21 ms: idle naps no longer lose taps */
+			}
 		}
 	} else {
 		while (!__atomic_load_n(&leaving, __ATOMIC_SEQ_CST)) {
