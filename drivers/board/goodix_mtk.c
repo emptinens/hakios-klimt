@@ -20,6 +20,7 @@
 #include "board.h"
 #include "log.h"
 #include "mmio.h"
+#include "thp_position.h"
 #include "time.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -79,7 +80,6 @@ extern void sched_set_kernel_thread_priority(thread_t thread, int new_priority);
 #define THP_RELEASE_FRAMES      2U	/* ... in this many frames in a row */
 #define THP_FAST_DOWN           450	/* a peak this strong is a press on the first frame (noise near the edges reached 373) ... */
 #define THP_FAST_HOT            60U	/* ... if no more nodes than this are hot */
-#define THP_CENTROID_FLOOR      250	/* the centroid counts the nodes above this */
 #define THP_HOT_LIMIT           (THP_NODES / 8U)	/* a real touch covers few nodes */
 #define THP_HOT_FRAMES          5U
 #define THP_BASE_DISCARD        2U
@@ -839,6 +839,7 @@ static uint32_t thp_jump_frames;
 static uint32_t thp_release_frames;
 static bool thp_pend, thp_prev_valid;
 static uint32_t thp_pend_r, thp_pend_c, thp_prev_r, thp_prev_c;
+static int32_t thp_at_row, thp_at_col;	/* the last position, in thp_position.h's units */
 static unsigned thp_down_logged, thp_up_logged;
 static struct {
 	uint64_t at_us;
@@ -976,7 +977,6 @@ thp_poll_once(void)
 	uint64_t now = now_us();
 	uint32_t best_r = 0, best_c = 0, hot = 0, peak;
 	int32_t best_d = 0, cur_lo, cur_hi;
-	int64_t sum_w = 0, sum_r = 0, sum_c = 0;
 	uint32_t x, y;
 
 	thp_stat_tick(now);
@@ -1072,42 +1072,19 @@ thp_poll_once(void)
 	}
 
 	{
-		int32_t floor_d = THP_CENTROID_FLOOR;
+		int32_t at_row, at_col;
 
-		for (int dr = -1; dr <= 1; dr++) {
-			int rr = (int)best_r + dr;
-			if (rr < 0 || rr >= (int)THP_ROWS) {
-				continue;
-			}
-			for (int dc = -1; dc <= 1; dc++) {
-				int cc = (int)best_c + dc;
-				if (cc < 0 || cc >= (int)THP_COLS) {
-					continue;
-				}
-				uint32_t n = (uint32_t)rr * THP_COLS + (uint32_t)cc;
-				int32_t d = (int32_t)cur[n] - (int32_t)thp_base[n];
-				if (d < 0) {
-					d = -d;
-				}
-				if (d > floor_d) {
-					int64_t w = d - floor_d;
-					sum_w += w;
-					sum_r += w * rr;
-					sum_c += w * cc;
-				}
-			}
+		if (!thp_position(cur, thp_base, THP_ROWS, THP_COLS, (int32_t)best_r, (int32_t)best_c, &at_row, &at_col)) {
+			return;
 		}
-	}
-	if (sum_w <= 0) {
-		return;
-	}
-	x = (uint32_t)((sum_r * 65535LL) / ((int64_t)(THP_ROWS - 1U) * sum_w));
-	y = (uint32_t)((sum_c * 65535LL) / ((int64_t)(THP_COLS - 1U) * sum_w));
-	if (x > 65535U) {
-		x = 65535U;
-	}
-	if (y > 65535U) {
-		y = 65535U;
+		if (contact[0].down) {
+			at_row = thp_settle(thp_at_row, at_row);
+			at_col = thp_settle(thp_at_col, at_col);
+		}
+		thp_at_row = at_row;
+		thp_at_col = at_col;
+		x = (uint32_t)(((int64_t)at_row * 65535LL) / (int64_t)(THP_ROWS * THP_UNIT));
+		y = (uint32_t)(((int64_t)at_col * 65535LL) / (int64_t)(THP_COLS * THP_UNIT));
 	}
 
 	/* a MOVE that jumps far from the previous frame's peak is dropped; a jump that persists ends the touch */

@@ -411,11 +411,13 @@ D:	Documentation/release.ru.md
 
 TOUCH SCREENS
 F:	drivers/board/goodix.c
+F:	drivers/board/thp_position.h
 F:	drivers/board/fts.c
 F:	drivers/board/fts_protocol.h
 F:	drivers/board/ft5x06.c
 F:	drivers/board/ft5x06_report.h
 F:	drivers/board/synaptics_report.h
+T:	workbench/thp_position_test.c
 T:	workbench/touch_goodix_wiring_test.c
 T:	workbench/touch_goodix_poll_test.c
 T:	workbench/touch_reports_test.c
