@@ -147,14 +147,23 @@ static void dc_civac_range(uint64_t start, uint64_t len) {
 
 static void *k_memset(void *dst, int c, uint64_t n) {
     volatile uint8_t *d = (volatile uint8_t *)dst;
-    for (uint64_t i = 0; i < n; i++) d[i] = (uint8_t)c;
+    uint64_t i = 0;
+    if (((uintptr_t)dst & 7) == 0) { // words: tens of megabytes go through here
+        uint64_t w = (uint8_t)c * 0x0101010101010101ULL;
+        for (; i + 8 <= n; i += 8) *(volatile uint64_t *)(d + i) = w;
+    }
+    for (; i < n; i++) d[i] = (uint8_t)c;
     return dst;
 }
 
 static void *k_memcpy(void *dst, const void *src, uint64_t n) {
     volatile uint8_t *d = (volatile uint8_t *)dst;
     const volatile uint8_t *s = (const volatile uint8_t *)src;
-    for (uint64_t i = 0; i < n; i++) d[i] = s[i];
+    uint64_t i = 0;
+    if ((((uintptr_t)dst | (uintptr_t)src) & 7) == 0) {
+        for (; i + 8 <= n; i += 8) *(volatile uint64_t *)(d + i) = *(const volatile uint64_t *)(s + i);
+    }
+    for (; i < n; i++) d[i] = s[i];
     return dst;
 }
 
@@ -215,6 +224,13 @@ void ramoops_print_hex(const char *prefix, uint64_t val) {
     buf[18] = 0;
     ramoops_write(buf);
     ramoops_write("\n");
+}
+
+static uint64_t klimt_ms(void) {
+    uint64_t t, f;
+    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(t));
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+    return f ? t * 1000 / f : 0;
 }
 
 static int64_t psci_cpu_on(uint64_t target_cpu, uint64_t entry_point, uint64_t context_id) {
@@ -429,6 +445,7 @@ static void build_nvram(uint8_t *buf) {
 
 void klimt_boot_entry(uint64_t fdt_ptr, uint64_t load_pa) {
     ramoops_write("\n[HAKIOS-KLIMT] === HakiOS Klimt XNU Bootloader Initializing ===\n");
+    ramoops_print_hex("[HAKIOS-KLIMT] ms since power on, shim start: ", klimt_ms());
     ramoops_print_hex("[HAKIOS-KLIMT] LK FDT pointer: ", fdt_ptr);
     ramoops_print_hex("[HAKIOS-KLIMT] Kernel load PA: ", load_pa);
     {
@@ -572,6 +589,19 @@ void klimt_boot_entry(uint64_t fdt_ptr, uint64_t load_pa) {
         max_pa = ramdisk_end;
         ramoops_print_hex("[HAKIOS-KLIMT] System root (md0) loaded at PA: ", system_pa);
         ramoops_print_hex("[HAKIOS-KLIMT] Small /hakios image (md1) loaded at PA: ", rd_pa);
+        ramoops_write("[HAKIOS-KLIMT] Bringing up UFS 0x16810000 to probe xnusys for root_apfs...\n");
+        if (!klimt_ufs_bringup()) {
+            ramoops_write("[HAKIOS-KLIMT] Fatal Error: UFS bringup failed!\n");
+            return;
+        }
+        uint64_t ufs_bytes = 0, xnusys_lba = 0;
+        int rc = klimt_ufs_load_xnusys(0, 0, &ufs_bytes, &xnusys_lba);
+        if (rc != 0) {
+            ramoops_print_hex("[HAKIOS-KLIMT] Fatal Error: xnusys probe failed rc=", (uint64_t)(int64_t)rc);
+            return;
+        }
+        ramoops_print_hex("[HAKIOS-KLIMT] Probed xnusys LBA: ", xnusys_lba);
+        ramoops_print_hex("[HAKIOS-KLIMT] Probed xnusys size: ", ufs_bytes);
     } else if (springboard_mode) {
         system_pa = (max_pa + 0x3FFFULL) & ~0x3FFFULL;
         uint64_t limit = phys_base + mem_size - PANIC_LOG_RESERVE - (uint64_t)ramdisk_size - 0x100000ULL;
@@ -799,7 +829,7 @@ void klimt_boot_entry(uint64_t fdt_ptr, uint64_t load_pa) {
     ba->deviceTreeP = dt_pa - slide; // Virtual address in kernel space
     ba->deviceTreeLength = dt_len;
 
-    const char *args = "-v debug=0x14e keepsyms=1 cpus=7 mali=3 touchscreen=1 loader_return_after=45 serial=0 rd=md0 cs_enforcement_disable=1 amfi_get_out_of_my_way=1 ipc_legacy=1 launchd_unsecure_cache=1 gl=1 gl_finish=1 fb_hz=120 mali_heap_uncached=1 metal=1 metal_procs=metal_api_test,metal_render_api_test,metal_ca_like_test ufs_klimt=1 ufs_write=1";
+    const char *args = "-v debug=0x14e keepsyms=1 cpus=7 mali=3 touchscreen=1 serial=0 rd=md0 root_apfs=ufs_xnusys cs_enforcement_disable=1 amfi_get_out_of_my_way=1 launchd_unsecure_cache=1 gl=0 camtl=1 fb_hz=120 mali_heap_uncached=1 metal=1 metal_procs=metal_api_test,metal_render_api_test,metal_ca_like_test,backboardd,com.apple.WebKit.GPU loader_return_after=180 ufs_klimt=1 ufs_write=1 var_store=1 var_store_only=mobile/Library/Caches/hakios-metal-cache touch_spi=1 battery_klimt=1";
     k_memcpy(ba->commandLine, args, k_strlen(args) + 1);
 
     ramoops_print_hex("[HAKIOS-KLIMT] boot_args built at: ", ba_pa);
@@ -827,9 +857,11 @@ void klimt_boot_entry(uint64_t fdt_ptr, uint64_t load_pa) {
 
     ramoops_write("[HAKIOS-KLIMT] Flushing D-cache for XNU...\n");
     dc_civac_range(phys_base, kernel_end_pa - phys_base);
+    if (system_data && system_size > 0 && system_pa) dc_civac_range(system_pa, system_bytes);
     if (rd_pa) dc_civac_range(rd_pa, ba->topOfKernelData - rd_pa);
     else dc_civac_range(dt_pa, ba->topOfKernelData - dt_pa);
 
+    ramoops_print_hex("[HAKIOS-KLIMT] ms since power on, shim end: ", klimt_ms());
     ramoops_write("[HAKIOS-KLIMT] Calling jump_to_kernel into Apple XNU...\n");
     dsb_sy();
     isb();

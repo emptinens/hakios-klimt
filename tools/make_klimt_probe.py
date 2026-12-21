@@ -25,6 +25,14 @@ def main():
     pmif_read_only = args == ["--pmif-read-only"]
     if pmif_read_only:
         args = []
+    # "--usb": read-only USB/SSUSB (MTU3) sanity probe (reports/usb/06 step 1), defines USB_PROBE.
+    usb_probe = args == ["--usb"]
+    if usb_probe:
+        args = []
+    # "--usb-dev": device-mode re-enumeration probe (logs the EP0 SETUP stream), defines USB_DEV_PROBE.
+    usb_dev_probe = args == ["--usb-dev"]
+    if usb_dev_probe:
+        args = []
     modes = ([], ["--gpu-only"], ["--gpu-csf"], ["--gpu-csf-kbase-pte"], ["--gpu-csf-kbase-all"], ["--gpu-csf-kbase-mgm"], ["--gpu-csf-highmem-kbase-all"], ["--gpu-csf-highmem-leaf-rw"], ["--gpu-csf-highmem-kbase-ate"], ["--gpu-csf-lowmem-kbase-ate"])
     if args not in modes:
         sys.exit(f"Usage: {Path(sys.argv[0]).name} [--pmif-read-only] [--out NAME] [--gpu-only|--gpu-csf|--gpu-csf-kbase-pte|--gpu-csf-kbase-all|--gpu-csf-kbase-mgm|--gpu-csf-highmem-kbase-all|--gpu-csf-highmem-leaf-rw|--gpu-csf-highmem-kbase-ate|--gpu-csf-lowmem-kbase-ate]")
@@ -40,6 +48,10 @@ def main():
     output_name = "gpu_csf_lowmem_ate_probe_boot.img" if gpu_lowmem_ate else "gpu_csf_highmem_ate_probe_boot.img" if gpu_highmem_ate else "gpu_csf_highmem_leaf_rw_probe_boot.img" if gpu_highmem_leaf_rw else "gpu_csf_highmem_probe_boot.img" if gpu_highmem else "gpu_csf_kbase_mgm_probe_boot.img" if args == ["--gpu-csf-kbase-mgm"] else "gpu_csf_kbaseall_probe_boot.img" if args == ["--gpu-csf-kbase-all"] else "gpu_csf_kbasepte_probe_boot.img" if args == ["--gpu-csf-kbase-pte"] else "gpu_csf_probe_boot.img" if gpu_csf else "gpu_probe_boot.img" if gpu_only else "probe_boot.img"
     if pmif_read_only:
         output_name = "probe_pmif.img"
+    if usb_probe:
+        output_name = "usb_probe_boot.img"
+    if usb_dev_probe:
+        output_name = "usb_dev_probe_boot.img"
     if out_name is not None:
         output_name = out_name
     output_img = KLIMT_DIR / output_name
@@ -62,6 +74,10 @@ def main():
                     "-mgeneral-regs-only", "-mstrict-align", "-O2"]
     if pmif_read_only:
         compile_args.append("-DPMIF_READ_ONLY")
+    if usb_probe:
+        compile_args.append("-DUSB_PROBE")
+    if usb_dev_probe:
+        compile_args.append("-DUSB_DEV_PROBE")
     if gpu_only:
         compile_args.append("-DGPU_ONLY")
     if gpu_csf:

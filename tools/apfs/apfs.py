@@ -169,6 +169,10 @@ def checksum_ok(block):
     """An object block carries its Fletcher-64 in the first eight bytes."""
     if len(block) % 4:
         return False
+    # a sealed volume's hashed tree nodes (BTNODE_NOHEADER, 0x10) have no object header at all: the
+    # first 32 bytes are zero and the hash of the node, kept by its parent, stands in for the checksum
+    if block[:32] == bytes(32) and len(block) >= 34 and (block[32] & 0x10):
+        return True
     return fletcher64(block[8:]) == int.from_bytes(block[:8], "little")
 
 
@@ -337,6 +341,8 @@ class Btree:
         (self.longest_key, self.longest_val, self.key_count, self.node_count) = \
             struct.unpack_from("<IIQQ", rb, len(rb) - BTREE_INFO_SIZE + 16)
         self.physical = bool(bt_flags & BTREE_PHYSICAL)
+        # sealed volumes (bt_flags 0x100): a child's identifier counts from the root's own
+        self.base_oid = root_oid if (bt_flags & 0x100) else 0
         self.root = Node(self.root_addr, rb, blocks.block_size, bt_key_size, bt_val_size)
         self.nodes_read = 0
 
@@ -350,6 +356,7 @@ class Btree:
         return self.resolve(oid)
 
     def node(self, oid):
+        oid += self.base_oid
         addr = oid if (self.physical or self.resolve is None) else self.resolve(oid)
         blk = self.blocks.get(addr)
         self.nodes_read += 1
@@ -571,6 +578,12 @@ class Volume:
         self.next_doc_id = struct.unpack_from("<I", b, off)[0]
         off += 4
         self.role = struct.unpack_from("<H", b, off)[0]
+        # sealed volumes keep their file extents in a tree of their own (fext tree): apfs_fext_tree_oid
+        # is 0x44 bytes after apfs_role (0x3c4 -> 0x408), its type right behind it
+        self.fext_tree_oid = self.fext_tree_type = 0
+        if self.incompat & INCOMPAT_SEALED_VOLUME and off + 0x4c <= len(b):
+            (self.fext_tree_oid, self.fext_tree_type) = struct.unpack_from("<QI", b, off + 0x44)
+        self._fext = None
         self.xid = obj_hdr(b)[1]
         self._omap = None
         self._tree = None
@@ -651,6 +664,19 @@ class Volume:
     def extents(self, stream_id):
         """(logical offset, length, physical block) for one data stream, in order."""
         out = []
+        if self.fext_tree_oid:
+            if self._fext is None:
+                virt = (self.fext_tree_type & 0xC0000000) == 0     # (OBJ_VIRTUAL)
+                self._fext = Btree(self.c.blocks, self.fext_tree_oid,
+                                   resolve=self.omap.resolver() if virt else None, name="fext")
+            def fless(k):
+                return struct.unpack_from("<Q", k, 0)[0] < stream_id
+            for k, v in self._fext.iter_from(fless):
+                pid, logical = struct.unpack_from("<QQ", k, 0)
+                if pid != stream_id:
+                    break
+                len_and_flags, phys = struct.unpack_from("<QQ", v, 0)
+                out.append((logical, len_and_flags & J_FILE_EXTENT_LEN_MASK, phys))
         for k, v in self.records(stream_id, TYPE_FILE_EXTENT):
             logical = struct.unpack_from("<Q", k, 8)[0]
             len_and_flags, phys, _crypto = struct.unpack_from("<QQQ", v, 0)

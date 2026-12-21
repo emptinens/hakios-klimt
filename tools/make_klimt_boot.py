@@ -36,7 +36,13 @@ def main():
     subprocess.run(["clang", "--target=aarch64-none-elf", "-ffreestanding", "-fno-builtin", "-nostdlib", "-mgeneral-regs-only", "-mstrict-align", "-O2", "-c", str(display_c), "-o", str(display_o)], check=True)
     subprocess.run(["clang", "--target=aarch64-none-elf", "-ffreestanding", "-fno-builtin", "-nostdlib", "-mgeneral-regs-only", "-mstrict-align", "-O2", "-c", str(ufs_c), "-o", str(ufs_o)], check=True)
     subprocess.run(["ld.lld", "-m", "aarch64elf", "--image-base=0x80080000", "-Ttext=0x80080000", "-e", "_start", str(shim_o), str(display_o), str(ufs_o), "-o", str(shim_elf)], check=True)
-    subprocess.run(["llvm-objcopy", "-O", "binary", str(shim_elf), str(shim_bin)], check=True)
+    # .bss as zeroes in the file: left out, its addresses are those of the payload that follows the shim
+    subprocess.run(["llvm-objcopy", "--set-section-flags", ".bss=alloc,load,contents", "-O", "binary",
+                    str(shim_elf), str(shim_bin)], check=True)
+    end = max(int(line.split()[0], 16) for line in subprocess.run(["llvm-nm", str(shim_elf)], check=True,
+              capture_output=True, text=True).stdout.splitlines() if line.split()[0] != "U")
+    if end - 0x80080000 > shim_bin.stat().st_size:
+        sys.exit(f"The shim's data ends at {end:#x}, past its {shim_bin.stat().st_size} bytes: it would overlap the payload")
 
     shim_data = bytearray(shim_bin.read_bytes())
     if len(shim_data) % PAGE_SIZE != 0:

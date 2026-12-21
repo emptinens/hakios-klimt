@@ -570,7 +570,15 @@ int klimt_ufs_load_xnusys(uint64_t dst_pa, uint64_t max_bytes, uint64_t *out_byt
     if (bsize != 4096 || bcount == 0) return -8;
     uint64_t total_bytes = bcount * 4096ULL;
     uint64_t part_bytes = (xnusys_last - xnusys_lba + 1ULL) * 4096ULL;
-    if (total_bytes > part_bytes || total_bytes > max_bytes) return -9;
+    if (total_bytes > part_bytes) return -9;
+    if (dst_pa == 0) {
+        *out_bytes = total_bytes;
+        klimt_ufs_xnusys_lba = xnusys_lba;
+        klimt_ufs_xnusys_part_blocks = xnusys_last - xnusys_lba + 1ULL;
+        klimt_ufs_xnusys_blocks = bcount;
+        return 0;
+    }
+    if (total_bytes > max_bytes) return -9;
 
     // Probe 1 block direct DMA to dst_pa; if >4GiB DMA is unsupported by current UFS/bus config, use 0xA0002000 bounce.
     int use_bounce = 0;

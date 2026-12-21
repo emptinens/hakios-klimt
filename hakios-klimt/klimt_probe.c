@@ -89,8 +89,9 @@ void xnu_early_trap(uint64_t a, uint64_t b, uint64_t reason, uint64_t esr, uint6
     while (1) __asm__ volatile("wfe");
 }
 
-#ifdef PMIF_READ_ONLY
+#if defined(PMIF_READ_ONLY) || defined(USB_PROBE)
 // Read-only build: core 1 parks. The stock loop writes DSI/display registers.
+// (USB_DEV_PROBE keeps the stock refresh loop so its report shows on the panel.)
 void core1_refresh_loop(void) {
     while (1) __asm__ volatile("wfe");
 }
@@ -425,6 +426,250 @@ static void pmif_read_only_probe(void) {
     while (1) __asm__ volatile("wfe");
 }
 #endif
+
+#ifdef USB_PROBE
+// --- Read-only USB (SSUSB / MTU3) bring-up sanity probe (reports/usb/06, step 1) ---
+// Reads only; writes nothing to the controller. The MT6379 (Type-C / VBUS / eUSB2
+// repeater) over SPMI and the SPM power-domain status are always safe to read. The
+// IPPC (0x16703e00) and the MTU3 MAC (0x16701000) live in the ssusb power domain, so
+// they are read only when SPM reports that domain on; otherwise the read would fault
+// and xnu_early_trap would park with ESR/FAR on the framebuffer.
+static int usb_spmi(uint16_t reg, uint8_t *out) {
+    *out = 0;
+    mmio_w32(0x1C010008ULL, 0x1971U);       // kick WDT
+    pmif_cur_base = PMIF_BASE;
+    pmif_cur_chan_off = 0;                   // SWINF_0
+    return pmif_read8(0x0E, reg, out);       // MT6379 is SPMI slave 0x0e
+}
+
+static void usb_probe(void) {
+    uint8_t v = 0;
+    int ok;
+
+    fb_line("=== HAKIOS KLIMT USB READ-ONLY PROBE ===", 0xFF38BDF8U);
+    fb_line("READ-ONLY: SSUSB/MTU3 INHERITED STATE", 0xFFFACC15U);
+
+    // MT6379 (SPMI slave 0x0e): Type-C CC, VBUS ADC, charger status, eUSB2 repeater.
+    fb_line("--- MT6379 SPMI 0X0E ---", 0xFFFACC15U);
+    ok = usb_spmi(0x041D, &v); fb_kv("CC_STATUS 0X41D:  ", v, 2, ok ? 0xFFE2E8F0U : 0xFFF87171U);
+    ok = usb_spmi(0x0470, &v); fb_kv("VBUS_L    0X470:  ", v, 2, ok ? 0xFFE2E8F0U : 0xFFF87171U);
+    ok = usb_spmi(0x0471, &v); fb_kv("VBUS_H    0X471:  ", v, 2, ok ? 0xFFE2E8F0U : 0xFFF87171U);
+    ok = usb_spmi(0x0121, &v); fb_kv("CHG_IC_ST 0X121:  ", v, 2, ok ? 0xFFE2E8F0U : 0xFFF87171U);
+    ok = usb_spmi(0x0601, &v); fb_kv("CHG_PORT  0X601:  ", v, 2, ok ? 0xFFE2E8F0U : 0xFFF87171U);
+    ok = usb_spmi(0x0D00, &v); fb_kv("EUSB2_REP 0XD00:  ", v, 2, ok ? 0xFFE2E8F0U : 0xFFF87171U);
+
+    // SPM power domains (always-on block, safe to read).
+    fb_line("--- SPM POWER DOMAINS ---", 0xFFFACC15U);
+    uint32_t spm_u2 = mmio_r32(0x1C004E1CULL);
+    fb_kv("SSUSB-P0 1C004E1C:", spm_u2, 8, 0xFFE2E8F0U);
+    int ssusb_on = ((spm_u2 & 0xC0000001U) == 0xC0000001U);
+    fb_kv("  SSUSB-P0 ON:    ", (uint64_t)ssusb_on, 1, ssusb_on ? 0xFF4ADE80U : 0xFFF87171U);
+    fb_kv("DPPHY-P0 1C004E18:", mmio_r32(0x1C004E18ULL), 8, 0xFFE2E8F0U);
+
+    // IPPC + MAC: only when the ssusb domain is powered (else the read faults).
+    if (ssusb_on) {
+        mmio_w32(0x1C010008ULL, 0x1971U);
+        fb_line("--- IPPC 0X16703E00 ---", 0xFFFACC15U);
+        fb_kv("IP_PW_STS1 +0X10: ", mmio_r32(0x16703E10ULL), 8, 0xFFE2E8F0U);
+        fb_kv("IP_PW_STS2 +0X14: ", mmio_r32(0x16703E14ULL), 8, 0xFFE2E8F0U);
+        fb_kv("IP_CAP     +0X24: ", mmio_r32(0x16703E24ULL), 8, 0xFFE2E8F0U);
+        fb_kv("U2_CTRL0   +0X50: ", mmio_r32(0x16703E50ULL), 8, 0xFFE2E8F0U);
+        fb_line("--- MTU3 MAC 0X16701000 ---", 0xFFFACC15U);
+        fb_kv("IPVER    +0X0A4:  ", mmio_r32(0x167010A4ULL), 8, 0xFFE2E8F0U);
+        fb_kv("MISC_CTRL+0XC84:  ", mmio_r32(0x16701C84ULL), 8, 0xFFE2E8F0U);
+        fb_kv("DEVCONN  +0X2404: ", mmio_r32(0x16703404ULL), 8, 0xFFE2E8F0U);
+    } else {
+        fb_line("SSUSB-P0 OFF: SKIP IPPC/MAC (WOULD FAULT)", 0xFFF87171U);
+    }
+
+    fb_line("=== USB READ DONE ===", 0xFF38BDF8U);
+    fb_line("WARM REBOOT IN 4S (HOLD VOL- FOR FASTBOOT)", 0xFFFACC15U);
+
+    // Keep the watchdog kicked while the report stays on screen.
+    for (uint32_t t = 0; t < 8; t++) {
+        delay_ms(500);
+        mmio_w32(0x1C010008ULL, 0x1971U);
+    }
+
+    dsb_sy();
+    for (uint64_t p = RAMOOPS_RING_BASE; p < RAMOOPS_RING_BASE + 0x10000ULL; p += 64) {
+        __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
+    }
+    dsb_sy();
+
+    // MediaTek TOPRGU WDT_SWRST warm reset (preserves DRAM ramoops), PSCI reset fallback.
+    mmio_w32(0x1C010014ULL, 0x1209U);
+    dsb_sy();
+    delay_ms(500);
+    register uint64_t r0 __asm__("x0") = 0x84000009ULL;
+    __asm__ volatile("smc #0" : "+r"(r0) :: "memory");
+    while (1) __asm__ volatile("wfe");
+}
+#endif /* USB_PROBE */
+
+#ifdef USB_DEV_PROBE
+// --- Device-mode re-enumeration probe (reports/usb/02 + 06) ---
+// LK hands off with the fastboot gadget soft-connected (SOFT_CONN up, HS). This probe
+// drops that D+ pull-up so the host sees a disconnect, re-raises it so the host starts a
+// fresh enumeration, then polls EP0 and logs every SETUP packet the host sends. It does
+// NOT answer descriptors yet: the milestone is proving we own the controller and receive
+// the host's standard requests (the first should decode to 80 06 00 01 .. .. 40 00 =
+// GET_DESCRIPTOR DEVICE). Host side: watch `dmesg -w` / `lsusb` for the fastboot device
+// (0e8d:201c) dropping and a new device failing to enumerate (-71), then pull ramoops.
+#define MTU3_MAC       0x16701000ULL
+#define MTU3_IPPC      0x16703E00ULL         // IP power/clock/port control (device reset, power-down, U2_CTRL0)
+#define MTU3_EP0CSR    (MTU3_MAC + 0x100)    // b16 TXPKTRDY, b17 SETUP/RXPKTRDY, b20 DATAEND, b22 SETUPEND
+#define MTU3_EP0COUNT  (MTU3_MAC + 0x108)    // bytes in the EP0 FIFO (8 for a SETUP packet)
+#define MTU3_FIFO0     (MTU3_MAC + 0x300)    // EP0 FIFO (read SETUP as two 32-bit words)
+#define MTU3_SPEED     (MTU3_MAC + 0x800)    // [2:0] link speed: 1=FS 2=LS 3=HS 4=SS
+#define MTU3_COMMON    (MTU3_MAC + 0x850)    // common USB intr status (reset/suspend/resume)
+#define MTU3_POWER     (MTU3_MAC + 0x2404)   // b0 SOFT_CONN, b6 HS_ENABLE, [14:13] HS/FS
+#define MTU3_LINKMISC  (MTU3_MAC + 0x2444)   // stock writes 0xa4f0 at HS
+
+static void usb_dev_probe(void) {
+    fb_line("=== HAKIOS USB DEVICE PROBE ===", 0xFF38BDF8U);
+
+    // LK hands off a fully HS-trained device-mode link (fetch67: POWER=0x60A1, [14:13]=HS). fetch70
+    // proved that resetting the core + rewriting POWER tore that down (POWER=0x4E1, no HS, device just
+    // suspended: COMMON=0x1). So DON'T reset/re-PHY -- the only thing LK's *fastboot* gadget leaves
+    // unset for us is the EP0/interrupt path. Arm that, then re-enumerate by toggling ONLY SOFT_CONN
+    // (bit0), preserving every other POWER bit. Silent; read the result block off the panel/ramoops.
+
+    // Correct MTU3 status/enable offsets, read straight from mtu3_irq + mtu3_ep0_isr disasm:
+    //   LV1   : status MAC+0x00, mask +0x04, set-enable +0x08, clear-enable +0x0c
+    //           active group bits: bit5 = common-USB, bit4 = USB2
+    //   COMMON: status MAC+0x854 (W1C), enable MAC+0x850; bit0 = speed-change / bus reset
+    //   USB2  : status MAC+0x241c (W1C), enable MAC+0x2418
+    //   EPISR : status MAC+0x80  (W1C), enable MAC+0x84; EP0 TX=bit0, EP0 RX=bit16
+    //   EP0CSR: MAC+0x100; SETUPPKTRDY=bit17, SETUPEND=bit22; speed at MAC+0x800 [2:0]
+
+    // 1. Arm the device status/interrupt path without touching the link: clear pending status, then
+    //    enable the LV1 groups + common-USB + USB2 + EP0 interrupts. (force_vbus already set by LK.)
+    mmio_w32(MTU3_MAC + 0x000U, 0xFFFFFFFFU);   // LV1 status clear (W1C)
+    mmio_w32(MTU3_MAC + 0x080U, 0xFFFFFFFFU);   // EPISR status clear
+    mmio_w32(MTU3_MAC + 0x700U, 0xFFFFFFFFU);   // QMU status clear
+    mmio_w32(MTU3_MAC + 0x241CU, 0xFFFFFFFFU);  // USB2 status clear
+    mmio_w32(MTU3_MAC + 0x854U, 0xFFFFFFFFU);   // COMMON status clear (W1C)
+    mmio_w32(MTU3_MAC + 0x850U, 0xFFFFFFFFU);   // COMMON_USB_INTR_ENABLE: enable all (incl bit0)
+    mmio_w32(MTU3_MAC + 0x008U, 0x37U);         // LV1IESR: enable device-intr groups (b5 common, b4 usb2)
+    mmio_w32(MTU3_MAC + 0x088U, 0x10001U);      // EPIESR: enable EP0 TX(b0)+RX(b16)
+    mmio_w32(MTU3_MAC + 0x2418U, 0x207U);       // USB2 MAC2 intr enable (reset/suspend/resume)
+    dsb_sy();
+
+    // 2. Re-enumerate exactly like stock mtu3_dev_on_off: SOFT_CONN = POWER bits 0 AND 6 together
+    //    (0x41), plus the SS-link connect bit at MAC+0x141c b0. Disconnect (clear both), hold ~1 s so
+    //    the host tears the device down, then reconnect. All other POWER bits stay as LK left them.
+    mmio_w32(MTU3_MAC + 0x141CU, mmio_r32(MTU3_MAC + 0x141CU) & ~0x1U);   // drop SS connect
+    mmio_w32(MTU3_POWER, mmio_r32(MTU3_POWER) & ~0x41U);                  // drop SOFT_CONN (b0+b6)
+    dsb_sy();
+    for (uint32_t t = 0; t < 20; t++) { delay_ms(50); mmio_w32(0x1C010008ULL, 0x1971U); }
+    mmio_w32(MTU3_MAC + 0x141CU, mmio_r32(MTU3_MAC + 0x141CU) & ~0x1U);   // keep SS off (HS device)
+    mmio_w32(MTU3_POWER, mmio_r32(MTU3_POWER) | 0x41U);                   // raise SOFT_CONN (b0+b6)
+    dsb_sy();
+    fb_line("POLLING EP0 ~30S...", 0xFFFACC15U);
+
+    uint32_t setups = 0, ep0_or = 0, common_or = 0, usb2_or = 0, lv1_or = 0, epis_or = 0, power_or = 0;
+    uint32_t first_w0 = 0, first_w1 = 0, speed_code = 0;
+    for (uint32_t i = 0; i < 150000U; i++) {              // ~30 s at 200 us/iter (plus bus latency)
+        if ((i & 0x3FFU) == 0) mmio_w32(0x1C010008ULL, 0x1971U);
+
+        power_or |= mmio_r32(MTU3_POWER);
+        lv1_or   |= mmio_r32(MTU3_MAC + 0x000U);                 // LV1 status (diag)
+
+        // Common-USB status: bit0 = speed-change / bus reset -> service exactly like the stock ISR.
+        uint32_t cu = mmio_r32(MTU3_MAC + 0x854U);
+        common_or |= cu;
+        if (cu) {
+            mmio_w32(MTU3_MAC + 0x854U, cu);                     // W1C
+            if (cu & 0x1U) {
+                uint32_t s = mmio_r32(MTU3_MAC + 0x800U) & 7U;   // link speed code
+                if (s) speed_code = s;
+                if (s == 3U || s == 2U) {                        // HS -> LPM stall bits + link housekeeping
+                    mmio_w32(MTU3_LINKMISC, 0xA4F0U);
+                    mmio_w32(MTU3_POWER, mmio_r32(MTU3_POWER) | 0x6000U);
+                }
+                mmio_w32(MTU3_MAC + 0x088U, 0x10001U);           // (re)enable EP0 after reset
+            }
+        }
+
+        uint32_t u2 = mmio_r32(MTU3_MAC + 0x241CU);              // USB2 status
+        usb2_or |= u2;
+        if (u2) mmio_w32(MTU3_MAC + 0x241CU, u2);                // W1C
+
+        uint32_t es = mmio_r32(MTU3_MAC + 0x080U);               // EPISR status
+        epis_or |= es;
+
+        uint32_t csr = mmio_r32(MTU3_EP0CSR);
+        ep0_or |= csr;
+        if (csr & 0x20000U) {                                    // SETUPPKTRDY (bit 17)
+            uint32_t cnt = mmio_r32(MTU3_EP0COUNT);
+            uint32_t w0 = mmio_r32(MTU3_FIFO0);                  // bmRequestType, bRequest, wValue
+            uint32_t w1 = (cnt > 4U) ? mmio_r32(MTU3_FIFO0) : 0U; // wIndex, wLength
+            if (setups == 0U) { first_w0 = w0; first_w1 = w1; }
+            setups++;
+            // Service the SETUP (stock EP0 ISR's serviced-rxpktrdy write).
+            mmio_w32(MTU3_EP0CSR, (csr & 0xFFB4FFFFU) | 0xA0000U);
+        }
+        if (es) mmio_w32(MTU3_MAC + 0x080U, es);                 // W1C EPISR after reading EP0CSR
+        delay_us(200);
+    }
+
+    // Compact result -- the only thing that needs reading off the panel.
+    fb_kv("SETUPS SEEN:  ", setups, 4, setups ? 0xFF4ADE80U : 0xFFF87171U);
+    if (setups) {
+        fb_kv("1ST SETUP W0: ", first_w0, 8, 0xFFFDE68AU);          // expect 0X01000680 = GET_DESCRIPTOR DEVICE
+        fb_kv("1ST SETUP W1: ", first_w1, 8, 0xFFFDE68AU);
+    }
+    fb_kv("EP0CSR SEEN:  ", ep0_or, 8, 0xFFE2E8F0U);
+    fb_kv("EPISR SEEN:   ", epis_or, 8, 0xFFE2E8F0U);   // bit16 => EP0 RX event reached us
+    fb_kv("COMMON SEEN:  ", common_or, 8, 0xFFE2E8F0U); // bit0 => speed-change / bus reset serviced
+    fb_kv("USB2 SEEN:    ", usb2_or, 8, 0xFFE2E8F0U);
+    fb_kv("LV1 SEEN:     ", lv1_or, 8, 0xFFE2E8F0U);    // bit5 common, bit4 usb2 group fired
+    fb_kv("SPEED CODE:   ", speed_code, 1, 0xFFE2E8F0U);// 3 => HS
+    fb_kv("POWER NOW:    ", mmio_r32(MTU3_POWER), 8, 0xFFE2E8F0U);
+
+    // Packed, tagged, ramoops-only one-liner: survives and greps out even if Android's boot
+    // console wraps most of the ring -- `grep -a HAKUSB fetchNN_ramoops.log`.
+    {
+        char b[160]; int p = 0;
+        for (const char *t = "HAKUSB S="; *t; )  b[p++] = *t++;
+        fmt_hex(b + p, setups, 4);               p += 6;
+        for (const char *t = " W0="; *t; )       b[p++] = *t++;
+        fmt_hex(b + p, first_w0, 8);             p += 10;
+        for (const char *t = " W1="; *t; )       b[p++] = *t++;
+        fmt_hex(b + p, first_w1, 8);             p += 10;
+        for (const char *t = " EP="; *t; )       b[p++] = *t++;
+        fmt_hex(b + p, ep0_or, 8);               p += 10;
+        for (const char *t = " ES="; *t; )       b[p++] = *t++;
+        fmt_hex(b + p, epis_or, 8);              p += 10;
+        for (const char *t = " CU="; *t; )       b[p++] = *t++;
+        fmt_hex(b + p, common_or, 8);            p += 10;
+        for (const char *t = " U2="; *t; )       b[p++] = *t++;
+        fmt_hex(b + p, usb2_or, 8);              p += 10;
+        for (const char *t = " LV="; *t; )       b[p++] = *t++;
+        fmt_hex(b + p, lv1_or, 8);               p += 10;
+        for (const char *t = " SP="; *t; )       b[p++] = *t++;
+        fmt_hex(b + p, speed_code, 1);           p += 3;
+        for (const char *t = " PW="; *t; )       b[p++] = *t++;
+        fmt_hex(b + p, mmio_r32(MTU3_POWER), 8); p += 10;
+        b[p++] = '\n'; b[p] = 0;
+        ramoops_write(b);
+    }
+
+    fb_line("WARM REBOOT IN 4S (HOLD VOL-)", 0xFFFACC15U);
+    for (uint32_t t = 0; t < 8; t++) { delay_ms(500); mmio_w32(0x1C010008ULL, 0x1971U); }
+    dsb_sy();
+    for (uint64_t p = RAMOOPS_RING_BASE; p < RAMOOPS_RING_BASE + 0x10000ULL; p += 64)
+        __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
+    dsb_sy();
+    mmio_w32(0x1C010014ULL, 0x1209U);        // TOPRGU WDT_SWRST warm reset (keeps DRAM ramoops)
+    dsb_sy();
+    delay_ms(500);
+    register uint64_t r0 __asm__("x0") = 0x84000009ULL;
+    __asm__ volatile("smc #0" : "+r"(r0) :: "memory");
+    while (1) __asm__ volatile("wfe");
+}
+#endif /* USB_DEV_PROBE */
 
 #ifndef PMIF_READ_ONLY
 // --- GPIO --- (stock builds only; PMIF_READ_ONLY compiles out all GPIO access)
@@ -1465,17 +1710,23 @@ void klimt_boot_entry(uint64_t fdt_ptr, uint64_t load_pa) {
     (void)fdt_ptr; (void)load_pa;
     uint32_t wdt = mmio_r32(0x1C010000ULL);
     mmio_w32(0x1C010008ULL, 0x1971U); // WDT kick
-#ifndef PMIF_READ_ONLY
-    // Disable WDT first (stock builds only; read-only build leaves WDT config alone)
-    mmio_w32(0x1C010000ULL, (wdt & ~1U) | 0x22000000U);
-#else
+#if defined(PMIF_READ_ONLY) || defined(USB_PROBE)
     (void)wdt;
+#else
+    // Disable WDT first (stock builds only; read-only builds leave WDT config alone)
+    mmio_w32(0x1C010000ULL, (wdt & ~1U) | 0x22000000U);
 #endif
 
     fb_clear();
     psci_cpu_on(0x300, (uint64_t)(uintptr_t)&_secondary_entry);
 
-#ifdef PMIF_READ_ONLY
+#ifdef USB_PROBE
+    // Read-only USB/SSUSB sanity probe; ends with a warm reboot and never returns.
+    usb_probe();
+#elif defined(USB_DEV_PROBE)
+    // Device-mode re-enumeration probe; logs the EP0 SETUP stream, then warm reboots.
+    usb_dev_probe();
+#elif defined(PMIF_READ_ONLY)
     // Read-only PMIF report; ends with a warm reboot and never returns.
     pmif_read_only_probe();
 #else
