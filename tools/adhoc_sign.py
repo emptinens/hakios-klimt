@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Sign a static arm64 Mach-O of ours (no entitlements) ad hoc, as `ldid -Cadhoc -S FILE` does: for a machine without ldid.
+"""Sign an arm64 Mach-O of ours (no entitlements), for a machine without ldid: a program as `ldid -Cadhoc -S FILE` does, a
+library as `ldid -S FILE` does. A library's signature is neither marked ad hoc nor as a main program's: dyld left out the
+inserted library that said so, without a word (boot_perf4 and 5: SpringBoard without its hooks).
 
     adhoc_sign.py IN OUT [IDENTIFIER]       (IDENTIFIER: OUT's name)
 
-The same bytes as ldid's for var_store. A file that has a signature already, or is not a thin 64-bit Mach-O, is refused.
+The same bytes as ldid's for var_store and libhakios-sb.dylib. A file that has a signature already, or is not a thin 64-bit Mach-O, is refused.
 """
 import hashlib
 import os
@@ -56,6 +58,7 @@ def sign(data, identifier):
 
 def finish(parts, reserve):
     data, at, linkedit, text, limit, slots, name, requirements = parts
+    library = struct.unpack_from('<I', data, 12)[0] != 2
     struct.pack_into('<IIII', data, at, 0x1d, 16, limit, reserve)
     count, size = struct.unpack_from('<II', data, 16)
     struct.pack_into('<II', data, 16, count + 1, size + 16)
@@ -69,8 +72,8 @@ def finish(parts, reserve):
     hashes = hashlib.sha256(requirements).digest() + bytes(32)
     for i in range(slots):
         hashes += hashlib.sha256(data[i * PAGE:min((i + 1) * PAGE, limit)]).digest()
-    head = struct.pack('>IIIIIIIIIBBBBIIIIQQQQ', 0xfade0c02, ident_at + len(name) + len(hashes), 0x20400, 2, hashes_at,
-                       ident_at, special, slots, limit, 32, 2, 0, 12, 0, 0, 0, 0, 0, text[0], text[1], 1)
+    head = struct.pack('>IIIIIIIIIBBBBIIIIQQQQ', 0xfade0c02, ident_at + len(name) + len(hashes), 0x20400, 0 if library else 2, hashes_at,
+                       ident_at, special, slots, limit, 32, 2, 0, 12, 0, 0, 0, 0, 0, text[0], text[1], 0 if library else 1)
     directory = head + name + hashes
     start = 12 + 16
     blob = struct.pack('>IIIIIII', 0xfade0cc0, start + len(directory) + len(requirements), 2, 0, start, 2,
