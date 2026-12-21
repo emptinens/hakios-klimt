@@ -57,8 +57,16 @@
 #define LC_SEGMENT_64            0x19u
 #define CPU_TYPE_ARM64           0x0100000c
 #define CPU_SUBTYPE_ARM64E       2
+#define CPU_SUBTYPE_ARM64E_X1    12
 #define CPU_SUBTYPE_MASK         0xff000000u
 #define VM_PROT_EXECUTE          4u
+
+static int
+is_arm64e_subtype(uint32_t sub)
+{
+	uint32_t lo = sub & ~CPU_SUBTYPE_MASK;
+	return lo == CPU_SUBTYPE_ARM64E || lo == CPU_SUBTYPE_ARM64E_X1;
+}
 
 #define NOP 0xd503201fu
 
@@ -66,7 +74,7 @@
 
 enum {
 	R_RETA, R_BRA, R_BLRA, R_BRAZ, R_BLRAZ, R_PACAUT, R_XPAC, R_PACGA,
-	R_LDRA_LDR, R_LDRA_LDUR, R_LDRA_PRE, R_LDAPUR0, R_STLUR0,
+	R_LDRA_LDR, R_LDRA_LDUR, R_LDRA_PRE, R_LDAPUR0, R_STLUR0, R_CPA,
 	NREW
 };
 static const char *const rew_name[NREW] = {
@@ -83,6 +91,7 @@ static const char *const rew_name[NREW] = {
 	"LDRAA/LDRAB ! #-256..248 -> LDR pre-index",
 	"LDAPUR{B,H,W,X} #0 -> LDAPR",
 	"STLUR{B,H,W,X} #0 -> STLR",
+	"ADDPT/SUBPT/MADDPT/MSUBPT -> ADD/SUB/MADD/MSUB",
 };
 
 /* left over: what such a CPU cannot execute and pacstrip cannot rewrite */
@@ -133,7 +142,8 @@ classify(uint32_t x, uint32_t *out)
 	uint32_t base = x & 0x3ffu; /* Rn:Rt (Rn at 9..5, Rt/Rd at 4..0) */
 	uint32_t rn = (x >> 5) & 31;
 
-	if ((x & 0xfffffbffu) == 0xd65f0bffu) {
+	if ((x & 0xfffffbe0u) == 0xd65f0be0u || (x & 0xffc0001fu) == 0x5500001fu) {
+		/* RETAA, RETAB, RETAASPPC/RETABSPPC (register and immediate) -> RET */
 		*out = 0xd65f03c0u;
 		return R_RETA;
 	}
@@ -160,6 +170,13 @@ classify(uint32_t x, uint32_t *out)
 			return R_PACAUT;
 		}
 		return C_NONE;
+	}
+	/* FEAT_PAuth_LR: PACIASPPC/PACIBSPPC/PACNB*SPPC/*171615 and AUTIASPPC/AUTIBSPPC (reg + imm) -> NOP */
+	if (x == 0xdac1a3feu || x == 0xdac1a7feu || x == 0xdac183feu || x == 0xdac187feu ||
+	    x == 0xdac18bfeu || x == 0xdac18ffeu || x == 0xdac1bbfeu || x == 0xdac1bffeu ||
+	    (x & 0xfffff81fu) == 0xdac1901eu || (x & 0xffc0001fu) == 0xf380001fu) {
+		*out = NOP;
+		return R_PACAUT;
 	}
 	if ((x & 0xfffffbe0u) == 0xdac143e0u) {
 		*out = NOP;
@@ -215,7 +232,28 @@ classify(uint32_t x, uint32_t *out)
 			return size < 2 ? LEFT0 + L_LDAPURS : C_NONE;
 		}
 	}
-	if ((x & 0xffffff1fu) == 0xd503231fu || (x & 0xffffff1fu) == 0xd503211fu || x == 0xd50320ffu)
+	if ((x & 0xbfe0e000u) == 0x9a002000u) {
+		/* FEAT_CPA: ADDPT/SUBPT Xd, Xn, Xm{, LSL #imm3} */
+		uint32_t is_sub = (x >> 30) & 1u;
+		uint32_t rm = (x >> 16) & 31u;
+		uint32_t imm3 = (x >> 10) & 7u;
+		uint32_t rd = x & 31u;
+		if (rn != 31 && rd != 31) {
+			*out = (is_sub ? 0xcb000000u : 0x8b000000u) | (rm << 16) | (imm3 << 10) | (rn << 5) | rd;
+			return R_CPA;
+		}
+		if (imm3 <= 4) {
+			*out = (is_sub ? 0xcb206000u : 0x8b206000u) | (rm << 16) | (imm3 << 10) | (rn << 5) | rd;
+			return R_CPA;
+		}
+		return C_NONE;
+	}
+	if ((x & 0xffe00000u) == 0x9b600000u) {
+		/* FEAT_CPA: MADDPT/MSUBPT Xd, Xn, Xm, Xa -> MADD/MSUB */
+		*out = x & ~0x00600000u;
+		return R_CPA;
+	}
+	if ((x & 0xffffff1fu) == 0xd503231fu || (x & 0xffffff1fu) == 0xd503211fu || x == 0xd50320ffu || x == 0xd50324ffu)
 		return C_HINT;
 	for (int l = L_TABLE; l < NLEFT; l++)
 		if ((x & left_class[l].mask) == left_class[l].value)
@@ -1007,7 +1045,7 @@ do_macho(int census, const char *in, const char *out)
 		for (uint32_t a = 0; a < n && 8 + (uint64_t)(a + 1) * esz <= fsize; a++) {
 			const uint8_t *e = f + 8 + a * esz;
 
-			if (be32(e) == CPU_TYPE_ARM64 && (be32(e + 4) & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E) {
+			if (be32(e) == CPU_TYPE_ARM64 && is_arm64e_subtype(be32(e + 4))) {
 				if (magic == FAT_MAGIC) {
 					soff = be32(e + 8);
 					ssize = be32(e + 12);
@@ -1027,7 +1065,7 @@ do_macho(int census, const char *in, const char *out)
 	}
 	if (soff + ssize > fsize || ssize < 32 || rd32(f + soff) != MH_MAGIC_64 ||
 	    rd32(f + soff + 4) != CPU_TYPE_ARM64 ||
-	    (rd32(f + soff + 8) & ~CPU_SUBTYPE_MASK) != CPU_SUBTYPE_ARM64E) {
+	    !is_arm64e_subtype(rd32(f + soff + 8))) {
 		fprintf(stderr, "%s: not an arm64e Mach-O (slice)\n", in);
 		return 1;
 	}

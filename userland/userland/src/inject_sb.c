@@ -42,11 +42,12 @@
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdarg.h>
-#include <sys/stat.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 
@@ -68,6 +69,64 @@ say(const char *format, ...)
 	}
 	write(say_fd, line, (size_t)n);
 }
+
+/*
+ * Keep HomeButtonType = 2 (gesture navigation, no home button) across MobileGestalt cache quirks or
+ * SpringBoard restarts. Obfuscated key is base64(md5("MGCopyAnswerHomeButtonType")) without '='.
+ */
+extern int32_t MGGetSInt32Answer(CFStringRef key, int32_t defaultVal);
+extern CFTypeRef MGCopyAnswer(CFStringRef key);
+
+static bool
+is_home_button_type_key(CFStringRef key)
+{
+	char name[64] = "";
+
+	if (key == NULL || !CFStringGetCString(key, name, sizeof(name), kCFStringEncodingUTF8)) {
+		return false;
+	}
+	return strcmp(name, "HomeButtonType") == 0 || strcmp(name, "JwLB44/jEB8aFDpXQ16Tuw") == 0;
+}
+
+static void
+note_home_gesture_forced(void)
+{
+	static bool said;
+
+	if (!said) {
+		said = true;
+		say("hakios: SpringBoard: HomeButtonType forced to 2 (permanent swipe gestures)\n");
+	}
+}
+
+static int32_t
+hakios_MGGetSInt32Answer(CFStringRef key, int32_t defaultVal)
+{
+	if (is_home_button_type_key(key)) {
+		note_home_gesture_forced();
+		return 2;
+	}
+	return MGGetSInt32Answer(key, defaultVal);
+}
+
+static CFTypeRef
+hakios_MGCopyAnswer(CFStringRef key)
+{
+	if (is_home_button_type_key(key)) {
+		int32_t two = 2;
+
+		note_home_gesture_forced();
+		return CFNumberCreate(NULL, kCFNumberSInt32Type, &two);
+	}
+	return MGCopyAnswer(key);
+}
+
+__attribute__((used)) static struct {
+	const void *ours, *theirs;
+} hakios_mg_interpose[] __attribute__((section("__DATA,__interpose"))) = {
+	{ (const void *)hakios_MGGetSInt32Answer, (const void *)MGGetSInt32Answer },
+	{ (const void *)hakios_MGCopyAnswer, (const void *)MGCopyAnswer },
+};
 
 /*
  * Boot-arg touch_lat=1: a line for every turn of SpringBoard's main run loop -- when it woke up (a
@@ -289,7 +348,7 @@ battery_power_source(void)
 static float
 battery_level(id self, SEL sel)
 {
-	int soc = sysctl_int("kern.redwood.battery_soc");
+	int soc = sysctl_int("kern.hakios.battery_soc");
 
 	if (soc < 0 || soc > 100 || battery_power_source()) {
 		return original_battery_level ? original_battery_level(self, sel) : -1.0f;
@@ -301,10 +360,10 @@ battery_level(id self, SEL sel)
 static long
 battery_state(id self, SEL sel)
 {
-	int charging = sysctl_int("kern.redwood.battery_charging");
-	int present = sysctl_int("kern.redwood.battery_present");
-	int plugged = sysctl_int("kern.redwood.battery_charger_present");
-	int soc = sysctl_int("kern.redwood.battery_soc");
+	int charging = sysctl_int("kern.hakios.battery_charging");
+	int present = sysctl_int("kern.hakios.battery_present");
+	int plugged = sysctl_int("kern.hakios.battery_charger_present");
+	int soc = sysctl_int("kern.hakios.battery_soc");
 
 	if (charging == -1 || present == -1 || plugged == -1 || soc < 0 || soc > 100 || battery_power_source()) {
 		return original_battery_state ? original_battery_state(self, sel) : 0;
@@ -322,7 +381,7 @@ battery_state(id self, SEL sel)
 static BOOL
 battery_view_shows_percentage(id self, SEL sel)
 {
-	int soc = sysctl_int("kern.redwood.battery_soc");
+	int soc = sysctl_int("kern.hakios.battery_soc");
 
 	if (soc >= 0 && soc <= 100 && !battery_power_source()) return YES;
 	return original_battery_view_shows_percentage ? original_battery_view_shows_percentage(self, sel) : NO;
@@ -331,7 +390,7 @@ battery_view_shows_percentage(id self, SEL sel)
 static void
 battery_view_set_shows_percentage(id self, SEL sel, BOOL shows)
 {
-	int soc = sysctl_int("kern.redwood.battery_soc");
+	int soc = sysctl_int("kern.hakios.battery_soc");
 
 	original_battery_view_set_shows_percentage(self, sel, (soc >= 0 && soc <= 100 && !battery_power_source()) ? YES : shows);
 }
@@ -339,9 +398,9 @@ battery_view_set_shows_percentage(id self, SEL sel, BOOL shows)
 static BOOL
 battery_view_should_show_bolt(id self, SEL sel)
 {
-	int charging = sysctl_int("kern.redwood.battery_charging");
-	int present = sysctl_int("kern.redwood.battery_present");
-	int plugged = sysctl_int("kern.redwood.battery_charger_present");
+	int charging = sysctl_int("kern.hakios.battery_charging");
+	int present = sysctl_int("kern.hakios.battery_present");
+	int plugged = sysctl_int("kern.hakios.battery_charger_present");
 
 	if (charging != -1 && present != -1 && plugged != -1 && !battery_power_source()) return charging && present && plugged;
 	return original_battery_view_should_show_bolt ? original_battery_view_should_show_bolt(self, sel) : NO;
@@ -357,7 +416,7 @@ battery_view_should_show_bolt(id self, SEL sel)
 static double
 battery_view_charge_percent(id self, SEL sel)
 {
-	int soc = sysctl_int("kern.redwood.battery_soc");
+	int soc = sysctl_int("kern.hakios.battery_soc");
 
 	if (soc >= 0 && soc <= 100 && !battery_power_source()) return (double)soc / 100.0;
 	return original_battery_view_charge_percent ? original_battery_view_charge_percent(self, sel) : 0.0;
@@ -366,7 +425,7 @@ battery_view_charge_percent(id self, SEL sel)
 static void
 battery_view_set_charge_percent(id self, SEL sel, double p)
 {
-	int soc = sysctl_int("kern.redwood.battery_soc");
+	int soc = sysctl_int("kern.hakios.battery_soc");
 
 	original_battery_view_set_charge_percent(self, sel, (soc >= 0 && soc <= 100 && !battery_power_source()) ? (double)soc / 100.0 : p);
 }
@@ -375,7 +434,7 @@ battery_view_set_charge_percent(id self, SEL sel, double p)
 static double
 ring_charging_level(id self, SEL sel)
 {
-	int soc = sysctl_int("kern.redwood.battery_soc");
+	int soc = sysctl_int("kern.hakios.battery_soc");
 
 	if (soc >= 0 && soc <= 100 && !battery_power_source()) return (double)soc / 100.0;
 	return original_ring_charging_level ? original_ring_charging_level(self, sel) : 0.0;
@@ -1489,14 +1548,6 @@ hakios_springboard_init(void)
 	 * we are past UIApplication startup).
 	 */
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-		Class uidev = objc_getClass("UIDevice");
-		SEL current = sel_registerName("currentDevice");
-		SEL monitoring = sel_registerName("setBatteryMonitoringEnabled:");
-		id device = uidev ? ((id (*)(Class, SEL))objc_msgSend)(uidev, current) : nil;
-
-		if (device && class_getInstanceMethod(object_getClass(device), monitoring)) {
-			((void (*)(id, SEL, BOOL))objc_msgSend)(device, monitoring, YES);
-		}
 		watch_main_loop();
 		{
 			char arguments[1024] = "";
@@ -1507,8 +1558,20 @@ hakios_springboard_init(void)
 			}
 		}
 		say("hakios: battery: SOC=%d%% battery=%d charger=%d charging=%d\n",
-	    sysctl_int("kern.redwood.battery_soc"), sysctl_int("kern.redwood.battery_present"),
-	    sysctl_int("kern.redwood.battery_charger_present"), sysctl_int("kern.redwood.battery_charging"));
+	    sysctl_int("kern.hakios.battery_soc"), sysctl_int("kern.hakios.battery_present"),
+	    sysctl_int("kern.hakios.battery_charger_present"), sysctl_int("kern.hakios.battery_charging"));
+	});
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		if (!battery_power_source()) {
+			Class uidev = objc_getClass("UIDevice");
+			SEL current = sel_registerName("currentDevice");
+			SEL monitoring = sel_registerName("setBatteryMonitoringEnabled:");
+			id device = uidev ? ((id (*)(Class, SEL))objc_msgSend)(uidev, current) : nil;
+
+			if (device && class_getInstanceMethod(object_getClass(device), monitoring)) {
+				((void (*)(id, SEL, BOOL))objc_msgSend)(device, monitoring, YES);
+			}
+		}
 		battery_post_notifications();
 	});
 	notify_register_dispatch("com.hakios.unlock", &token, dispatch_get_main_queue(), ^(__unused int t) {

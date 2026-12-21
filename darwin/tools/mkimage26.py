@@ -71,7 +71,9 @@ MIN_FILES = ['usr/lib/dyld', 'sbin/launchd', 'bin/ps', 'bin/df', 'usr/bin/uname'
 
 PRUNED_APPS = ('Podcasts', 'Maps', 'Freeform', 'Music', 'Books', 'Setup', 'Journal', 'Bridge', 'Fitness',
                'SOSBuddy', 'Diagnostics', 'DiagnosticsService', 'SequoiaTranslator', 'Games', 'AppleTV', 'News',
-               'ContinuityCaptureShieldUI')
+               'ContinuityCaptureShieldUI', 'FindMy', 'Home', 'Measure', 'HeadphoneProxService',
+               'Image Playground', 'GameCenterWidgets', 'MomentsUIService', 'HDSViewService', 'Campo',
+               'VoiceMemos')
 # What cannot work on this phone and is big (Darwin 27's image is 4.59 GB with the rules above, over the
 # 4 GiB - 1 that fastboot can send in one download): the RAW camera's neural networks, Metal portrait
 # filters, the A13 camera ISP's firmware, DriverKit
@@ -81,11 +83,29 @@ PRUNED_APPS = ('Podcasts', 'Maps', 'Freeform', 'Music', 'Books', 'Setup', 'Journ
 PRUNED_PATHS = ('System/Library/CoreServices/RawCamera.bundle/RawSFD/',
                 'System/Library/CoreServices/RawCameraSupport.bundle/PlugIns.assets',
                 'System/Library/Isp/', 'System/Library/DriverExtensions/',
-                'System/Library/Messages/iMessageBalloons/ASMessagesProvider.bundle/')
+                'System/Library/Messages/iMessageBalloons/ASMessagesProvider.bundle/',
+                'System/Library/Pearl/', 'System/Library/Extensions/AGXMetalG19P.bundle/',
+                'System/Library/ExtensionKit/Extensions/MercuryPosterExtension.appex/',
+                'System/Library/ExtensionKit/Extensions/MusicEngagementExtension.appex/',
+                'System/Library/ExtensionKit/Extensions/DynamicBackgroundPosterExtension.appex/',
+                'System/Library/Health/FeedItemPlugins/',
+                'System/Library/CoreServices/BluetoothUIService.app/',
+                'usr/share/i18n/csmapper/')
 PRUNED_METALLIB_DIRS = ('System/Library/CoreImage/PortraitFilters.cifilter/',)
 PRUNED_FRAMEWORK_RESOURCES = ('System/Library/PrivateFrameworks/iWorkImport.framework/',
                               'System/Library/PrivateFrameworks/IntelligenceFlowPlannerSupport.framework/',
-                              'System/Library/PrivateFrameworks/CameraEffectsKit.framework/')
+                              'System/Library/PrivateFrameworks/CameraEffectsKit.framework/',
+                              'System/Library/PrivateFrameworks/WeatherUI.framework/',
+                              'System/Library/PrivateFrameworks/PassKitUI.framework/',
+                              'System/Library/PrivateFrameworks/FRC.framework/',
+                              'System/Library/PrivateFrameworks/AvatarKit.framework/',
+                              'System/Library/PrivateFrameworks/DeepVideoProcessingCore.framework/',
+                              'System/Library/PrivateFrameworks/PhotoAnalysis.framework/',
+                              'System/Library/PrivateFrameworks/CorePhotogrammetry.framework/',
+                              'System/Library/PrivateFrameworks/CoreBluetoothUI.framework/',
+                              'System/Library/PrivateFrameworks/AppleCVA.framework/',
+                              'System/Library/PrivateFrameworks/CoreMLOdie.framework/',
+                              'System/Library/PrivateFrameworks/ActionButtonSelector.framework/')
 EMOJI = 'System/Library/Fonts/CoreAddition/AppleColorEmoji-160px.ttc'
 # What select-system.py (16.5's rules: framework resources up to SMALL) leaves out and Darwin 27 cannot
 # do without: linkd dies at its start without the App Intents schema database ("AppIntentSchemas/
@@ -167,7 +187,7 @@ def is_arm64e_macho(path):
     magic = struct.unpack_from('<I', head)[0]
     if magic == 0xfeedfacf:
         cputype, subtype = struct.unpack_from('<ii', head, 4)
-        return cputype == 0x0100000c and (subtype & 0xff) == 2
+        return cputype == 0x0100000c and (subtype & 0xff) in (2, 12)
     if struct.unpack_from('>I', head)[0] in (0xcafebabe, 0xcafebabf):
         count = struct.unpack_from('>I', head, 4)[0]
         big = struct.unpack_from('>I', head)[0] == 0xcafebabf
@@ -175,7 +195,7 @@ def is_arm64e_macho(path):
         # (as many entries as were read: a Java class file has this magic too, with its version where the count is)
         for i in range(min(count, 16, (len(head) - 8) // size)):
             cputype, subtype = struct.unpack_from('>ii', head, 8 + i * size)
-            if cputype == 0x0100000c and (subtype & 0xff) == 2:
+            if cputype == 0x0100000c and (subtype & 0xff) in (2, 12):
                 return True
     return False
 
@@ -523,7 +543,7 @@ def main():
         package_prefix()
         modem_firmware()
     for name in sorted(os.listdir(CACHE)):
-        if name.endswith(('.symbols', '.atlas')):
+        if name.endswith(('.symbols', '.atlas', '.a2s')):
             continue
         os.link(os.path.join(CACHE, name), os.path.join(WORK, CACHE_DIR, name))
     # dyld on the root volume looks for the shared cache here. iOS 16.5 keeps the actual cache in the OS
@@ -532,14 +552,18 @@ def main():
     # "Library not loaded: /usr/lib/libSystem.B.dylib" and "no dyld cache".
     if not minimal:
         cache_alias = os.path.join(WORK, 'System/Library/Caches/com.apple.dyld')
-        cache_main = os.path.join(WORK, CACHE_DIR, 'dyld_shared_cache_arm64')
+        # (16.5: dyld_shared_cache_arm64; 26/27: dyld_shared_cache_arm64e, or the _x1 of a 27.0 build)
+        cache_names = sorted(n for n in os.listdir(os.path.join(WORK, CACHE_DIR))
+                             if n.startswith('dyld_shared_cache_arm64') and not re.search(r'\.\d+$|\.[a-z]+$', n))
+        cache_name = cache_names[0] if cache_names else 'dyld_shared_cache_arm64'
+        cache_main = os.path.join(WORK, CACHE_DIR, cache_name)
         if not os.path.isfile(cache_main):
             raise RuntimeError(f'mkimage26: no main dyld cache at {cache_main}')
         if not os.path.lexists(cache_alias):
             os.symlink('../../Cryptexes/OS/System/Library/Caches/com.apple.dyld', cache_alias)
         if not os.path.islink(cache_alias):
             raise RuntimeError(f'mkimage26: expected dyld cache alias to be a symlink: {cache_alias}')
-        if not os.path.isfile(os.path.join(cache_alias, 'dyld_shared_cache_arm64')):
+        if not os.path.isfile(os.path.join(cache_alias, cache_name)):
             raise RuntimeError(f'mkimage26: dyld cache alias does not resolve to its main cache: {cache_alias}')
     print(f'mkimage26: {len(chosen)} files ({stripped} arm64e Mach-Os rewritten by pacstrip), {lprojs} empty English '
           f'.lproj directories, cache from {CACHE}')
