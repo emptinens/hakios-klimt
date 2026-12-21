@@ -7,14 +7,24 @@
 	.text
 	.align 2
 
-/* The kernel enters here with sp pointing at argc, argv[], NULL, envp[], NULL. */
+/* The kernel enters here (LC_UNIXTHREAD) with sp pointing at argc, argv[], NULL, envp[], NULL
+ * and x1 == 0; dyld enters LC_MAIN with x0 = argc, x1 = argv, x2 = envp, x3 = apple. */
 	.globl _start
 _start:
+	cbnz	x1, Ldyld_main
 	mov	x0, sp
 	and	sp, x0, #0xfffffffffffffff0
 	mov	x29, #0
 	mov	x30, #0
 	bl	___mini_start
+	brk	#1
+
+Ldyld_main:
+	mov	x9, sp
+	and	sp, x9, #0xfffffffffffffff0
+	mov	x29, #0
+	mov	x30, #0
+	bl	___mini_start_args
 	brk	#1
 
 /* long mini_syscall(long number, long a, long b, long c, long d, long e, long f) */

@@ -19,6 +19,19 @@ __mini_start(long *sp)
 }
 
 void
+__mini_start_args(int argc, char **argv, char **envp)
+{
+	environ = envp;
+	_exit(main(argc, argv, environ));
+}
+
+int
+setsid(void)
+{
+	return (int)SC(SYS_setsid, 0, 0, 0, 0, 0, 0);
+}
+
+void
 _exit(int status)
 {
 	for (;;) {
