@@ -475,6 +475,12 @@ gpu_draws(void)
 	const char *argument;
 	io_service_t gpu;
 
+	/* (the Mali's kernel service: backboardd draws with Metal on it, components/metal) */
+	gpu = IOServiceGetMatchingService(0, IOServiceMatching("HakiosMali"));
+	if (gpu != 0) {
+		IOObjectRelease(gpu);
+		return true;
+	}
 	if (access(HAKIOS_GL, R_OK) != 0) {
 		return false;
 	}
@@ -513,6 +519,111 @@ plain_vibrancy(void)
 	CFPreferencesSetAppValue(CFSTR("BSUIVibrancyEffectViewDisabled"), kCFBooleanTrue, kCFPreferencesCurrentApplication);
 	say("hakios: SpringBoard: no GPU draws, vibrant views are plain (the lock screen's clock is white)\n");
 }
+
+/* ---- the Dynamic Island ---------------------------------------------------------------------------- */
+
+#if defined(HAKIOS_IOS27)
+/*
+ * SpringBoard has the island (SBSIsSystemApertureAvailable: /product's island-notch-location, which the identity of an
+ * iPhone with one brings), but an empty one is not seen here. It is left out of snapshots and of cloned displays while
+ * nothing is in it (SBSystemApertureCaptureVisibilityShimViewController), an iPhone's own screen being black there anyway;
+ * two settings, meant for testing, keep it: -[SBSystemApertureSettings suppressHidingOnClonedDisplayWhileEmpty] and
+ * suppressHidingInSnapshotsWhileEmpty, both plain BOOL getters (read in 24A437's cache).
+ * Under it goes a black pill of the island's own size, so that the camera's hole is in it whatever the island does: a view
+ * at the bottom of the island's window, which takes no touches. Boot-arg island=0 leaves all of this out.
+ */
+#define ISLAND_CLONED_IMP       0x222abbe24UL
+#define ISLAND_SNAPSHOT_IMP     0x222abbcb4UL
+#define ISLAND_WIDTH            (376.0 / 3)     /* -[SBUISystemApertureLayoutMetrics sensorRegionSize] */
+#define ISLAND_HEIGHT           (110.0 / 3)
+#define ISLAND_TOP              14.0
+#define ISLAND_TRIES            20
+
+struct island_rect { double x, y, w, h; };
+
+static BOOL
+island_kept(__unused id self, __unused SEL selector)
+{
+	return YES;
+}
+
+/* The island's window, of the windows of every scene (those of a scene that is not the application's key one included) */
+static id
+island_window(void)
+{
+	Class window_class = objc_getClass("UIWindow"), wanted = objc_getClass("SBSystemApertureWindow");
+	SEL all = sel_registerName("allWindowsIncludingInternalWindows:onlyVisibleWindows:");
+	id windows;
+	unsigned long count;
+
+	if (window_class == NULL || wanted == NULL || class_getClassMethod(window_class, all) == NULL) {
+		return NULL;
+	}
+	windows = ((id (*)(id, SEL, BOOL, BOOL))objc_msgSend)((id)window_class, all, YES, NO);
+	count = windows != NULL ? ((unsigned long (*)(id, SEL))objc_msgSend)(windows, sel_registerName("count")) : 0;
+	for (unsigned long i = 0; i < count; i++) {
+		id window = ((id (*)(id, SEL, unsigned long))objc_msgSend)(windows, sel_registerName("objectAtIndex:"), i);
+
+		if (((BOOL (*)(id, SEL, Class))objc_msgSend)(window, sel_registerName("isKindOfClass:"), wanted)) {
+			return window;
+		}
+	}
+	return NULL;
+}
+
+static void
+island_pill(unsigned tries)
+{
+	id window = island_window(), pill, layer, black;
+	struct island_rect bounds, frame;
+
+	if (window == NULL) {
+		if (tries < ISLAND_TRIES) {
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+				island_pill(tries + 1);
+			});
+			return;
+		}
+		say("hakios: SpringBoard: no Dynamic Island window after %u s\n", tries);
+		return;
+	}
+	bounds = ((struct island_rect (*)(id, SEL))objc_msgSend)(window, sel_registerName("bounds"));
+	frame = (struct island_rect){ (bounds.w - ISLAND_WIDTH) / 2, ISLAND_TOP, ISLAND_WIDTH, ISLAND_HEIGHT };
+	pill = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("UIView"), sel_registerName("alloc"));
+	pill = ((id (*)(id, SEL, struct island_rect))objc_msgSend)(pill, sel_registerName("initWithFrame:"), frame);
+	black = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("UIColor"), sel_registerName("blackColor"));
+	((void (*)(id, SEL, id))objc_msgSend)(pill, sel_registerName("setBackgroundColor:"), black);
+	((void (*)(id, SEL, BOOL))objc_msgSend)(pill, sel_registerName("setUserInteractionEnabled:"), NO);
+	layer = ((id (*)(id, SEL))objc_msgSend)(pill, sel_registerName("layer"));
+	((void (*)(id, SEL, double))objc_msgSend)(layer, sel_registerName("setCornerRadius:"), ISLAND_HEIGHT / 2);
+	((void (*)(id, SEL, id, long))objc_msgSend)(window, sel_registerName("insertSubview:atIndex:"), pill, 0);
+	say("hakios: SpringBoard: Dynamic Island window %.0fx%.0f pt, hidden %d, alpha %.2f; pill at %.1f,%.1f after %u s\n",
+	    bounds.w, bounds.h, ((BOOL (*)(id, SEL))objc_msgSend)(window, sel_registerName("isHidden")),
+	    ((double (*)(id, SEL))objc_msgSend)(window, sel_registerName("alpha")), frame.x, frame.y, tries);
+}
+
+static void
+island(void)
+{
+	char arguments[1024] = "";
+	size_t size = sizeof(arguments) - 1;
+	bool (*available)(void) = (bool (*)(void))dlsym(RTLD_DEFAULT, "SBSIsSystemApertureAvailable");
+	bool cloned, snapshot;
+
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 && strstr(arguments, "island=0") != NULL) {
+		return;
+	}
+	cloned = replace_method("SBSystemApertureSettings", "suppressHidingOnClonedDisplayWhileEmpty", ISLAND_CLONED_IMP,
+	    (IMP)island_kept, NULL);
+	snapshot = replace_method("SBSystemApertureSettings", "suppressHidingInSnapshotsWhileEmpty", ISLAND_SNAPSHOT_IMP,
+	    (IMP)island_kept, NULL);
+	say("hakios: SpringBoard: Dynamic Island %s, kept while empty: %s\n", available == NULL ? "unknown" :
+	    available() ? "available" : "NOT available", cloned && snapshot ? "yes" : "no");
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		island_pill(0);
+	});
+}
+#endif
 
 /* ---- the side button's long press ---------------------------------------------------------------- */
 
@@ -1492,6 +1603,9 @@ hakios_springboard_init(void)
 	snapshot_format = replace_method_of_kind('+', "XBApplicationSnapshotManifestImpl", "_outputFormatForSnapshot:",
 	    0x1f1c91480UL, (IMP)snapshot_output_format, NULL);
 	plain_vibrancy();
+#if defined(HAKIOS_IOS27)
+	island();
+#endif
 	replace_method("SBLockHardwareButton", "longPress:", 0x1c4f6ab44UL, (IMP)lock_long_press,
 	    (IMP *)&original_lock_long_press);
 	poster_switcher = replace_method("SBMainDisplayPolicyAggregator", "_allowsCapabilityPosterSwitcherWithExplanation:",
