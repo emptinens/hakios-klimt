@@ -28,6 +28,7 @@
 #define setxattr t_setxattr
 #define listxattr t_listxattr
 #define getxattr t_getxattr
+#define getdirentries t_getdirentries
 #include "../init/var_store.c"
 #undef main
 #undef errno
@@ -45,6 +46,7 @@
 #undef setxattr
 #undef listxattr
 #undef getxattr
+#undef getdirentries
 
 int var_store_errno;
 char *getenv(const char *name);
@@ -98,6 +100,7 @@ static const char *boot_line = "";
 
 /* ---- the calls on files, the test's way ---- */
 
+static const char *klimt_device = "";   /* the file that is klimt's partition */
 static char test_root[512];             /* /private/var is test_root/var */
 
 /* PATH as the host is to see it */
@@ -112,7 +115,25 @@ host_path(const char *p)
 		snprintf(o, sizeof(buf[0]), "%s/var%s", test_root, p + sizeof(ROOT) - 1);
 		return o;
 	}
-	return p;
+	return strcmp(p, DEVICE) == 0 && klimt_device[0] != 0 ? klimt_device : p;
+}
+
+/* the ioctls of layout_probe(): klimt's partition once klimt_device names the test's file, no answer before */
+long
+mini_syscall(long number, long a, long b, long c, long d, long e, long f)
+{
+	(void)a, (void)d, (void)e, (void)f;
+	if (number != SYS_ioctl || klimt_device[0] == 0) {
+		return -1;
+	}
+	if (b == (long)DKIOCGETBLOCKSIZE) {
+		*(uint32_t *)c = BLOCK;
+	} else if (b == (long)DKIOCGETBLOCKCOUNT) {
+		*(uint64_t *)c = KLIMT_BYTES / BLOCK;
+	} else {
+		return -1;
+	}
+	return 0;
 }
 
 /* the result of a host call, its errno where var_store looks for it */
@@ -135,6 +156,33 @@ t_open(const char *p, int flags, int mode)
 	host |= flags & O_DIRECTORY ? HOST_O_DIRECTORY : 0;
 	host |= flags & O_NOFOLLOW ? HOST_O_NOFOLLOW : 0;
 	return answer(open(host_path(p), host, mode));
+}
+
+/* Linux's directory entries (the name is at another place in them) as Darwin's */
+ssize_t getdirentries(int fd, char *buf, size_t size, off_t *position);
+
+ssize_t
+t_getdirentries(int f, void *out_buf, size_t size, off_t *position)
+{
+	static char host[1024];         /* (a quarter of what the walk gives: Darwin's entries are the longer) */
+	char *to = out_buf;
+	ssize_t n = getdirentries(f, host, size < 4 * sizeof(host) ? size / 4 : sizeof(host), position);
+
+	for (ssize_t i = 0; i < n;) {
+		uint16_t reclen;
+		struct dirent d;
+
+		memcpy(&reclen, host + i + 16, sizeof(reclen));
+		memset(&d, 0, sizeof(d));
+		memcpy(&d.d_ino, host + i, sizeof(d.d_ino));
+		strcpy(d.d_name, host + i + 19);
+		d.d_namlen = (uint16_t)strlen(d.d_name);
+		d.d_reclen = (uint16_t)((21 + d.d_namlen + 1 + 7) / 8 * 8);
+		memcpy(to, &d, d.d_reclen);
+		to += d.d_reclen;
+		i += reclen;
+	}
+	return n <= 0 ? n : to - (char *)out_buf;
 }
 
 static void
@@ -853,6 +901,54 @@ main(void)
 	{
 		char p[1024];
 
+		snprintf(p, sizeof(p), "rm -rf '%s'", test_root);
+		(void)system(p);
+	}
+
+	/*
+	 * klimt_layout_after_image: the slots lie past the system image the partition holds, inside the kernel's write fence
+	 * (ufs.c: the image's end rounded up to 256 blocks, and 256 more) and short of the last block, for iOS 27's image as
+	 * for the smaller one; and with var_store_only=PATH a save and a load carry PATH and nothing else
+	 */
+	{
+		static uint8_t first[BLOCK];
+		static const uint64_t images[] = { 522240, 993965 };
+		uint32_t bsize = BLOCK;
+		char p[4096];
+
+		CHECK(ftruncate(fd, KLIMT_BYTES) == 0, "a partition of 4 GiB");
+		klimt_device = name;
+		for (int i = 0; i < 2; i++) {
+			uint64_t fence = (images[i] + 255) / 256 * 256 + 256;
+
+			memset(first, 0, sizeof(first));
+			memcpy(first + 32, "NXSB", 4);
+			memcpy(first + 36, &bsize, 4);
+			memcpy(first + 40, &images[i], 8);
+			CHECK(device_write(0, first, BLOCK), "the image's superblock");
+			layout_probe();
+			CHECK(slot_at(0) == (off_t)fence * BLOCK, "slot 0 begins at the fence: %lld", (long long)slot_at(0) / BLOCK);
+			CHECK(slot_at(SLOTS) <= state_at && state_at + BLOCK == KLIMT_BYTES, "the slots end before the boot state");
+			CHECK(slot_bytes >= 100LL << 20, "with room: %lld", (long long)slot_bytes);
+		}
+		snprintf(p, sizeof(p), "rm -rf '%s/var' && mkdir -p '%s/var/mobile/Library/Caches/kept/nir' '%s/var/mobile/Library/Prefs' "
+		    "'%s/var/db'", test_root, test_root, test_root, test_root);
+		CHECK(system(p) == 0, "a volume");
+		snprintf(p, sizeof(p), "%s/var/mobile/Library/Caches/kept/nir/a", test_root);
+		host_put(p, "a shader");
+		snprintf(p, sizeof(p), "%s/var/mobile/Library/Prefs/b", test_root);
+		host_put(p, "a preference");
+		boot_line = "var_store=1 var_store_only=mobile/Library/Caches/kept ufs_write=1";
+		only_read = 0;
+		CHECK(save(), "saved");
+		snprintf(p, sizeof(p), "rm -rf '%s/var' && mkdir -p '%s/var/mobile/Library'", test_root, test_root);
+		CHECK(system(p) == 0, "a new boot's volume");
+		CHECK(load(), "loaded");
+		snprintf(p, sizeof(p), "%s/var/mobile/Library/Caches/kept/nir/a", test_root);
+		CHECK(strcmp(host_file(p), "a shader") == 0, "what var_store_only names comes back: \"%s\"", host_file(p));
+		snprintf(p, sizeof(p), "test ! -e '%s/var/mobile/Library/Prefs' && test ! -e '%s/var/db'", test_root, test_root);
+		CHECK(system(p) == 0, "and nothing else does");
+		klimt_device = "";
 		snprintf(p, sizeof(p), "rm -rf '%s'", test_root);
 		(void)system(p);
 	}

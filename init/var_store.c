@@ -18,6 +18,7 @@
  *                           every SECS seconds besides (a launchd job of ours does this)
  *   var_store show          what the store holds, both slots
  *   var_store erase         forget both slots (the next boot starts empty again)
+ *   (boot-arg var_store_only=PATH,...: only these parts of the volume are saved and put back)
  *   var_store stamp PATH    write a line into PATH saying when: a marker for a run
  *   var_store bootok        tell the loader's boot guard that this generation came up
  *
@@ -297,6 +298,66 @@ load_skipped(const char *relative)
 	return 0;
 }
 
+/*
+ * boot-arg var_store_only=PATH,PATH...: of the volume, only these (relative to /private/var, each with what is under it)
+ * are saved and put back, and the directories on the way to them. For klimt, whose partition has some 200 MB left past
+ * iOS 27's image: the compiled shaders (mobile/Library/Caches/hakios-metal-cache) survive a boot, nothing else does.
+ */
+static char only_list[512];
+static int only_read;
+
+static int
+left_out_by_only(const char *relative)
+{
+	const size_t len = strlen(relative);
+
+	if (!only_read) {
+		static char args[1024];
+		size_t size = sizeof(args) - 1;
+
+		only_read = 1;
+		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0) {
+			args[size < sizeof(args) ? size : sizeof(args) - 1] = 0;
+			for (const char *at = args; *at;) {
+				while (*at == ' ') {
+					at++;
+				}
+				if (strncmp(at, "var_store_only=", 15) == 0) {
+					size_t n = 0;
+
+					for (at += 15; at[n] != 0 && at[n] != ' ' && n < sizeof(only_list) - 1; n++) {
+						only_list[n] = at[n];
+					}
+					only_list[n] = 0;
+					break;
+				}
+				while (*at && *at != ' ') {
+					at++;
+				}
+			}
+		}
+	}
+	if (only_list[0] == 0 || len == 0) {
+		return 0;
+	}
+	for (const char *p = only_list; *p;) {
+		size_t n = 0;
+
+		while (p[n] != 0 && p[n] != ',') {
+			n++;
+		}
+		if (n != 0 && strncmp(relative, p, n < len ? n : len) == 0 &&
+		    (n == len || (n < len ? relative[n] : p[len]) == '/')) {
+			return 0;       /* it, under it, or on the way to it */
+		}
+		p += n;
+		if (*p == ',') {
+			p++;
+		}
+	}
+	return 1;
+}
+
 /* whether var_store_skip names anything at all */
 static int
 load_skipped_any(void)
@@ -335,8 +396,10 @@ static int
 claim(void)
 {
 	if (sysctl_set_int("kern.hakios.var_busy", 1) != 0) {
-		printf("var_store: the store is claimed by another saver (%s)\n", strerror(errno));
-		return 0;
+		int e = errno;
+
+		printf("var_store: the store is claimed by another saver (%s)\n", strerror(e));
+		return e == 16 /* EBUSY */ ? -1 : 0;
 	}
 	return 1;
 }
@@ -996,6 +1059,9 @@ pack_tree(const char *relative)
 	if (lstat(path, &st) != 0) {
 		return 1;
 	}
+	if (left_out_by_only(relative)) {
+		return 1;
+	}
 	if (relative[0] != 0 && !pack_one(relative, &st)) {
 		return 0;
 	}
@@ -1261,6 +1327,10 @@ unpack_one(int make)
 	}
 	if (make && load_skipped(relative)) {
 		make = 0;               /* (var_store_skip) */
+		skipped_load++;
+	}
+	if (make && left_out_by_only(relative)) {
+		make = 0;
 		skipped_load++;
 	}
 	/* (what is under a directory of SKIP is not put back either: an archive saved before it was listed holds it) */
@@ -1633,7 +1703,7 @@ erase(void)
 static int
 save_once(void)
 {
-	int ok;
+	int claimed, ok;
 
 	/*
 	 * The device is opened for the save and closed again, not held: while a write is in flight
@@ -1646,7 +1716,18 @@ save_once(void)
 		printf("var_store: %s: %s\n", DEVICE, strerror(errno));
 		return 0;
 	}
-	ok = claim() && save();
+	claimed = claim();
+	if (claimed < 0) {
+		close(fd);
+		fd = -1;
+		return -1;
+	}
+	if (claimed == 0) {
+		close(fd);
+		fd = -1;
+		return 0;
+	}
+	ok = save();
 	release();
 	close(fd);
 	fd = -1;
@@ -1707,7 +1788,7 @@ bootok(void)
 	}
 	st.sum = fnv64(&st, 48);
 	memcpy(block, &st, sizeof(st));
-	ok = claim() && device_write(state_at, block, BLOCK);
+	ok = claim() > 0 && device_write(state_at, block, BLOCK);
 	release();
 	close(fd);
 	fd = -1;
@@ -1723,6 +1804,21 @@ watch(int seconds)
 {
 	uint64_t last = 0;
 	int asked = 0;
+
+#ifdef __APPLE__
+	{
+		struct {
+			void (*sa_handler)(int);
+			void (*sa_tramp)(void *, int, int, void *, void *);
+			uint32_t sa_mask;
+			int sa_flags;
+		} ign = { (void (*)(int))1, NULL, 0, 0 };
+
+		(void)setsid();
+		(void)mini_syscall(SYS_sigaction, 1 /* SIGHUP */, (long)&ign, 0, 0, 0, 0);
+		(void)mini_syscall(SYS_sigaction, 13 /* SIGPIPE */, (long)&ign, 0, 0, 0, 0);
+	}
+#endif
 
 	fd = open(DEVICE, O_RDWR, 0);
 	if (fd < 0) {
@@ -1773,7 +1869,11 @@ watch(int seconds)
 		if (asked || (seconds > 0 && (uint64_t)tv.tv_sec - last >= (uint64_t)seconds)) {
 			int ok = save_once();
 
-			if (!ok) {
+			if (asked && ok < 0) {
+				/* another saver already owns the store: let it finish and answer the kernel */
+				return 0;
+			}
+			if (ok == 0) {
 				printf("var_store: this save came to nothing; the store keeps what it had\n");
 			}
 			last = (uint64_t)tv.tv_sec;
@@ -1850,9 +1950,30 @@ layout_probe(void)
 	if (mini_syscall(SYS_ioctl, dev, DKIOCGETBLOCKSIZE, (long)&bsize, 0, 0, 0) == 0 &&
 	    mini_syscall(SYS_ioctl, dev, DKIOCGETBLOCKCOUNT, (long)&bcount, 0, 0, 0) == 0 &&
 	    bsize == BLOCK && (off_t)bcount * BLOCK == KLIMT_BYTES) {
+		static uint8_t first[BLOCK];
+		uint32_t image_bsize = 0;
+		uint64_t image = 0;
+
 		store_at = KLIMT_STORE_AT;
 		slot_bytes = KLIMT_SLOT_BYTES;
 		state_at = KLIMT_STATE_AT;
+		/*
+		 * A larger system image than the one those constants were counted for (iOS 27's reaches block 993965): the
+		 * slots begin where the kernel's fence does (ufs.c: the image's end as its superblock has it, rounded up to
+		 * 256 blocks, and 256 more), two equal ones up to the last block. For the older image that gives the same.
+		 */
+		if (pread(dev, first, BLOCK, 0) == BLOCK && memcmp(first + 32, "NXSB", 4) == 0) {
+			memcpy(&image_bsize, first + 36, sizeof(image_bsize));
+			memcpy(&image, first + 40, sizeof(image));
+			if (image_bsize == BLOCK && image < bcount) {
+				uint64_t start = (image + 255) / 256 * 256 + 256;
+
+				if (start + 2 * 256 < bcount) {
+					store_at = (off_t)start * BLOCK;
+					slot_bytes = (off_t)((bcount - 1 - start) / SLOTS) * BLOCK;
+				}
+			}
+		}
 	}
 	(void)close(dev);
 }
@@ -1961,12 +2082,12 @@ main(int argc, char **argv, char **envp)
 		return 1;
 	}
 	if (strcmp(what, "save") == 0) {
-		ok = claim() && save();
+		ok = claim() > 0 && save();
 		release();
 	} else if (strcmp(what, "load") == 0) {
 		ok = load();
 	} else if (strcmp(what, "erase") == 0) {
-		ok = claim() && erase();        /* a write like any other: the claim first */
+		ok = claim() > 0 && erase();        /* a write like any other: the claim first */
 		release();
 	} else {
 		show();
