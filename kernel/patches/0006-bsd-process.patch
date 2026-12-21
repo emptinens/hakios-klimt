@@ -1,7 +1,7 @@
 diff --git a/bsd/dev/arm/kern_machdep.c b/bsd/dev/arm/kern_machdep.c
 --- a/bsd/dev/arm/kern_machdep.c
 +++ b/bsd/dev/arm/kern_machdep.c
-@@ -91,6 +91,16 @@ ml_grade_binary(cpu_type_t exectype, cpu_subtype_t execsubtype, cpu_subtype_t ex
+@@ -91,6 +91,22 @@ ml_grade_binary(cpu_type_t exectype, cpu_subtype_t execsubtype, cpu_subtype_t ex
  				return 10;
  			case CPU_SUBTYPE_ARM64_ALL:
  				return 9;
@@ -13,6 +13,12 @@ diff --git a/bsd/dev/arm/kern_machdep.c b/bsd/dev/arm/kern_machdep.c
 +			 * dyld pagers write authenticated pointers unsigned). After any arm64 slice.
 +			 */
 +			case CPU_SUBTYPE_ARM64E:
++				return 8;
++			/*
++			 * hakios: subtype 12 (0x8000000c), which iOS 27's own programs and dyld have: arm64e code
++			 * too, for a newer core. What it uses that this one lacks, a64emu.c does.
++			 */
++			case 12:
 +				return 8;
 +#endif
  			}

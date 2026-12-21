@@ -354,7 +354,35 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  static bool alloc_asid(pmap_t pmap);
  static void free_asid(pmap_t pmap);
  static void flush_mmu_tlb_region_asid_async(vm_offset_t va, size_t length, pmap_t pmap, bool last_level_only, bool strong);
-@@ -4952,8 +4959,8 @@ pmap_page_protect_options_with_flush_range(
+@@ -2681,13 +2688,23 @@ pmap_virtual_region(
+ 		low_global_vr_size = 0x800000;
+ 	}
+ 
+-	if (((gVirtBase & low_global_vr_mask) != LOW_GLOBAL_BASE_ADDRESS) && (region_select == 2)) {
++	/*
++	 * hakios: a kernel whose first L2 block is at LOW_GLOBAL_BASE_ADDRESS or below it (region 0 begins there): what is
++	 * under it is one region, up to the kernel, and there is none of the low globals, which would lie inside region 0
++	 */
++	const vm_map_offset_t kernel_start = gVirtBase & low_global_vr_mask;
++
++	if (kernel_start <= LOW_GLOBAL_BASE_ADDRESS) {
++		if (region_select == 2 && kernel_start > VM_MIN_KERNEL_ADDRESS) {
++			*startp = VM_MIN_KERNEL_ADDRESS;
++			*size = kernel_start - VM_MIN_KERNEL_ADDRESS;
++			ret = TRUE;
++		}
++	} else if (region_select == 2) {
+ 		*startp = LOW_GLOBAL_BASE_ADDRESS;
+ 		*size = low_global_vr_size;
+ 		ret = TRUE;
+-	}
+-
+-	if (region_select == 3) {
++	} else if (region_select == 3) {
+ 		/* In this config, we allow the bootstrap mappings to occupy the same
+ 		 * page table pages as the heap.
+ 		 */
+@@ -4952,8 +4969,8 @@ pmap_page_protect_options_with_flush_range(
  			}
  #endif
  			if (remove && (options & PMAP_OPTIONS_COMPRESSOR)) {
@@ -365,7 +393,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  			}
  			goto protect_skip_pve_pass1;
  		}
-@@ -6028,7 +6035,11 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
+@@ -6028,7 +6045,11 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
  		pte |= ARM_PTE_NX | ARM_PTE_PNX;
  		break;
  	case VM_WIMG_WCOMB:
@@ -378,7 +406,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
  		} else {
  #if HAS_FEAT_XS
-@@ -7235,7 +7246,8 @@ void
+@@ -7235,7 +7256,8 @@ void
  pmap_sync_page_attributes_phys(
  	ppnum_t pp)
  {
@@ -388,7 +416,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  }
  
  #if CONFIG_COREDUMP
-@@ -12243,7 +12255,8 @@ pmap_cs_lockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
+@@ -12243,7 +12265,8 @@ pmap_cs_lockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
  #if XNU_MONITOR
  	pmap_ppl_lockdown_pages(kva, size, PVH_FLAG_LOCKDOWN_CS, ppl_writable);
  #else
@@ -398,7 +426,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  #endif
  }
  
-@@ -12253,7 +12266,8 @@ pmap_cs_unlockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
+@@ -12253,7 +12276,8 @@ pmap_cs_unlockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
  #if XNU_MONITOR
  	pmap_ppl_unlockdown_pages(kva, size, PVH_FLAG_LOCKDOWN_CS, ppl_writable);
  #else
@@ -443,6 +471,18 @@ diff --git a/osfmk/arm/rtclock.c b/osfmk/arm/rtclock.c
  }
  
  void
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -369,7 +369,7 @@ typedef struct {
+ #if HAS_MTE
+ #define PTOV_TABLE_SIZE 9
+ #else /* HAS_MTE */
+-#define PTOV_TABLE_SIZE 8
++#define PTOV_TABLE_SIZE 12      /* hakios: 8 as Apple has it; room for more pieces of memory */
+ #endif /* HAS_MTE */
+ 
+ SECURITY_READ_ONLY_LATE(static ptov_table_entry)        ptov_table[PTOV_TABLE_SIZE];
 diff --git a/osfmk/arm64/corecrypto/arm64_isa_compatibility.h b/osfmk/arm64/corecrypto/arm64_isa_compatibility.h
 --- a/osfmk/arm64/corecrypto/arm64_isa_compatibility.h
 +++ b/osfmk/arm64/corecrypto/arm64_isa_compatibility.h
@@ -912,7 +952,60 @@ diff --git a/osfmk/arm64/kpc.c b/osfmk/arm64/kpc.c
 diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
 --- a/osfmk/arm64/locore.s
 +++ b/osfmk/arm64/locore.s
-@@ -1061,15 +1061,48 @@ check_ktrr_sctlr_trap:
+@@ -39,6 +39,7 @@
+ #include "assym.s"
+ #include <arm64/exception_asm.h>
+ #include "dwarf_unwind.h"
++#include <arm64/a64emu_fast.h>
+ 
+ #if __ARM_KERNEL_PROTECT__
+ #include <arm/pmap.h>
+@@ -980,6 +981,44 @@ el1_sp1_serror_vector_long:
+ .endmacro
+ 
+ el0_synchronous_vector_64_long:
++#if !__ARM_KERNEL_PROTECT__
++	/*
++	 * hakios: an undefined instruction that hakios_a64emu() has emulated before is done here (a64emu_fast.h), on
++	 * this CPU's exception stack and with interrupts masked. One the table does not have, one that is being
++	 * single-stepped, and every other exception go on below with the registers as they came.
++	 */
++	sub		sp, sp, #A64EMU_FAST_FRAME
++	stp		x0, x1, [sp]
++	mrs		x0, ESR_EL1
++	ubfx	x0, x0, #ESR_EC_SHIFT, #6
++	cbnz	x0, Lel0_sync_not_fast					// (ESR_EC_UNCATEGORIZED is 0)
++	stp		x2, x3, [sp, #16]
++	mrs		x1, SPSR_EL1
++	tbnz	x1, #PSR64_SS_SHIFT, Lel0_sync_fast_miss
++	mrs		x0, ELR_EL1
++	adrp	x2, EXT(a64emu_fast_table)@page
++	add		x2, x2, EXT(a64emu_fast_table)@pageoff
++	A64EMU_FAST_BODY x2, Lel0_sync_fast_miss
++	msr		ELR_EL1, x3
++	mrs		x0, TPIDR_EL1
++	ldr		x0, [x0, ACT_CPUDATAP]
++	ldrh	w0, [x0, CPU_NUMBER_GS]
++	and		x0, x0, #(A64EMU_FAST_CPUS - 1)
++	adrp	x1, EXT(a64emu_fast_count)@page
++	add		x1, x1, EXT(a64emu_fast_count)@pageoff
++	add		x1, x1, x0, lsl #6
++	ldr		x0, [x1]
++	add		x0, x0, #1
++	str		x0, [x1]
++	A64EMU_FAST_LOAD
++	add		sp, sp, #A64EMU_FAST_FRAME
++	ERET_NO_STRAIGHT_LINE_SPECULATION
++Lel0_sync_fast_miss:
++	ldp		x2, x3, [sp, #16]
++Lel0_sync_not_fast:
++	ldp		x0, x1, [sp]
++	add		sp, sp, #A64EMU_FAST_FRAME
++#endif /* !__ARM_KERNEL_PROTECT__ */
+ 	EL0_64_VECTOR	sync
+ 	EL0_64_VECTOR_SWITCH_TO_KERN_STACK
+ 	adrp	x1, EXT(fleh_synchronous)@page			// Load address for fleh
+@@ -1061,15 +1100,48 @@ check_ktrr_sctlr_trap:
  	.text
  	.align 2
  fleh_dispatch64:
@@ -962,7 +1055,7 @@ diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
  	cmp		x23, #(PSR64_MODE_EL0)
  	bne		1f
  
-@@ -1949,6 +1982,21 @@ Lskip_el0_eret_mapping:
+@@ -1949,6 +2021,21 @@ Lskip_el0_eret_mapping:
  #endif /* !__ARM_KERNEL_PROTECT__ */
  
  Lexception_return_restore_registers:
@@ -1366,10 +1459,24 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
  void
  sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused bool did_initiate_panic_lockdown)
  {
-@@ -804,6 +807,23 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+@@ -804,6 +807,37 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
  #endif
  	bool is_user = PSR64_IS_USER(get_saved_state_cpsr(state));
  
++	/*
++	 * hakios: an instruction this core lacks, from user space (iOS 27's code has them in its busiest loops), before
++	 * the bookkeeping below. What the vector did not do by itself comes here (a64emu_fast.h). Interrupts on first, as
++	 * the user had them: the instruction is read from user memory.
++	 */
++	if (is_user && (esr & ~(uint64_t)ESR_IL) == 0) {
++		if (!(get_saved_state_cpsr(state) & DAIF_FIQF)) {
++			ml_set_interrupts_enabled(TRUE);
++		}
++		if (hakios_a64emu(context)) {
++			return;
++		}
++	}
++
 +	if (is_user && class != ESR_EC_SVC_64) {
 +		/* hakios: the first user-mode faults, on one line each, before they become signals */
 +		static uint32_t hk_user_faults;
@@ -1390,7 +1497,7 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
  #if CONFIG_SPTM
  	// Lockdown should only be initiated for kernel exceptions
  	assert(!(is_user && did_initiate_panic_lockdown));
-@@ -1010,6 +1030,10 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+@@ -1010,6 +1044,10 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
  			break;
  		}
  #endif /* CONFIG_XNUPOST */
@@ -1401,7 +1508,7 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
  		handle_uncategorized(&context->ss);
  		break;
  
-@@ -2989,7 +3013,10 @@ handle_simd_trap(arm_saved_state_t *state, uint64_t esr)
+@@ -2989,7 +3027,10 @@ handle_simd_trap(arm_saved_state_t *state, uint64_t esr)
  	uint32_t                   instr     = 0;
  
  	if (PSR64_IS_KERNEL(get_saved_state_cpsr(state))) {
@@ -1413,7 +1520,7 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
  	}
  
  	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
-@@ -3236,12 +3263,28 @@ sleh_interrupt_handler_epilogue(void)
+@@ -3236,12 +3277,28 @@ sleh_interrupt_handler_epilogue(void)
  	recount_leave_interrupt();
  }
  
@@ -1868,7 +1975,143 @@ diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
 diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
 --- a/osfmk/console/video_console.c
 +++ b/osfmk/console/video_console.c
-@@ -2793,6 +2793,8 @@ vc_initialize(__unused struct vc_info * vinfo_p)
+@@ -2748,6 +2748,135 @@ static vm_offset_t  lastVideoVirt    = 0;
+ static vm_size_t    lastVideoMapSize = 0;
+ static boolean_t    lastVideoMapKmap = FALSE;
+ 
++/*
++ * hakios: the text console drawn by a thread of its own.
++ *
++ * A line at the bottom of a full screen scrolls it: every character that differs from the one below it was painted
++ * again, some 14 MB of write-combined memory for each line on a 1280x2772 screen, while whoever printed the line
++ * waited. A boot prints thousands. Here a character only goes into gc_buffer_*, and the thread paints what differs from
++ * what the screen shows, 30 times a second: however many lines went by, the screen is painted once for them.
++ * In a panic or the debugger nothing is put off (no thread runs): the first character paints all that is missing.
++ */
++#define VC_TEXT_MS              33
++#define VC_TEXT_IDLE_MS         250
++#define VC_TEXT_VALID           0x80000000U     /* a cell of vc_text_shown: the character, its attributes and its colours */
++
++extern unsigned int kernel_debugger_entry_count;
++static uint32_t *vc_text_shown;
++static uint32_t vc_text_cells;
++static bool vc_text_deferred;
++static uint32_t vc_text_dirty;
++uint32_t hakios_vc_text_drawn;                  /* goes up each time the thread has painted (klimt_panel.c shows it then) */
++
++/* Row yy as it is in gc_buffer_*; the lock is held (or nobody else runs) */
++static bool
++vc_text_row(uint32_t yy)
++{
++	unsigned char save = gc_color_code;
++	uint32_t index = yy * gc_buffer_columns;
++	bool drew = false;
++
++	for (uint32_t xx = 0; xx < gc_buffer_columns; xx++, index++) {
++		uint32_t want = VC_TEXT_VALID | ((uint32_t)gc_buffer_colorcodes[index] << 16) |
++		    ((uint32_t)gc_buffer_attributes[index] << 8) | gc_buffer_characters[index];
++
++		if (vc_text_shown[index] == want) {
++			continue;
++		}
++		if (gc_color_code != gc_buffer_colorcodes[index]) {
++			gc_update_color(COLOR_CODE_GET(gc_buffer_colorcodes[index], TRUE), TRUE);
++			gc_update_color(COLOR_CODE_GET(gc_buffer_colorcodes[index], FALSE), FALSE);
++		}
++		vc_paint_char(xx, yy, gc_buffer_characters[index], gc_buffer_attributes[index], 0, 0);
++		vc_text_shown[index] = want;
++		drew = true;
++	}
++	if (gc_color_code != save) {
++		gc_update_color(COLOR_CODE_GET(save, TRUE), TRUE);
++		gc_update_color(COLOR_CODE_GET(save, FALSE), FALSE);
++	}
++	return drew;
++}
++
++static void
++vc_text_paint_char(unsigned int xx, unsigned int yy, unsigned char ch, int attrs, unsigned char ch_previous,
++    int attrs_previous)
++{
++	if (vc_text_deferred && gc_buffer_size != 0 && gc_buffer_size <= vc_text_cells) {
++		if (__probable(kernel_debugger_entry_count == 0)) {
++			os_atomic_store(&vc_text_dirty, 1, relaxed);
++			return;
++		}
++		vc_text_deferred = false;
++		for (uint32_t row = 0; row < gc_buffer_rows; row++) {
++			(void)vc_text_row(row);
++		}
++	}
++	vc_paint_char(xx, yy, ch, attrs, ch_previous, attrs_previous);
++}
++
++static void
++vc_text_clear_screen(unsigned int xx, unsigned int yy, unsigned int scrreg_top, unsigned int scrreg_bottom, int which)
++{
++	vc_clear_screen(xx, yy, scrreg_top, scrreg_bottom, which);
++	if (vc_text_shown != NULL) {
++		bzero(vc_text_shown, vc_text_cells * sizeof(*vc_text_shown));
++		os_atomic_store(&vc_text_dirty, 1, relaxed);
++	}
++}
++
++static void
++vc_text_thread(__unused void *parameter, __unused wait_result_t result)
++{
++	for (;;) {
++		bool drew = false;
++
++		delay_for_interval(gc_enabled ? VC_TEXT_MS : VC_TEXT_IDLE_MS, NSEC_PER_MSEC);
++		if (!gc_enabled || os_atomic_xchg(&vc_text_dirty, 0, relaxed) == 0) {
++			continue;
++		}
++		/* the lock for one row at a time: printing goes on in between, and sets vc_text_dirty again */
++		for (uint32_t row = 0;; row++) {
++			VCPUTC_LOCK_LOCK();
++			if (!gc_enabled || !vc_text_deferred || gc_buffer_size > vc_text_cells || row >= gc_buffer_rows) {
++				VCPUTC_LOCK_UNLOCK();
++				break;
++			}
++			drew |= vc_text_row(row);
++#if SCHED_HYGIENE_DEBUG
++			abandon_preemption_disable_measurement();
++#endif /* SCHED_HYGIENE_DEBUG */
++			VCPUTC_LOCK_UNLOCK();
++		}
++		if (drew) {
++			os_atomic_inc(&hakios_vc_text_drawn, release);
++		}
++	}
++}
++
++/* From vcattach(): the screen's text buffers are allocated and threads can be made */
++static void
++vc_text_start(void)
++{
++	thread_t thread;
++	uint32_t cells = gc_buffer_size;
++
++	if (vc_text_shown != NULL || cells == 0 || vinfo.v_depth != 32) {
++		return;
++	}
++	vc_text_shown = kalloc_data(cells * sizeof(*vc_text_shown), Z_WAITOK | Z_ZERO);
++	if (vc_text_shown == NULL) {
++		return;
++	}
++	vc_text_cells = cells;
++	if (kernel_thread_start(vc_text_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++		VCPUTC_LOCK_LOCK();
++		vc_text_deferred = true;
++		VCPUTC_LOCK_UNLOCK();
++	}
++}
++
+ static void
+ gc_pause( boolean_t pause, boolean_t graphics_now )
+ {
+@@ -2793,6 +2922,8 @@ vc_initialize(__unused struct vc_info * vinfo_p)
  	}
  }
  
@@ -1877,7 +2120,7 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
  void
  initialize_screen(PE_Video * boot_vinfo, unsigned int op)
  {
-@@ -2801,6 +2803,7 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+@@ -2801,6 +2932,7 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
  	boolean_t graphics_now;
  	uint32_t delay;
  
@@ -1885,7 +2128,7 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
  	if (boot_vinfo) {
  		struct vc_info new_vinfo = vinfo;
  		boolean_t makeMapping = FALSE;
-@@ -2847,6 +2850,7 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+@@ -2847,6 +2979,7 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
  #ifndef __LP64__
  			new_vinfo.v_physaddr |= (((uint64_t) boot_vinfo->v_baseAddrHigh) << 32);
  #endif
@@ -1893,7 +2136,7 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
  			kprintf("initialize_screen: b=%08llX, w=%08X, h=%08X, r=%08X, d=%08X\n",                  /* (BRINGUP) */
  			    new_vinfo.v_physaddr, new_vinfo.v_width, new_vinfo.v_height, new_vinfo.v_rowbytes, new_vinfo.v_type);       /* (BRINGUP) */
  		}
-@@ -2860,8 +2864,12 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+@@ -2860,8 +2993,12 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
  			gc_acquired = TRUE;
  		} else {
  			if (makeMapping) {
@@ -1907,7 +2150,7 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
  				 * Framebuffers would normally use VM_WIMG_RT, which
  				 * io_map doesn't support.  However this buffer is set up
  				 * by the bootloader and doesn't require D$ cleaning, so
-@@ -2877,7 +2885,9 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+@@ -2877,7 +3014,9 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
  				} else {
  					newMapSize = (unsigned int) round_page(new_vinfo.v_height * new_vinfo.v_rowbytes);                      /* Remember size */
  				}
@@ -1917,7 +2160,17 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
  			}
  			new_vinfo.v_baseaddr = newVideoVirt + boot_vinfo->v_offset;                     /* Set the new framebuffer address */
  		}
-@@ -2927,6 +2937,7 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+@@ -2919,14 +3058,15 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+ 
+ 			gc_ops.initialize   = vc_initialize;
+ 			gc_ops.enable       = vc_enable;
+-			gc_ops.paint_char   = vc_paint_char;
++			gc_ops.paint_char   = vc_text_paint_char;
+ 			gc_ops.scroll_down  = vc_scroll_down;
+ 			gc_ops.scroll_up    = vc_scroll_up;
+-			gc_ops.clear_screen = vc_clear_screen;
++			gc_ops.clear_screen = vc_text_clear_screen;
+ 			gc_ops.hide_cursor  = vc_reverse_cursor;
  			gc_ops.show_cursor  = vc_reverse_cursor;
  			gc_ops.update_color = vc_update_color;
  			gc_initialize(&vinfo);
@@ -1925,6 +2178,14 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
  		}
  	}
  
+@@ -3087,6 +3227,7 @@ vcattach(void)
+ 		}
+ 
+ 		initialize_screen(NULL, kPEAcquireScreen);
++		vc_text_start();
+ 
+ 		for (index = 0; index < msgbufp->msg_bufx; index++) {
+ 			if (msgbufp->msg_bufc[index] == '\0') {
 diff --git a/osfmk/prng/prng_random.c b/osfmk/prng/prng_random.c
 --- a/osfmk/prng/prng_random.c
 +++ b/osfmk/prng/prng_random.c

@@ -667,24 +667,3 @@ diff --git a/osfmk/kern/work_interval.h b/osfmk/kern/work_interval.h
  extern kern_return_t
  kern_work_interval_set_workload_id(mach_port_name_t port_name,
      struct kern_work_interval_workload_id_args *workload_id_args);
-diff --git a/osfmk/mach/task.defs b/osfmk/mach/task.defs
---- a/osfmk/mach/task.defs
-+++ b/osfmk/mach/task.defs
-@@ -132,7 +132,7 @@ task_threads(
-  *	Stash a handful of ports for the target task; child
-  *	tasks inherit this stash at task_create time.
-  */
--#if LIBSYSCALL_INTERFACE
-+#if 1
- routine	mach_ports_register(
- 		target_task	: task_t;
- 		init_port_set	: mach_port_array_t =
-@@ -148,7 +148,7 @@ routine	_kernelrpc_mach_ports_register3(
- /*
-  *	Retrieve the stashed ports for the target task.
-  */
--#if LIBSYSCALL_INTERFACE
-+#if 1
- routine	mach_ports_lookup(
- 		target_task	: task_t;
- 	out	init_port_set	: mach_port_array_t =
