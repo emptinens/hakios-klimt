@@ -475,12 +475,6 @@ gpu_draws(void)
 	const char *argument;
 	io_service_t gpu;
 
-	/* (the Mali's kernel service: backboardd draws with Metal on it, components/metal) */
-	gpu = IOServiceGetMatchingService(0, IOServiceMatching("HakiosMali"));
-	if (gpu != 0) {
-		IOObjectRelease(gpu);
-		return true;
-	}
 	if (access(HAKIOS_GL, R_OK) != 0) {
 		return false;
 	}
@@ -525,27 +519,20 @@ plain_vibrancy(void)
 #if defined(HAKIOS_IOS27)
 /*
  * SpringBoard has the island (SBSIsSystemApertureAvailable: /product's island-notch-location, which the identity of an
- * iPhone with one brings), but an empty one is not seen here. It is left out of snapshots and of cloned displays while
- * nothing is in it (SBSystemApertureCaptureVisibilityShimViewController), an iPhone's own screen being black there anyway;
- * two settings, meant for testing, keep it: -[SBSystemApertureSettings suppressHidingOnClonedDisplayWhileEmpty] and
- * suppressHidingInSnapshotsWhileEmpty, both plain BOOL getters (read in 24A437's cache).
- * Under it goes a black pill of the island's own size, so that the camera's hole is in it whatever the island does: a view
- * at the bottom of the island's window, which takes no touches. Boot-arg island=0 leaves all of this out.
+ * iPhone with one brings), but an empty one is not seen here: SBSystemApertureCaptureVisibilityShimViewController leaves it
+ * out of what it takes for a cloned display, an iPhone's own screen being black there anyway. So a black pill of the island's
+ * own size is always there, around the camera's hole: a layer, not a view, at the bottom of the island's window, with
+ * hit testing off. It is looked at every second and put back when it is gone (SpringBoard can make the window anew).
+ * NOT by -[SBSystemApertureSettings suppressHidingOnClonedDisplayWhileEmpty]: that shows the shim's portal view, which is as
+ * large as the screen and takes hit testing (viewDidLoad: setAllowsHitTesting: YES), and no touch reached anything else
+ * (boot_perf4). Boot-arg island=0 leaves all of this out.
  */
-#define ISLAND_CLONED_IMP       0x222abbe24UL
-#define ISLAND_SNAPSHOT_IMP     0x222abbcb4UL
 #define ISLAND_WIDTH            (376.0 / 3)     /* -[SBUISystemApertureLayoutMetrics sensorRegionSize] */
 #define ISLAND_HEIGHT           (110.0 / 3)
 #define ISLAND_TOP              14.0
-#define ISLAND_TRIES            20
+#define ISLAND_SAID             12U
 
 struct island_rect { double x, y, w, h; };
-
-static BOOL
-island_kept(__unused id self, __unused SEL selector)
-{
-	return YES;
-}
 
 /* The island's window, of the windows of every scene (those of a scene that is not the application's key one included) */
 static id
@@ -572,34 +559,46 @@ island_window(void)
 }
 
 static void
-island_pill(unsigned tries)
+island_pill(void)
 {
-	id window = island_window(), pill, layer, black;
-	struct island_rect bounds, frame;
+	static id pill;
+	static unsigned said;
+	id window = island_window(), layer;
+	struct island_rect bounds;
 
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		island_pill();
+	});
 	if (window == NULL) {
-		if (tries < ISLAND_TRIES) {
-			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-				island_pill(tries + 1);
-			});
-			return;
+		if (said < ISLAND_SAID) {
+			said++;
+			say("hakios: SpringBoard: no Dynamic Island window yet\n");
 		}
-		say("hakios: SpringBoard: no Dynamic Island window after %u s\n", tries);
+		return;
+	}
+	layer = ((id (*)(id, SEL))objc_msgSend)(window, sel_registerName("layer"));
+	if (pill == NULL) {
+		id black = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("UIColor"), sel_registerName("blackColor"));
+
+		pill = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("CALayer"), sel_registerName("new"));
+		((void (*)(id, SEL, void *))objc_msgSend)(pill, sel_registerName("setBackgroundColor:"),
+		    ((void *(*)(id, SEL))objc_msgSend)(black, sel_registerName("CGColor")));
+		((void (*)(id, SEL, double))objc_msgSend)(pill, sel_registerName("setCornerRadius:"), ISLAND_HEIGHT / 2);
+		((void (*)(id, SEL, BOOL))objc_msgSend)(pill, sel_registerName("setAllowsHitTesting:"), NO);
+	}
+	if (layer == NULL || ((id (*)(id, SEL))objc_msgSend)(pill, sel_registerName("superlayer")) == layer) {
 		return;
 	}
 	bounds = ((struct island_rect (*)(id, SEL))objc_msgSend)(window, sel_registerName("bounds"));
-	frame = (struct island_rect){ (bounds.w - ISLAND_WIDTH) / 2, ISLAND_TOP, ISLAND_WIDTH, ISLAND_HEIGHT };
-	pill = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("UIView"), sel_registerName("alloc"));
-	pill = ((id (*)(id, SEL, struct island_rect))objc_msgSend)(pill, sel_registerName("initWithFrame:"), frame);
-	black = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("UIColor"), sel_registerName("blackColor"));
-	((void (*)(id, SEL, id))objc_msgSend)(pill, sel_registerName("setBackgroundColor:"), black);
-	((void (*)(id, SEL, BOOL))objc_msgSend)(pill, sel_registerName("setUserInteractionEnabled:"), NO);
-	layer = ((id (*)(id, SEL))objc_msgSend)(pill, sel_registerName("layer"));
-	((void (*)(id, SEL, double))objc_msgSend)(layer, sel_registerName("setCornerRadius:"), ISLAND_HEIGHT / 2);
-	((void (*)(id, SEL, id, long))objc_msgSend)(window, sel_registerName("insertSubview:atIndex:"), pill, 0);
-	say("hakios: SpringBoard: Dynamic Island window %.0fx%.0f pt, hidden %d, alpha %.2f; pill at %.1f,%.1f after %u s\n",
-	    bounds.w, bounds.h, ((BOOL (*)(id, SEL))objc_msgSend)(window, sel_registerName("isHidden")),
-	    ((double (*)(id, SEL))objc_msgSend)(window, sel_registerName("alpha")), frame.x, frame.y, tries);
+	((void (*)(id, SEL, struct island_rect))objc_msgSend)(pill, sel_registerName("setFrame:"),
+	    (struct island_rect){ (bounds.w - ISLAND_WIDTH) / 2, ISLAND_TOP, ISLAND_WIDTH, ISLAND_HEIGHT });
+	((void (*)(id, SEL, id, unsigned))objc_msgSend)(layer, sel_registerName("insertSublayer:atIndex:"), pill, 0);
+	if (said < ISLAND_SAID) {
+		said++;
+		say("hakios: SpringBoard: Dynamic Island pill put in, window %.0fx%.0f pt, hidden %d, alpha %.2f\n", bounds.w, bounds.h,
+		    ((BOOL (*)(id, SEL))objc_msgSend)(window, sel_registerName("isHidden")),
+		    ((double (*)(id, SEL))objc_msgSend)(window, sel_registerName("alpha")));
+	}
 }
 
 static void
@@ -608,19 +607,13 @@ island(void)
 	char arguments[1024] = "";
 	size_t size = sizeof(arguments) - 1;
 	bool (*available)(void) = (bool (*)(void))dlsym(RTLD_DEFAULT, "SBSIsSystemApertureAvailable");
-	bool cloned, snapshot;
 
 	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 && strstr(arguments, "island=0") != NULL) {
 		return;
 	}
-	cloned = replace_method("SBSystemApertureSettings", "suppressHidingOnClonedDisplayWhileEmpty", ISLAND_CLONED_IMP,
-	    (IMP)island_kept, NULL);
-	snapshot = replace_method("SBSystemApertureSettings", "suppressHidingInSnapshotsWhileEmpty", ISLAND_SNAPSHOT_IMP,
-	    (IMP)island_kept, NULL);
-	say("hakios: SpringBoard: Dynamic Island %s, kept while empty: %s\n", available == NULL ? "unknown" :
-	    available() ? "available" : "NOT available", cloned && snapshot ? "yes" : "no");
+	say("hakios: SpringBoard: Dynamic Island %s\n", available == NULL ? "unknown" : available() ? "available" : "NOT available");
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-		island_pill(0);
+		island_pill();
 	});
 }
 #endif
