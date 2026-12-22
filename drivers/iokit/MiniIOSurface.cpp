@@ -212,7 +212,10 @@ surfaceMemoryClear(thread_call_param_t unused0 __unused, thread_call_param_t unu
 	MiniIOSurfaceClearKept();
 }
 
-/* The bytes of a picture of the whole panel (MiniIOSurfaceWhole(), from the framebuffer with fb_direct), or 0 */
+/*
+ * The bytes of a picture of the whole panel; CoreAnimation's own for the display have some rows more (14483456 bytes for
+ * 14192640), and pictures of just the panel's bytes are others', never shown by themselves: more than a page over, and
+ * less than 1 MB, is taken (MiniIOSurfaceWhole(), from the framebuffer with fb_direct), or 0 */
 #define SURFACE_WHOLE_MOST      8
 static vm_size_t        gSurfaceWhole;
 
@@ -267,7 +270,8 @@ surfaceMemory(vm_size_t bytes)
 	 * A picture of the whole panel in one physical piece, for the display to read by itself (fb_direct). At most
 	 * SURFACE_WHOLE_MOST a boot, and none after two failures: finding 14 MB in one piece takes long on a full phone.
 	 */
-	if (memory == NULL && gSurfaceWhole != 0 && bytes >= gSurfaceWhole && bytes <= gSurfaceWhole + 4 * PAGE_SIZE) {
+	if (memory == NULL && gSurfaceWhole != 0 && bytes >= gSurfaceWhole + PAGE_SIZE &&
+	    bytes <= gSurfaceWhole + (1u << 20)) {
 		static SInt32 made, failed;
 
 		if (made < SURFACE_WHOLE_MOST && failed < 2) {

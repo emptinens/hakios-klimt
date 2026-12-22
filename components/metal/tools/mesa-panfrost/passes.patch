@@ -434,3 +434,104 @@
     fb->zs.discard.z = !reserve && !(batch->resolve & PIPE_CLEAR_DEPTH);
     fb->zs.discard.s = !reserve && !(batch->resolve & PIPE_CLEAR_STENCIL);
  
+--- a/src/gallium/drivers/panfrost/pan_bo.c
++++ b/src/gallium/drivers/panfrost/pan_bo.c
+@@ -58,6 +58,30 @@
+    };
+ }
+ 
++/*
++ * hakios: what this process has of the GPU's memory, and how much of that lies unused in the cache. The cache had no
++ * bound but time (2 to 3 s, and that looked at only when another buffer comes back): a compositor that gives back
++ * several whole-screen textures a frame was killed with 3 GB. Over BO_CACHE_SOFT the oldest buffers the GPU is done with go,
++ * over BO_CACHE_HARD the oldest whatever they are (the kernel takes them out of the GPU's map when it is done).
++ */
++#define BO_CACHE_SOFT (192ull << 20)
++#define BO_CACHE_HARD (512ull << 20)
++#define BO_SAY_STEP   (256ull << 20)
++static uint64_t bo_total, bo_cached, bo_said; /* bytes; bo_cached with the cache's lock held */
++
++static void
++bo_total_add(uint64_t size)
++{
++   uint64_t now = __atomic_add_fetch(&bo_total, size, __ATOMIC_RELAXED);
++   uint64_t said = __atomic_load_n(&bo_said, __ATOMIC_RELAXED);
++
++   /* (each new most, in steps) */
++   if (now >= said + BO_SAY_STEP &&
++       __atomic_compare_exchange_n(&bo_said, &said, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
++      fprintf(stderr, "gpu-memory: %llu MB, the most so far; %llu MB of it unused in the cache\n",
++              (unsigned long long)(now >> 20), (unsigned long long)(__atomic_load_n(&bo_cached, __ATOMIC_RELAXED) >> 20));
++}
++
+ UNUSED static bool
+ bo_slot_is_free(struct panfrost_bo *bo)
+ {
+@@ -111,6 +135,7 @@
+    bo->flags = flags;
+    bo->dev = dev;
+    simple_mtx_init(&bo->lock, mtx_plain);
++   bo_total_add(panfrost_bo_size(bo));
+    return bo;
+ 
+ err_bind:
+@@ -129,6 +154,8 @@
+    struct pan_kmod_vm *vm = bo->dev->kmod.vm;
+    uint64_t gpu_va = bo->ptr.gpu;
+ 
++   __atomic_sub_fetch(&bo_total, panfrost_bo_size(bo), __ATOMIC_RELAXED);
++
+    /* reset_bo_slot() will undo the poisoning done in simple_mtx_destroy(), but
+     * we need it for the valgrind annotation.
+     */
+@@ -203,6 +230,7 @@
+       /* This one works, splice it out of the cache */
+       list_del(&entry->bucket_link);
+       list_del(&entry->lru_link);
++      bo_cached -= panfrost_bo_size(entry);
+ 
+       if (!pan_kmod_bo_make_unevictable(entry->kmod_bo)) {
+          panfrost_bo_free(entry);
+@@ -225,6 +253,9 @@
+    clock_gettime(CLOCK_MONOTONIC, &time);
+    list_for_each_entry_safe(struct panfrost_bo, entry, &dev->bo_cache.lru,
+                             lru_link) {
++      /* (never the newest: panfrost_bo_cache_put() is not done with it) */
++      if (entry->lru_link.next == &dev->bo_cache.lru)
++         break;
+       /* We want all entries that have been used more than 1 sec
+        * ago to be dropped, others can be kept.
+        * Note the <= 2 check and not <= 1. It's here to account for
+@@ -233,11 +264,15 @@
+        * seconds old, but we don't really care, as long as unused BOs
+        * are dropped at some point.
+        */
+-      if (time.tv_sec - entry->last_used <= 2)
++      if (time.tv_sec - entry->last_used <= 2 && bo_cached <= BO_CACHE_SOFT)
++         break;
++      if (time.tv_sec - entry->last_used <= 2 && bo_cached <= BO_CACHE_HARD &&
++          !panfrost_bo_wait(entry, 0, true))
+          break;
+ 
+       list_del(&entry->bucket_link);
+       list_del(&entry->lru_link);
++      bo_cached -= panfrost_bo_size(entry);
+       panfrost_bo_free(entry);
+    }
+ }
+@@ -266,6 +301,7 @@
+ 
+    /* Add us to the LRU list and update the last_used field. */
+    list_addtail(&bo->lru_link, &dev->bo_cache.lru);
++   bo_cached += panfrost_bo_size(bo);
+    clock_gettime(CLOCK_MONOTONIC, &time);
+    bo->last_used = time.tv_sec;
+ 
+@@ -298,6 +334,7 @@
+       list_for_each_entry_safe(struct panfrost_bo, entry, bucket, bucket_link) {
+          list_del(&entry->bucket_link);
+          list_del(&entry->lru_link);
++         bo_cached -= panfrost_bo_size(entry);
+          panfrost_bo_free(entry);
+       }
+    }
