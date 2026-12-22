@@ -76,6 +76,7 @@ extern void sched_set_kernel_thread_priority(thread_t thread, int new_priority);
 #define THP_COLS                THP_T_COLS
 #define THP_NODES               ((uint32_t)THP_T_NODES)
 #define THP_HOT_FRAMES          5U
+#define THP_HAND_FRAMES         1200U           /* ... if it looks like a hand on the panel: some 20 s */
 #define THP_BASE_DISCARD        2U
 #define THP_BASE_FRAMES         9U	/* a node's middle reading of these: one bad frame has no say */
 #define THP_BASE_ATTEMPTS       40U
@@ -1008,7 +1009,8 @@ thp_poll_once(void)
 			hakios_say("goodix-mtk: thp not a frame: %u nodes above, %u below, min %d max %d avg %d, first %d %d %d %d\n",
 			    thp.above, thp.below, lo, hi, sum / (int32_t)THP_NODES, cur[0], cur[1], cur[THP_COLS], cur[THP_COLS + 1]);
 		}
-		if (thp.spoilt >= THP_HOT_FRAMES && now - thp_base_at_us >= THP_REBASE_US) {
+		/* (a hand is given longer: a baseline of it leaves the place dead or pressed once it is gone) */
+		if (thp.spoilt >= (thp.hand ? THP_HAND_FRAMES : THP_HOT_FRAMES) && now - thp_base_at_us >= THP_REBASE_US) {
 			thp_take_baseline("rebase");
 		}
 		return;

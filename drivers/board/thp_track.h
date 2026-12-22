@@ -8,7 +8,11 @@
  *     is let go of after three frames without it.
  *   - a finger lowers the nodes under it (400 to 900 of 10000), never raises them; the display's noise goes both ways, up to
  *     370, over many nodes at once. So only what is below the baseline can be a finger, it is held against the nodes around
- *     it, and the highest node above the baseline says how loud the noise is: a press has to be louder.
+ *     it, and how far those are above their own middle says how loud the noise is there: a press has to be louder. (Not the
+ *     loudest of the whole panel: noise in some rows then swallowed three light taps of four in all the others.)
+ *   - for one frame two places of one loud row can look pressed. Two new presses at once, or one in a loud frame, are
+ *     believed when the next frame has them too.
+ *   - a hand laid down lowers a part of the panel, by no more than a finger does. No baseline is taken of it.
  *   - two thumbs overlap in time when one types: each has its own contact. With one contact for the panel the second tap was
  *     a jump of the first, and no key was pressed.
  *   - now and then a frame is not one of the panel at all: the chip's other scan mode (half the nodes thousands lower, for
@@ -38,6 +42,10 @@
 #define THP_LIFT_AT_ONCE 60             /* a tap whose place is as empty as this has lifted; others in two frames */
 #define THP_SPOILT      (THP_T_NODES / 8) /* more nodes than this far off: no fingers */
 #define THP_FAR         350
+#define THP_BROAD       30
+#define THP_RESTING     1200            /* frames, some 20 s */
+#define THP_HAND_LEAST  500
+#define THP_HAND_DEEP   1600            /* a hand is not deeper than this */
 #define THP_REACH       (5 * THP_UNIT)  /* a finger's way in one frame of THP_FRAME_US */
 #define THP_REACH_MAX   (12 * THP_UNIT)
 #define THP_FRAME_US    15000
@@ -61,12 +69,15 @@ struct thp_track {
 	struct thp_finger finger[THP_FINGERS];
 	uint64_t at_us;
 	unsigned spoilt;                /* frames in a row that hold no fingers but too much else */
+	bool hand;                      /* ... and it looks like a hand laid on the panel: no reason for a new baseline */
+	bool broad;                     /* this frame has something broad on it, for `resting` frames by now */
+	unsigned resting;
 	/* the last frame, for the log */
 	int32_t noise, best;
 	unsigned above, below, absorbed, peaks;
 };
 
-struct thp_peak { int32_t row, col, strength; int n; bool taken; };
+struct thp_peak { int32_t row, col, strength, noise; int n; bool taken; };
 
 /* The value `rank` places up from the lowest of `v` (which is put in another order). */
 static inline int32_t
@@ -99,12 +110,16 @@ thp_rank(int16_t *v, int count, int rank)
 	return v[rank];
 }
 
-/* What the nodes three and four away from (r, c) read: the background a finger there stands out from. */
+/*
+ * What the nodes three and four away from (r, c) read: the background a finger there stands out from. `noise`, if it is
+ * asked for: how far the third highest of them is above that. (Below it another finger may be.)
+ */
 static inline int32_t
-thp_around(const int16_t *d, int r, int c)
+thp_around(const int16_t *d, int r, int c, int32_t *noise)
 {
 	int16_t ring[56];
 	int count = 0;
+	int32_t middle;
 
 	for (int i = r - 4; i <= r + 4; i++) {
 		for (int j = c - 4; j <= c + 4; j++) {
@@ -115,7 +130,26 @@ thp_around(const int16_t *d, int r, int c)
 			}
 		}
 	}
-	return thp_rank(ring, count, count / 2);
+	middle = thp_rank(ring, count, count / 2);
+	if (noise != NULL) {
+		*noise = middle - thp_rank(ring, count, 2);
+	}
+	return middle;
+}
+
+/* Whether (r, c) is on something far broader than a finger: a thumb brings some 13 nodes to two fifths of its peak, a hand most. */
+static inline bool
+thp_broad(const int16_t *d, int r, int c)
+{
+	int32_t least = d[r * THP_T_COLS + c] * 2 / 5;
+	unsigned count = 0;
+
+	for (int i = r > 4 ? r - 4 : 0; i <= r + 4 && i < THP_T_ROWS; i++) {
+		for (int j = c > 4 ? c - 4 : 0; j <= c + 4 && j < THP_T_COLS; j++) {
+			count += d[i * THP_T_COLS + j] >= least;
+		}
+	}
+	return count > THP_BROAD;
 }
 
 static inline int32_t
@@ -141,6 +175,13 @@ thp_lift_all(struct thp_track *t, thp_event_fn *tell)
 	for (unsigned f = 0; f < THP_FINGERS; f++) {
 		thp_lift(t, f, tell);
 	}
+}
+
+/* How strong a new finger has to be at this peak. */
+static inline int32_t
+thp_press(const struct thp_peak *p)
+{
+	return p->noise + THP_NOISE_OVER > THP_PRESS ? p->noise + THP_NOISE_OVER : THP_PRESS;
 }
 
 /* Whether a finger that is down is, or was going, near the node (r, c). */
@@ -169,7 +210,7 @@ thp_peaks(struct thp_track *t, const int16_t *cur, const int16_t *d, struct thp_
 	for (int n = 0; n < THP_T_NODES; n++) {
 		int r = n / THP_T_COLS, c = n % THP_T_COLS, at;
 		bool kept = thp_kept(t, r, c), top = kept || d[n] >= THP_HOLD;
-		int32_t strength, row, col;
+		int32_t strength, row, col, noise, around;
 
 		for (int i = r - 2; top && i <= r + 2; i++) {
 			for (int j = c - 2; top && j <= c + 2; j++) {
@@ -197,7 +238,12 @@ thp_peaks(struct thp_track *t, const int16_t *cur, const int16_t *d, struct thp_
 			}
 			continue;
 		}
-		strength = d[n] - thp_around(d, r, c);
+		around = thp_around(d, r, c, &noise);
+		if (!kept && thp_broad(d, r, c)) {
+			t->broad = t->broad || d[n] >= THP_HAND_LEAST;   /* (the display's noise is broad too) */
+			continue;
+		}
+		strength = d[n] - around;
 		/* (where a finger is, against the nodes around it alone: the noise lifts them all) */
 		if (strength > d[n] && !kept) {
 			strength = d[n];
@@ -211,7 +257,7 @@ thp_peaks(struct thp_track *t, const int16_t *cur, const int16_t *d, struct thp_
 			}
 		}
 		if (at < THP_PEAKS) {
-			peak[at] = (struct thp_peak){ row, col, strength, n, false };
+			peak[at] = (struct thp_peak){ row, col, strength, noise, n, false };
 			count += count < THP_PEAKS;
 		}
 	}
@@ -239,10 +285,10 @@ thp_peaks(struct thp_track *t, const int16_t *cur, const int16_t *d, struct thp_
 static inline bool
 thp_track_frame(struct thp_track *t, const int16_t *cur, uint64_t now_us, thp_event_fn *tell)
 {
-	int16_t d[THP_T_NODES], sorted[THP_T_NODES];
+	int16_t d[THP_T_NODES], sorted[THP_T_NODES], clean[THP_T_NODES];
 	struct thp_peak peak[THP_PEAKS];
-	int32_t middle, press, reach;
-	unsigned below = 0, above = 0;
+	int32_t reach, deepest = 0;
+	unsigned below = 0, above = 0, fresh = 0;
 	int peaks;
 
 	for (int n = 0; n < THP_T_NODES; n++) {
@@ -250,11 +296,13 @@ thp_track_frame(struct thp_track *t, const int16_t *cur, uint64_t now_us, thp_ev
 
 		above += v <= -THP_FAR;
 		below += v >= THP_FAR;
+		deepest = v > deepest ? v : deepest;
 	}
 	t->above = above;
 	t->below = below;
 	if (above + below > THP_SPOILT) {
 		/* (the fingers stay as they were: a single such frame in a swipe is not its end) */
+		t->hand = above <= 2 && below < THP_T_NODES / 2 && deepest < THP_HAND_DEEP;
 		if (++t->spoilt == 5) {
 			thp_lift_all(t, tell);
 		}
@@ -266,9 +314,14 @@ thp_track_frame(struct thp_track *t, const int16_t *cur, uint64_t now_us, thp_ev
 
 		sorted[n] = d[n] = (int16_t)(v > 32000 ? 32000 : v < -32000 ? -32000 : v);
 	}
-	middle = thp_rank(sorted, THP_T_NODES, THP_T_NODES / 2);
-	for (int n = 0; n < THP_T_NODES; n++) {
-		d[n] = (int16_t)(d[n] - middle);
+	/* a row is read at once: what most of its nodes have in common is the reading's, not a finger's */
+	for (int row = 0; row < THP_T_ROWS; row++) {
+		int32_t middle = thp_rank(sorted + row * THP_T_COLS, THP_T_COLS, THP_T_COLS / 2);
+
+		for (int n = row * THP_T_COLS; n < (row + 1) * THP_T_COLS; n++) {
+			d[n] = (int16_t)(d[n] - middle);
+			clean[n] = (int16_t)(t->base[n] - d[n]);
+		}
 	}
 	/* (the third highest: one node says nothing of a frame) */
 	for (int n = 0; n < THP_T_NODES; n++) {
@@ -278,10 +331,11 @@ thp_track_frame(struct thp_track *t, const int16_t *cur, uint64_t now_us, thp_ev
 	if (t->noise < 0) {
 		t->noise = 0;
 	}
-	peaks = thp_peaks(t, cur, d, peak);
+	t->broad = false;
+	peaks = thp_peaks(t, clean, d, peak);
+	t->resting = t->broad ? t->resting + 1 : 0;
 	t->peaks = (unsigned)peaks;
 	t->best = peaks > 0 ? peak[0].strength : 0;
-	press = t->noise + THP_NOISE_OVER > THP_PRESS ? t->noise + THP_NOISE_OVER : THP_PRESS;
 
 	reach = THP_REACH;
 	if (t->at_us != 0 && now_us - t->at_us > THP_FRAME_US) {
@@ -339,7 +393,7 @@ thp_track_frame(struct thp_track *t, const int16_t *cur, uint64_t now_us, thp_ev
 				g->col = col;
 				tell(THP_MOVE, (unsigned)best_f, row, col, g->strength);
 			}
-		} else if (g->strength >= press) {
+		} else if (g->strength >= thp_press(&peak[best_p])) {
 			g->down = true;
 			g->pending = false;
 			g->row = g->from_row = row;
@@ -364,7 +418,7 @@ thp_track_frame(struct thp_track *t, const int16_t *cur, uint64_t now_us, thp_ev
 
 		r = r < THP_T_ROWS ? r : THP_T_ROWS - 1;
 		c = c < THP_T_COLS ? c : THP_T_COLS - 1;
-		int32_t left = d[r * THP_T_COLS + c] - thp_around(d, r, c);
+		int32_t left = d[r * THP_T_COLS + c] - thp_around(d, r, c, NULL);
 
 		if (++g->missed >= (g->travelled ? 3 : 2) || (!g->travelled && left < THP_LIFT_AT_ONCE)) {
 			thp_lift(t, f, tell);
@@ -372,7 +426,10 @@ thp_track_frame(struct thp_track *t, const int16_t *cur, uint64_t now_us, thp_ev
 	}
 	/* new ones */
 	for (int p = 0; p < peaks; p++) {
-		if (peak[p].taken || peak[p].strength < press) {
+		fresh += !peak[p].taken && peak[p].strength >= thp_press(&peak[p]);
+	}
+	for (int p = 0; p < peaks; p++) {
+		if (peak[p].taken || peak[p].strength < thp_press(&peak[p])) {
 			continue;
 		}
 		for (unsigned f = 0; f < THP_FINGERS; f++) {
@@ -384,7 +441,8 @@ thp_track_frame(struct thp_track *t, const int16_t *cur, uint64_t now_us, thp_ev
 			*g = (struct thp_finger){ .row = peak[p].row, .col = peak[p].col, .from_row = peak[p].row,
 				.from_col = peak[p].col, .still_row = peak[p].row, .still_col = peak[p].col,
 				.still_us = now_us, .strength = peak[p].strength };
-			if (peak[p].strength >= THP_PRESS_NOW && peak[p].strength >= press + THP_NOISE_OVER) {
+			if (fresh == 1 && peak[p].strength >= THP_PRESS_NOW &&
+			    peak[p].strength >= (t->noise > THP_PRESS - THP_NOISE_OVER ? t->noise : THP_PRESS - THP_NOISE_OVER) + 2 * THP_NOISE_OVER) {
 				g->down = true;
 				tell(THP_DOWN, f, g->row, g->col, g->strength);
 			} else {
@@ -417,7 +475,8 @@ thp_track_frame(struct thp_track *t, const int16_t *cur, uint64_t now_us, thp_ev
 
 	/*
 	 * The baseline follows the panel, but not around a finger. What is below it more slowly: that may be a finger coming. A
-	 * node far above it is mended at a finger as well (the baseline was taken under another, which has lifted since).
+	 * node far above it is mended at a finger as well (the baseline was taken under another, which has lifted since). Under a
+	 * hand it stays what it was, for as long as a hand may rest there.
 	 */
 	for (int n = 0; n < THP_T_NODES; n++) {
 		int32_t v = (int32_t)cur[n] - t->base[n];
@@ -431,7 +490,7 @@ thp_track_frame(struct thp_track *t, const int16_t *cur, uint64_t now_us, thp_ev
 		}
 		if (v >= THP_FAR || (!near && v > -100)) {
 			t->base[n] = (int16_t)(t->base[n] + v / 8);
-		} else if (!near) {
+		} else if (!near && (t->resting == 0 || t->resting > THP_RESTING)) {
 			t->base[n] = (int16_t)(t->base[n] + v / 16);
 		}
 	}

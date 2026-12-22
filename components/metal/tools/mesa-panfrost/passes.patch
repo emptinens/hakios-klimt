@@ -1,0 +1,436 @@
+--- a/src/gallium/drivers/panfrost/pan_csf.c
++++ b/src/gallium/drivers/panfrost/pan_csf.c
+@@ -19,6 +19,7 @@
+ #include "pan_shader.h"
+ #include "pan_job.h"
+ #include "pan_trace.h"
++#include "util/detect_os.h"
+ #include "panfrost_tracepoints.h"
+ 
+ #if PAN_ARCH < 10
+@@ -464,6 +465,276 @@
+    cs_select_endpoint_sb(batch->csf.cs.builder, slot);
+ }
+ 
++#if DETECT_OS_APPLE && PAN_ARCH >= 13
++#define HAKIOS_PASS_TIMES 1
++#include <stdio.h>
++#include <mach/mach_time.h>
++#include <sys/sysctl.h>
++#include <time.h>
++/*
++ * hakios: what each kind of pass costs the GPU. Every batch leaves three timestamps in a ring: as its stream starts, once
++ * its tiling is done, and once everything has finished. They are read when the ring comes round to them again, long after,
++ * and the costliest kinds are said every five seconds. (There is one context in a process here, and one thread in it at a
++ * time: hakios's pipe lock.)
++ */
++#define PASS_RING 512
++#define PASS_KINDS 192
++#define PASS_DRAWS 16
++
++struct pass_what {
++   uint16_t w, h, area_w, area_h;
++   uint16_t tile;                /* pixels in a tile */
++   uint8_t draws, compute, rts;
++   uint8_t preload, store;       /* a bit for each colour, bit 7 the depth */
++   uint16_t formats[3];
++};
++/* one draw: its fragment function, that function's cost by the compiler's own count, and the rectangle it may touch */
++struct pass_draw {
++   char name[36];
++   uint16_t w, h, instrs, count, instances;
++   uint8_t regs, spills, blend;
++   float cycles, tex;
++};
++struct pass_sum {
++   struct pass_what what;
++   uint32_t count, longest_us, draws;
++   uint64_t tiling, rest;
++   uint32_t said;                 /* how many of `list` */
++   struct pass_draw list[PASS_DRAWS];
++};
++static struct {
++   struct panfrost_bo *bo;
++   uint32_t next, slot[PAN_MAX_BATCHES], unread, dropped;
++   struct { struct pass_what what; uint32_t draws; bool sent; } made[PASS_RING];
++   struct pass_sum sums[PASS_KINDS];
++   uint64_t since_ns;
++   uint8_t preload[PAN_MAX_BATCHES], store[PAN_MAX_BATCHES];
++   uint16_t tile[PAN_MAX_BATCHES];
++   struct pass_draw list[PASS_RING][PASS_DRAWS];
++   bool failed;
++} pass;
++
++/* the GPU's timestamps count as the CPU's timer does; the kernel tells Mesa no frequency */
++static uint64_t
++pass_hz(void)
++{
++   static uint64_t hz;
++
++   if (hz == 0) {
++      struct mach_timebase_info tb = { 0, 0 };
++
++      hz = mach_timebase_info(&tb) == 0 && tb.numer != 0 ? 1000000000ull * tb.denom / tb.numer : 1000000;
++   }
++   return hz;
++}
++
++static uint8_t
++pass_bucket(unsigned n)
++{
++   return n == 0 ? 0 : n == 1 ? 1 : n <= 4 ? 4 : n <= 16 ? 16 : n <= 64 ? 64 : 255;
++}
++
++static void
++pass_say(struct panfrost_device *dev)
++{
++   struct timespec t;
++   uint64_t now, freq = pass_hz(), all = 0;
++   uint32_t count = 0;
++
++   clock_gettime(CLOCK_MONOTONIC, &t);
++   now = (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
++   if (pass.since_ns == 0)
++      pass.since_ns = now;
++   if (now - pass.since_ns < 5000000000ull)
++      return;
++   for (unsigned k = 0; k < PASS_KINDS; k++) {
++      all += pass.sums[k].tiling + pass.sums[k].rest;
++      count += pass.sums[k].count;
++   }
++   fprintf(stderr, "gpu-pass: all %u passes, %llu us in %llu ms, unread %u dropped %u, clock %llu Hz\n", count,
++           (unsigned long long)(all * 1000000 / freq), (unsigned long long)((now - pass.since_ns) / 1000000),
++           pass.unread, pass.dropped, (unsigned long long)freq);
++   for (unsigned said = 0; said < 8; said++) {
++      struct pass_sum *m = NULL;
++
++      for (unsigned k = 0; k < PASS_KINDS; k++) {
++         struct pass_sum *o = &pass.sums[k];
++
++         if (o->count != 0 && (m == NULL || o->tiling + o->rest > m->tiling + m->rest))
++            m = o;
++      }
++      if (m == NULL)
++         break;
++      fprintf(stderr, "gpu-pass: %ux%u of %ux%u %s %s %s rt%u load%02x store%02x tile%u: n %u draws %u, us each: tiling %llu rest %llu, longest %u, total %llu\n",
++              m->what.area_w, m->what.area_h, m->what.w, m->what.h, util_format_short_name(m->what.formats[0]),
++              util_format_short_name(m->what.formats[1]), util_format_short_name(m->what.formats[2]), m->what.rts,
++              m->what.preload, m->what.store, m->what.tile, m->count, m->draws,
++              (unsigned long long)(m->tiling * 1000000 / freq / m->count),
++              (unsigned long long)(m->rest * 1000000 / freq / m->count), m->longest_us,
++              (unsigned long long)((m->tiling + m->rest) * 1000000 / freq));
++      /* what the longest of them drew, of the two costliest kinds and of any that takes a frame's time alone */
++      for (unsigned d = 0; (said < 2 || m->longest_us > 12000) && d < m->said; d++) {
++         const struct pass_draw *w = &m->list[d];
++
++         fprintf(stderr, "gpu-draw: %u %s %ux%u v%u x%u: %u instrs %.1f cycles %.1f tex, %u regs %u spills, blend %02x\n",
++                 d, w->name, w->w, w->h, w->count, w->instances, w->instrs, w->cycles, w->tex, w->regs, w->spills, w->blend);
++      }
++      m->count = 0;
++   }
++   memset(pass.sums, 0, sizeof(pass.sums));
++   pass.unread = pass.dropped = 0;
++   pass.since_ns = now;
++}
++
++static void
++pass_stamp(struct panfrost_batch *batch, unsigned which)
++{
++   struct cs_builder *b = batch->csf.cs.builder;
++
++   if (pass.bo == NULL)
++      return;
++   cs_move64_to(b, cs_reg64(b, 90),
++                pass.bo->ptr.gpu + pass.slot[batch - batch->ctx->batches.slots] * 32 + which * 8);
++   cs_store_state(b, cs_reg64(b, 90), 0, MALI_CS_STATE_TIMESTAMP, cs_now());
++}
++
++static void
++pass_begin(struct panfrost_batch *batch)
++{
++   struct panfrost_device *dev = pan_device(batch->ctx->base.screen);
++   unsigned at = batch - batch->ctx->batches.slots, slot;
++   volatile uint64_t *stamp;
++
++   if (pass.bo == NULL && !pass.failed) {
++      char args[1024] = "";
++      size_t size = sizeof(args) - 1;
++
++      /* boot-arg gpu_pass=1 */
++      if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 || strstr(args, "gpu_pass=1") == NULL) {
++         pass.failed = true;
++         return;
++      }
++      pass.bo = panfrost_bo_create(dev, PASS_RING * 32, 0, "hakios pass times");
++      pass.failed = pass.bo == NULL || pass.bo->ptr.cpu == NULL;
++      if (pass.failed)
++         pass.bo = NULL;
++   }
++   if (pass.bo == NULL)
++      return;
++   slot = pass.next++ % PASS_RING;
++   stamp = (volatile uint64_t *)pass.bo->ptr.cpu + slot * 4;
++   if (pass.made[slot].sent) {
++      uint64_t start = stamp[0], tiled = stamp[1], end = stamp[2];
++
++      if (start == 0 || end < start) {
++         pass.unread++;
++      } else {
++         struct pass_sum *m = NULL;
++         uint32_t us = (uint32_t)((end - start) * 1000000 / pass_hz());
++
++         if (tiled < start || tiled > end)
++            tiled = start;
++         for (unsigned k = 0; k < PASS_KINDS && m == NULL; k++) {
++            if (pass.sums[k].count == 0) {
++               pass.sums[k].what = pass.made[slot].what;
++               m = &pass.sums[k];
++            } else if (memcmp(&pass.sums[k].what, &pass.made[slot].what, sizeof(struct pass_what)) == 0) {
++               m = &pass.sums[k];
++            }
++         }
++         if (m == NULL) {
++            pass.dropped++;
++         } else {
++            m->count++;
++            m->draws += pass.made[slot].draws;
++            m->tiling += tiled - start;
++            m->rest += end - tiled;
++            if (us > m->longest_us) {
++               m->longest_us = us;
++               m->said = MIN2(pass.made[slot].draws, PASS_DRAWS);
++               memcpy(m->list, pass.list[slot], m->said * sizeof(m->list[0]));
++            }
++         }
++      }
++   }
++   pass.made[slot].sent = false;
++   stamp[0] = stamp[1] = stamp[2] = 0;
++   pass.slot[at] = slot;
++   pass.preload[at] = pass.store[at] = 0;
++   pass.tile[at] = 0;
++   pass_stamp(batch, 0);
++   pass_say(dev);
++}
++
++static void
++pass_end(struct panfrost_batch *batch)
++{
++   unsigned at = batch - batch->ctx->batches.slots, slot = pass.slot[at];
++   struct pass_what *w = &pass.made[slot].what;
++
++   if (pass.bo == NULL)
++      return;
++   memset(w, 0, sizeof(*w));
++   if (batch->type == PANFROST_BATCH_RENDER) {
++      w->w = batch->key.width;
++      w->h = batch->key.height;
++      /* (to 64 pixels: one kind of pass, not one for each frame of an animation) */
++      w->area_w = batch->maxx > batch->minx ? ALIGN_POT(batch->maxx - batch->minx, 64) : 0;
++      w->area_h = batch->maxy > batch->miny ? ALIGN_POT(batch->maxy - batch->miny, 64) : 0;
++      w->rts = batch->key.nr_cbufs;
++      for (unsigned i = 0; i < 3 && i < batch->key.nr_cbufs; i++)
++         w->formats[i] = batch->key.cbufs[i].format;
++   }
++   w->draws = pass_bucket(batch->draw_count);
++   w->compute = pass_bucket(batch->compute_count);
++   w->preload = pass.preload[at];
++   w->store = pass.store[at];
++   w->tile = pass.tile[at];
++   pass.made[slot].draws = batch->draw_count;
++   pass.made[slot].sent = true;
++   pass_stamp(batch, 2);
++}
++
++static void
++pass_draw(struct panfrost_batch *batch, unsigned count, unsigned instances)
++{
++   struct panfrost_context *ctx = batch->ctx;
++   struct panfrost_uncompiled_shader *fs = ctx->uncompiled[MESA_SHADER_FRAGMENT];
++   struct panfrost_compiled_shader *fc = ctx->prog[MESA_SHADER_FRAGMENT];
++   struct pass_draw *w;
++
++   if (pass.bo == NULL || batch->draw_count >= PASS_DRAWS)
++      return;
++   w = &pass.list[pass.slot[batch - ctx->batches.slots]][batch->draw_count];
++   memset(w, 0, sizeof(*w));
++   snprintf(w->name, sizeof(w->name), "%s", fs && fs->nir && fs->nir->info.name ? fs->nir->info.name : "-");
++   if (ctx->rasterizer && ctx->rasterizer->base.scissor) {
++      w->w = ctx->scissor.maxx - ctx->scissor.minx;
++      w->h = ctx->scissor.maxy - ctx->scissor.miny;
++   } else {
++      w->w = batch->key.width;
++      w->h = batch->key.height;
++   }
++   w->count = MIN2(count, 0xffff);
++   w->instances = MIN2(instances, 0xffff);
++   for (unsigned i = 0; ctx->blend && i < batch->key.nr_cbufs && i < 4; i++) {
++      w->blend |= ctx->blend->info[i].enabled ? 1u << i : 0;
++      w->blend |= ctx->blend->base.rt[ctx->blend->base.independent_blend_enable ? i : 0].blend_enable ? 16u << i : 0;
++   }
++   if (fc && fc->info.stats.isa == PAN_STAT_VALHALL) {
++      const struct valhall_stats *v = &fc->info.stats.valhall;
++
++      w->instrs = MIN2(v->instrs, 0xffff);
++      w->cycles = v->cycles;
++      w->tex = v->t;
++      w->regs = v->registers_used;
++      w->spills = MIN2(v->spills + v->fills, 255);
++   }
++}
++#else
++#define HAKIOS_PASS_TIMES 0
++#endif
++
+ int
+ GENX(csf_init_batch)(struct panfrost_batch *batch)
+ {
+@@ -518,6 +789,9 @@
+    trace_panfrost_start_batch(&batch->trace,
+                      &(struct panfrost_trace_cs_info){ .batch = batch });
+ #endif
++#if HAKIOS_PASS_TIMES
++   pass_begin(batch);
++#endif
+ 
+    return 0;
+ }
+@@ -584,6 +858,9 @@
+ #if PAN_ARCH >= 10
+    trace_panfrost_end_barrier(&batch->trace, &_tcs);
+ #endif
++#if HAKIOS_PASS_TIMES
++   pass_end(batch);
++#endif
+ 
+    if (dev->debug & PAN_DBG_SYNC) {
+       /* Get the CS state */
+@@ -1063,6 +1340,19 @@
+ 
+    struct panfrost_device *dev = pan_device(batch->ctx->base.screen);
+ 
++#if HAKIOS_PASS_TIMES
++   for (unsigned i = 0; i < fb->rt_count; i++)
++      if (fb->rts[i].view && i < 7) {
++         pass.preload[batch - batch->ctx->batches.slots] |= fb->rts[i].preload ? 1u << i : 0;
++         pass.store[batch - batch->ctx->batches.slots] |= fb->rts[i].discard ? 0 : 1u << i;
++      }
++   if (fb->zs.view.zs || fb->zs.view.s) {
++      pass.preload[batch - batch->ctx->batches.slots] |= fb->zs.preload.z || fb->zs.preload.s ? 0x80 : 0;
++      pass.store[batch - batch->ctx->batches.slots] |= fb->zs.discard.z && fb->zs.discard.s ? 0 : 0x80;
++   }
++   pass.tile[batch - batch->ctx->batches.slots] = fb->tile_size;
++#endif
++
+    /* Default framebuffer descriptor */
+    const int crc_rt = GENX(pan_select_crc_rt)(fb, fb->tile_size);
+    const bool has_zs_ext = (fb->zs.view.zs || fb->zs.view.s || crc_rt >= 0);
+@@ -1171,6 +1461,9 @@
+       cs_finish_tiling(b);
+       cs_wait_slot(b, PANFROST_SB_RENDER);
+       cs_vt_end(b, cs_now());
++#if HAKIOS_PASS_TIMES
++      pass_stamp(batch, 1);
++#endif
+    }
+ 
+    struct cs_index fbd_pointer = cs_sr_reg64(b, FRAGMENT, FBD_POINTER);
+@@ -1737,6 +2030,9 @@
+ {
+    PAN_TRACE_FUNC(PAN_TRACE_GL_CSF);
+ 
++#if HAKIOS_PASS_TIMES
++   pass_draw(batch, draw->count, info->instance_count);
++#endif
+    csf_select_endpoint_sb(batch, PANFROST_SB_RENDER);
+    struct cs_builder *b = batch->csf.cs.builder;
+ 
+--- a/src/gallium/drivers/panfrost/pan_job.c
++++ b/src/gallium/drivers/panfrost/pan_job.c
+@@ -56,6 +56,41 @@
+    }
+ }
+ 
++/*
++ * hakios: what a Metal pass says of its attachments, as PIPE_CLEAR_* bits. MTLLoadActionDontCare: the batch does not read the
++ * attachment from memory first, its tiles begin as zeros. MTLStoreActionDontCare: the batch does not write it back. Both are
++ * about one batch. If a pass is split, the first part stores and the second loads, as before. (One context in a process, under
++ * hakios's pipe lock.)
++ */
++static unsigned hakios_no_load[PAN_MAX_BATCHES];
++
++void hakios_pass_no_load(struct pipe_context *pipe, unsigned buffers);
++void hakios_pass_no_store(struct pipe_context *pipe, const struct pipe_framebuffer_state *fb, unsigned buffers);
++
++void
++hakios_pass_no_load(struct pipe_context *pipe, unsigned buffers)
++{
++   struct panfrost_batch *batch = panfrost_get_render_batch(pan_context(pipe));
++
++   /* (a batch with draws is an earlier pass's into the same attachments, still open: its tiles are the contents) */
++   if (batch && batch->draw_count == 0)
++      hakios_no_load[panfrost_batch_idx(batch)] |= buffers & ~batch->clear;
++}
++
++void
++hakios_pass_no_store(struct pipe_context *pipe, const struct pipe_framebuffer_state *fb, unsigned buffers)
++{
++   struct panfrost_context *ctx = pan_context(pipe);
++   unsigned i;
++
++   foreach_batch(ctx, i) {
++      struct panfrost_batch *batch = &ctx->batches.slots[i];
++
++      if (batch->type == PANFROST_BATCH_RENDER && batch->seqnum && util_framebuffer_state_equal(&batch->key, fb))
++         batch->resolve &= ~buffers;
++   }
++}
++
+ static int
+ panfrost_batch_init(struct panfrost_context *ctx,
+                     struct panfrost_batch *batch,
+@@ -65,6 +100,7 @@
+    struct panfrost_screen *screen = pan_screen(pscreen);
+    struct panfrost_device *dev = &screen->dev;
+ 
++   hakios_no_load[batch - ctx->batches.slots] = 0;
+    batch->type = type;
+    batch->ctx = ctx;
+    batch->bos = UTIL_DYNARRAY_INIT;
+@@ -496,6 +532,8 @@
+ 
+    fb->tile_buf_budget = dev->optimal_tib_size;
+    fb->z_tile_buf_budget = dev->optimal_z_tib_size;
++   const unsigned no_load = hakios_no_load[batch - batch->ctx->batches.slots] & ~batch->clear;
++
+    fb->width = batch->key.width;
+    fb->height = batch->key.height;
+    fb->frame_bounding_box.maxx = batch->key.width - 1;
+@@ -572,7 +610,10 @@
+       fb->rts[i].view = &rts[i];
+ 
+       /* Preload if the RT is read or updated */
+-      if (!(batch->clear & mask) &&
++      if (no_load & mask) {
++         fb->rts[i].clear = true;
++         memset(fb->rts[i].clear_value, 0, sizeof(fb->rts[i].clear_value));
++      } else if (!(batch->clear & mask) &&
+           ((batch->read & mask) ||
+            ((batch->draws & mask) &&
+             BITSET_TEST(prsrc->valid.data, fb->rts[i].view->first_level))))
+@@ -654,6 +695,15 @@
+       fb->zs.clear_value.stencil = batch->clear_stencil;
+    }
+ 
++   if (no_load & PIPE_CLEAR_DEPTH) {
++      fb->zs.clear.z = true;
++      fb->zs.clear_value.depth = 0.0f;
++   }
++   if (no_load & PIPE_CLEAR_STENCIL) {
++      fb->zs.clear.s = true;
++      fb->zs.clear_value.stencil = 0;
++   }
++
+    fb->zs.discard.z = !reserve && !(batch->resolve & PIPE_CLEAR_DEPTH);
+    fb->zs.discard.s = !reserve && !(batch->resolve & PIPE_CLEAR_STENCIL);
+ 

@@ -10,7 +10,7 @@
 static struct thp_track t;
 static double level[R * C];
 static uint64_t now;
-static int bad, downs, ups, moves;
+static int bad, downs, ups, moves, loud;
 static struct { enum thp_event e; unsigned f; int32_t row, col; } last[4096];
 static int told;
 
@@ -38,6 +38,7 @@ frame(const struct touch *f, int count, int noise, int band)
 			double dr = i + .5 - f[k].r, dc = j + .5 - f[k].c;
 			v -= f[k].amp * exp(-(dr * dr + dc * dc) / (2 * f[k].size * f[k].size));
 		}
+		if (i >= 13 && i <= 15) v += i == 14 ? loud : loud / 2 * (j % 3 - 1);
 		if (j < 14) v += wave * exp(-(j - 6) * (j - 6) / 30.0);
 		cur[i * C + j] = (int16_t)(v + (noise ? rand() % (2 * noise + 1) - noise : 0));
 	}
@@ -61,7 +62,7 @@ garbage(int kind)
 static void
 rebase(int noise)
 {
-	if (t.spoilt < 5) return;
+	if (t.spoilt < (t.hand ? 1200 : 5)) return;
 	for (int n = 0; n < R * C; n++) {
 		int16_t v[9];
 		for (int k = 0; k < 9; k++) v[k] = (int16_t)(level[n] + rand() % (2 * noise + 1) - noise);
@@ -211,6 +212,32 @@ main(int argc, char **argv)
 		for (int i = 0; i < 20; i++) tap(9, 20, .75, 800, 3, 3, 50, 0); }
 	want("a baseline taken under a finger, then 20 taps there", 20, 20, true);
 	fresh(); for (int n = 0; n < R * C; n++) level[n] -= 1500; { bool spoilt = true; for (int i = 0; i < 10; i++) spoilt = spoilt && !frame(NULL, 0, 50, 0); want("the whole panel sinks 1500: nobody touches it", 0, 0, spoilt); }
+	/*
+	 * What boot_perf9 met in Notes: the display's noise is loud in some rows (a sense line reads all its nodes at once) while a
+	 * light tap lands in a quiet place; for one frame two places of a loud row look pressed; and a hand laid on the panel is not
+	 * a new baseline, or what it lay on is dead when it is gone.
+	 */
+	fresh();
+	for (int i = 0; i < 200; i++) {
+		double f = 3 + i % 6, c = 3 + i % 33;
+		for (int k = 0; k < 7; k++) { struct touch x = { f + .5, c + .5, .75, 420 }; loud = k % 2 ? 380 : -380; frame(&x, k < 4, 40, 0); }
+	}
+	loud = 0; about("200 light taps (420), other rows loud", 200);
+	fresh();
+	for (int i = 0; i < 3000; i++) {
+		struct touch g[2] = { { 14.5, 5.5 + i % 9, .8, 520 }, { 14.5, 19.5 + i % 13, .8, 500 } };
+		frame(g, i % 10 ? 0 : 2, 60, 0);
+	}
+	want("two places of a row pressed for a frame, 300 times", 0, 0, true);
+	fresh();
+	for (int i = 0; i < 40; i++) {
+		struct touch palm = { 9, 8, 3.7, 900 };
+		for (int k = 0; k < 60; k++) { frame(&palm, 1, 50, 0); rebase(50); }
+		for (int k = 0; k < 8; k++) { frame(NULL, 0, 50, 0); rebase(50); }
+		downs = ups = i ? downs : 0;
+		tap(9, 8, .75, 700, 3, 3, 50, 0); tap(6, 12, .75, 700, 3, 3, 50, 0);
+	}
+	want("a hand laid down 40 times, two taps after each", 80, 80, true);
 	printf("%s: %d failed\n", bad ? "FAILED" : "ok", bad);
 	return bad != 0;
 }

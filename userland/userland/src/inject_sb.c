@@ -522,10 +522,13 @@ plain_vibrancy(void)
  * iPhone with one brings), but an empty one is not seen here: SBSystemApertureCaptureVisibilityShimViewController leaves it
  * out of what it takes for a cloned display, an iPhone's own screen being black there anyway. So a black pill of the island's
  * own size is always there, around the camera's hole: a layer, not a view, at the bottom of the island's window, with
- * hit testing off, and behind everything else in it whatever is put in later (zPosition: at the bottom of the list alone it
- * came to lie over the island SpringBoard draws, boot_perf8). It is looked at every second and put back when it is gone (SpringBoard can make the window anew).
+ * hit testing off, and behind everything else in it whatever is put in later (zPosition). SpringBoard has more than one window
+ * of the island's class: one holds only the curtain (_SBSystemApertureMagiciansCurtainView) and is above the island, so a pill
+ * in it covers whatever the island shows (boot_perf8, 9). The pill goes into one without a curtain, the lowest, and has the
+ * curtain's size, which is this island's empty one. If the curtain's window is the only one there is, the pill
+ * lies behind the curtain and is no larger. It is looked at every second and put back when it is gone (SpringBoard can make the window anew).
  * Not by -[SBSystemApertureSettings suppressHidingOnClonedDisplayWhileEmpty]: that shows the shim's portal view, which is as
- * large as the screen and has hit testing on (viewDidLoad). Without an island window the pill goes into the topmost window.
+ * large as the screen and has hit testing on (viewDidLoad). Without any island window the pill goes into the topmost window.
  * Boot-arg island=0 leaves all of this out.
  */
 #define ISLAND_WIDTH            (376.0 / 3)     /* -[SBUISystemApertureLayoutMetrics sensorRegionSize] */
@@ -536,39 +539,71 @@ plain_vibrancy(void)
 
 struct island_rect { double x, y, w, h; };
 
-/* The island's window, of the windows of every scene; `any`: without one, the topmost window as wide as the screen */
+#define ISLAND_WINDOWS          6U
+
+/* The first shown view of a class at or under `view`, or none */
 static id
-island_window(bool any)
+island_find(id view, Class wanted, unsigned deep)
+{
+	id views, found = NULL;
+	unsigned long count;
+
+	if (wanted == NULL || view == NULL || ((BOOL (*)(id, SEL))objc_msgSend)(view, sel_registerName("isHidden"))) {
+		return NULL;
+	}
+	if (((BOOL (*)(id, SEL, Class))objc_msgSend)(view, sel_registerName("isKindOfClass:"), wanted)) {
+		return view;
+	}
+	views = ((id (*)(id, SEL))objc_msgSend)(view, sel_registerName("subviews"));
+	count = views != NULL ? ((unsigned long (*)(id, SEL))objc_msgSend)(views, sel_registerName("count")) : 0;
+	for (unsigned long i = 0; found == NULL && deep < 8 && i < count; i++) {
+		found = island_find(((id (*)(id, SEL, unsigned long))objc_msgSend)(views, sel_registerName("objectAtIndex:"), i), wanted,
+		    deep + 1);
+	}
+	return found;
+}
+
+/* The island's windows, of the windows of every scene, the lowest first; `top`: the topmost window as wide as the screen */
+static unsigned
+island_windows(id found[ISLAND_WINDOWS], id *top)
 {
 	Class window_class = objc_getClass("UIWindow"), wanted = objc_getClass("SBSystemApertureWindow");
 	SEL all = sel_registerName("allWindowsIncludingInternalWindows:onlyVisibleWindows:");
-	id windows, top = NULL;
-	double top_level = -1e9;
+	id windows;
+	double top_level = -1e9, levels[ISLAND_WINDOWS];
 	unsigned long count;
+	unsigned n = 0;
 
+	*top = NULL;
 	if (window_class == NULL || class_getClassMethod(window_class, all) == NULL) {
-		return NULL;
+		return 0;
 	}
 	windows = ((id (*)(id, SEL, BOOL, BOOL))objc_msgSend)((id)window_class, all, YES, NO);
 	count = windows != NULL ? ((unsigned long (*)(id, SEL))objc_msgSend)(windows, sel_registerName("count")) : 0;
 	for (unsigned long i = 0; i < count; i++) {
 		id window = ((id (*)(id, SEL, unsigned long))objc_msgSend)(windows, sel_registerName("objectAtIndex:"), i);
-		double level;
+		double level = ((double (*)(id, SEL))objc_msgSend)(window, sel_registerName("windowLevel"));
 
 		if (wanted != NULL && ((BOOL (*)(id, SEL, Class))objc_msgSend)(window, sel_registerName("isKindOfClass:"), wanted)) {
-			return window;
-		}
-		if (!any || ((BOOL (*)(id, SEL))objc_msgSend)(window, sel_registerName("isHidden")) ||
-		    ((struct island_rect (*)(id, SEL))objc_msgSend)(window, sel_registerName("bounds")).w < 3 * ISLAND_WIDTH) {
+			if (n < ISLAND_WINDOWS) {
+				unsigned at = n++;
+
+				for (; at > 0 && levels[at - 1] > level; at--) {
+					levels[at] = levels[at - 1];
+					found[at] = found[at - 1];
+				}
+				levels[at] = level;
+				found[at] = window;
+			}
 			continue;
 		}
-		level = ((double (*)(id, SEL))objc_msgSend)(window, sel_registerName("windowLevel"));
-		if (level > top_level) {
+		if (!((BOOL (*)(id, SEL))objc_msgSend)(window, sel_registerName("isHidden")) && level > top_level &&
+		    ((struct island_rect (*)(id, SEL))objc_msgSend)(window, sel_registerName("bounds")).w >= 3 * ISLAND_WIDTH) {
 			top_level = level;
-			top = window;
+			*top = window;
 		}
 	}
-	return top;
+	return n;
 }
 
 /* What there is around the island, said when it changes: every shown view of its window up to six deep that is on the pill */
@@ -594,22 +629,40 @@ island_views(id view, unsigned deep, char *out, size_t size)
 }
 
 static void
-island_look(id window)
+island_look(id window, unsigned which)
 {
-	static char last[1800];
-	static unsigned said;
+	static char last[ISLAND_WINDOWS][1800];
+	static unsigned said[ISLAND_WINDOWS];
 	char seen[1800] = "";
 
-	if (said >= 10) {
+	if (which >= ISLAND_WINDOWS || said[which] >= 8) {
 		return;
 	}
 	island_views(window, 0, seen, sizeof(seen));
-	if (strcmp(seen, last) != 0) {
-		said++;
-		strlcpy(last, seen, sizeof(last));
+	if (strcmp(seen, last[which]) != 0) {
+		said[which]++;
+		strlcpy(last[which], seen, sizeof(last[which]));
 		for (size_t at = 0; at < strlen(seen); at += 400) {
-			say("hakios: SpringBoard: island %u: %.400s\n", said, seen + at);
+			say("hakios: SpringBoard: island window %u level %.0f, %u: %.400s\n", which,
+			    ((double (*)(id, SEL))objc_msgSend)(window, sel_registerName("windowLevel")), said[which], seen + at);
 		}
+	}
+}
+
+/* Every window SpringBoard has, once */
+static void
+island_all(void)
+{
+	id windows = ((id (*)(id, SEL, BOOL, BOOL))objc_msgSend)((id)objc_getClass("UIWindow"),
+	    sel_registerName("allWindowsIncludingInternalWindows:onlyVisibleWindows:"), YES, NO);
+	unsigned long count = windows != NULL ? ((unsigned long (*)(id, SEL))objc_msgSend)(windows, sel_registerName("count")) : 0;
+
+	for (unsigned long i = 0; i < count && i < 40; i++) {
+		id window = ((id (*)(id, SEL, unsigned long))objc_msgSend)(windows, sel_registerName("objectAtIndex:"), i);
+
+		say("hakios: SpringBoard: window %lu: %s level %.0f hidden %d\n", i, object_getClassName(window),
+		    ((double (*)(id, SEL))objc_msgSend)(window, sel_registerName("windowLevel")),
+		    ((BOOL (*)(id, SEL))objc_msgSend)(window, sel_registerName("isHidden")));
 	}
 }
 
@@ -618,42 +671,74 @@ island_pill(void)
 {
 	static id pill;
 	static unsigned said, turns;
-	id window = island_window(++turns > ISLAND_WAIT), layer;
-	struct island_rect bounds;
+	Class curtain_class = objc_getClass("_SBSystemApertureMagiciansCurtainView");
+	id windows[ISLAND_WINDOWS], top, window = NULL, curtain = NULL, layer;
+	unsigned count = island_windows(windows, &top);
+	struct island_rect frame = { 0, ISLAND_TOP, ISLAND_WIDTH, ISLAND_HEIGHT }, bounds, now;
 
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
 		island_pill();
 	});
+	if (++turns == 2 * ISLAND_WAIT) {
+		island_all();
+	}
+	for (unsigned i = 0; i < count; i++) {
+		id its = island_find(windows[i], curtain_class, 0);
+
+		island_look(windows[i], i);
+		if (its != NULL) {
+			curtain = its;
+		} else if (window == NULL) {
+			window = windows[i];
+		}
+	}
+	if (window == NULL && turns > ISLAND_WAIT) {
+		window = count != 0 ? windows[0] : top;
+	}
 	if (window == NULL) {
+		if (pill != NULL) {
+			((void (*)(id, SEL))objc_msgSend)(pill, sel_registerName("removeFromSuperlayer"));
+		}
 		if (said < ISLAND_SAID) {
 			said++;
-			say("hakios: SpringBoard: no Dynamic Island window yet\n");
+			say("hakios: SpringBoard: no Dynamic Island window for the pill, %u of the island's\n", count);
 		}
 		return;
 	}
 	layer = ((id (*)(id, SEL))objc_msgSend)(window, sel_registerName("layer"));
-	island_look(window);
 	if (pill == NULL) {
 		id black = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("UIColor"), sel_registerName("blackColor"));
 
 		pill = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("CALayer"), sel_registerName("new"));
 		((void (*)(id, SEL, void *))objc_msgSend)(pill, sel_registerName("setBackgroundColor:"),
 		    ((void *(*)(id, SEL))objc_msgSend)(black, sel_registerName("CGColor")));
-		((void (*)(id, SEL, double))objc_msgSend)(pill, sel_registerName("setCornerRadius:"), ISLAND_HEIGHT / 2);
 		((void (*)(id, SEL, BOOL))objc_msgSend)(pill, sel_registerName("setAllowsHitTesting:"), NO);
 		((void (*)(id, SEL, double))objc_msgSend)(pill, sel_registerName("setZPosition:"), -1000.0);
 	}
-	if (layer == NULL || ((id (*)(id, SEL))objc_msgSend)(pill, sel_registerName("superlayer")) == layer) {
+	if (layer == NULL) {
 		return;
 	}
 	bounds = ((struct island_rect (*)(id, SEL))objc_msgSend)(window, sel_registerName("bounds"));
-	((void (*)(id, SEL, struct island_rect))objc_msgSend)(pill, sel_registerName("setFrame:"),
-	    (struct island_rect){ (bounds.w - ISLAND_WIDTH) / 2, ISLAND_TOP, ISLAND_WIDTH, ISLAND_HEIGHT });
+	if (curtain != NULL) {
+		struct island_rect c = ((struct island_rect (*)(id, SEL))objc_msgSend)(curtain, sel_registerName("bounds"));
+
+		if (c.w >= 60 && c.w <= ISLAND_WIDTH && c.h >= 20 && c.h <= 50) {
+			frame.w = c.w;
+			frame.h = c.h;
+		}
+	}
+	frame.x = (bounds.w - frame.w) / 2;
+	now = ((struct island_rect (*)(id, SEL))objc_msgSend)(pill, sel_registerName("frame"));
+	if (((id (*)(id, SEL))objc_msgSend)(pill, sel_registerName("superlayer")) == layer && now.x == frame.x && now.w == frame.w) {
+		return;
+	}
+	((void (*)(id, SEL, struct island_rect))objc_msgSend)(pill, sel_registerName("setFrame:"), frame);
+	((void (*)(id, SEL, double))objc_msgSend)(pill, sel_registerName("setCornerRadius:"), frame.h / 2);
 	((void (*)(id, SEL, id, unsigned))objc_msgSend)(layer, sel_registerName("insertSublayer:atIndex:"), pill, 0);
 	if (said < ISLAND_SAID) {
 		said++;
-		say("hakios: SpringBoard: Dynamic Island pill put in %s, %.0fx%.0f pt, hidden %d, alpha %.2f\n",
-		    object_getClassName(window), bounds.w, bounds.h,
+		say("hakios: SpringBoard: Dynamic Island pill put in %s, one of %u, %.0fx%.0f pt at %.0f, hidden %d, alpha %.2f\n",
+		    object_getClassName(window), count, frame.w, frame.h, frame.x,
 		    ((BOOL (*)(id, SEL))objc_msgSend)(window, sel_registerName("isHidden")),
 		    ((double (*)(id, SEL))objc_msgSend)(window, sel_registerName("alpha")));
 	}
