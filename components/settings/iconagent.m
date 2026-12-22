@@ -13,6 +13,7 @@
 #import <objc/message.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <string.h>
 #include <unistd.h>
@@ -413,6 +414,46 @@ my_icons(id self, SEL sel)
 	return mine != nil ? @{ @"ISGraphicIconConfiguration" : mine } : got;
 }
 
+/*
+ * -[ISRecordResourceProvider resolveResources] looks for the picture in the record's bundle. For a graphic icon whose bundle
+ * gives none it makes a symbol of an empty configuration, which is the question mark, and the record is not asked again
+ * (fetch92: every row of Settings, with "{ }" and no type in it). So the record is remembered for as long as that runs, and
+ * an empty configuration made meanwhile is its type's.
+ */
+static IMP orig_resolve;
+static pthread_key_t resolving;         /* the provider, not retained: it is running */
+
+static void
+my_resolve(id self, SEL sel)
+{
+	void *before = pthread_getspecific(resolving);
+
+	pthread_setspecific(resolving, (__bridge void *)self);
+	((void (*)(id, SEL))orig_resolve)(self, sel);
+	pthread_setspecific(resolving, before);
+}
+
+/* the configuration of the type whose provider is looking for its picture on this thread, or nil */
+static NSDictionary *
+resolving_configuration(void)
+{
+	static int said;
+	void *provider = orig_resolve != NULL ? pthread_getspecific(resolving) : NULL;
+	id record = provider != NULL ? call_id((__bridge id)provider, "record") : nil;
+	id type = call_id(record, "identifier"), icons = call_id(record, "iconDictionary");
+	id own = [icons isKindOfClass:[NSDictionary class]] ? icons[@"ISGraphicIconConfiguration"] : nil;
+	BOOL whole = [own isKindOfClass:[NSDictionary class]] && own[@"ISSymbolName"] != nil;
+	NSDictionary *mine = whole ? own : graphic_configuration(type);
+
+	if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 12) {
+		say("an empty configuration while %s %s is resolved, bundle %s: %s", record != nil ? object_getClassName(record) : "no record",
+		    [type isKindOfClass:[NSString class]] ? [type UTF8String] : "(no type)",
+		    [[call_id(record, "iconResourceBundleURL") description] UTF8String] ?: "none",
+		    whole ? "the record's own taken" : mine != nil ? "the system's list's taken" : "NOTHING to take");
+	}
+	return mine;
+}
+
 static id
 my_aliased(id self, SEL sel)
 {
@@ -421,6 +462,11 @@ my_aliased(id self, SEL sel)
 	NSDictionary *own = call_id(self, "configDict");
 	NSString *type = [own isKindOfClass:[NSDictionary class]] ? own[@"ISTypeIdentifier"] : nil;
 
+	if (type == nil && !([own isKindOfClass:[NSDictionary class]] && own[@"ISSymbolName"] != nil) &&
+	    !([got isKindOfClass:[NSDictionary class]] && got[@"ISSymbolName"] != nil)) {
+		NSDictionary *its = resolving_configuration();
+		return its != nil ? its : got;
+	}
 	if (type == nil || ([got isKindOfClass:[NSDictionary class]] && got[@"ISSymbolName"] != nil)) {
 		return got;
 	}
@@ -460,7 +506,7 @@ my_name(id self, SEL sel)
  * store is emptied; every icon is then drawn again, the graphic ones through the fix. (11-24: this boot's Settings got
  * its empty Wi-Fi, Battery ... icons in 0 ms, from the store.)
  */
-#define ICON_FIX 3
+#define ICON_FIX 4
 #define ICON_STORE "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache"
 /* (beside the store, where the agent writes: in its own Caches directory the stamp was never written, 11-24, and the
  * store was emptied at every start of the agent) */
@@ -523,6 +569,9 @@ hakios_iconagent_init(void)
 	/* (its own method only: an inherited one is every record's) */
 	BOOL typed = record != Nil && class_getInstanceMethod(record, icons) != class_getInstanceMethod(class_getSuperclass(record), icons)
 	    && replace(record, icons, (IMP)my_icons, &orig_icons, NO);
+	BOOL resolved = pthread_key_create(&resolving, NULL) == 0 && replace(objc_getClass("ISRecordResourceProvider"), sel_registerName("resolveResources"), (IMP)my_resolve,
+	    &orig_resolve, NO);
+	say("empty configurations by their record: %s", resolved ? "yes" : "NOT FOUND");
 	say("empty graphic symbols drawn again: %s; missing definitions from the system's list: %s, for the types themselves: %s",
 	    hooked ? "yes" : "NOT FOUND", aliased && named ? "yes" : "NOT FOUND", typed ? "yes" : "NOT FOUND");
 }
