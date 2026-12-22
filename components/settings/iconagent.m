@@ -393,14 +393,23 @@ static IMP orig_aliased, orig_name;
 static id
 my_icons(id self, SEL sel)
 {
+	static int said;
 	id got = ((id (*)(id, SEL))orig_icons)(self, sel);
 	NSString *type = call_id(self, "identifier");
 
-	if (![type isKindOfClass:[NSString class]] || ![type hasPrefix:@"com.apple.graphic-icon"] ||
-	    ([got isKindOfClass:[NSDictionary class]] && got[@"ISGraphicIconConfiguration"] != nil)) {
+	if (![type isKindOfClass:[NSString class]] || ![type hasPrefix:@"com.apple.graphic-icon"]) {
+		return got;
+	}
+	/* (one that is there and says nothing is as good as none: "a graphic icon still without a symbol: { }", fetch90) */
+	id own = [got isKindOfClass:[NSDictionary class]] ? got[@"ISGraphicIconConfiguration"] : nil;
+	if ([own isKindOfClass:[NSDictionary class]] && (own[@"ISSymbolName"] != nil || own[@"ISTypeIdentifier"] != nil)) {
 		return got;
 	}
 	NSDictionary *mine = graphic_configuration(type);
+	if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 6) {
+		say("%s: the type's own icon is %s; %s", type.UTF8String, own == nil ? "none" : "empty",
+		    mine != nil ? "taken from the system's list" : "NOT in the system's list either");
+	}
 	return mine != nil ? @{ @"ISGraphicIconConfiguration" : mine } : got;
 }
 
@@ -432,7 +441,14 @@ my_name(id self, SEL sel)
 	if ([name isEqual:@"questionmark.app.dashed"] && __atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 6) {
 		NSString *own = [[call_id(self, "configDict") description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
 
-		say("a graphic icon still without a symbol: %.240s", own != nil ? own.UTF8String : "no configuration");
+		say("a graphic icon still without a symbol: %.140s", own != nil ? own.UTF8String : "no configuration");
+		/* who made it so: the callers, as addresses in the shared cache */
+		NSMutableString *from = [NSMutableString string];
+		for (NSNumber *one in [[NSThread callStackReturnAddresses] subarrayWithRange:
+		    NSMakeRange(1, MIN((NSUInteger)14, [NSThread callStackReturnAddresses].count - 1))]) {
+			[from appendFormat:@" %#llx", one.unsignedLongLongValue];
+		}
+		say("  asked by%s", from.UTF8String);
 	}
 	return name;
 }
@@ -444,7 +460,7 @@ my_name(id self, SEL sel)
  * store is emptied; every icon is then drawn again, the graphic ones through the fix. (11-24: this boot's Settings got
  * its empty Wi-Fi, Battery ... icons in 0 ms, from the store.)
  */
-#define ICON_FIX 2
+#define ICON_FIX 3
 #define ICON_STORE "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache"
 /* (beside the store, where the agent writes: in its own Caches directory the stamp was never written, 11-24, and the
  * store was emptied at every start of the agent) */

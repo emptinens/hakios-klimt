@@ -9,7 +9,7 @@
 
 typedef int kern_return_t; typedef u64 vm_map_offset_t, vm_offset_t, vm_object_offset_t, pmap_paddr_t, user_addr_t;
 typedef struct { int vmp_cs_validated, vmp_wpmapped; } *vm_page_t;
-typedef struct object { int fd; u64 size; int references; } *vm_object_t;
+typedef struct object { int fd; u64 size; int references, copy_strategy; } *vm_object_t;
 typedef struct map { u64 base; int serial_id; } *vm_map_t;
 typedef struct { int vmkf_no_copy_on_read, vmkf_range_id, vmf_permanent, anywhere; } vm_map_kernel_flags_t;
 typedef struct region { u64 sr_base_address, sr_size; u32 sr_slide; bool sr_driverkit, sr_64bit, sr_hakios_isles; int sr_cpu_type; } *vm_shared_region_t;
@@ -28,10 +28,14 @@ struct task { vm_shared_region_t shared_region; };
 #define VM_MAP_KERNEL_FLAGS_ANYWHERE() (vm_map_kernel_flags_t){ .anywhere = 1 }
 #define VM_MAP_KERNEL_FLAGS_FIXED() (vm_map_kernel_flags_t){ .anywhere = 0 }
 enum { FALSE, TRUE, KERN_SUCCESS = 0, KMEM_RANGE_ID_DATA_SHARED = 1, VM_INHERIT_NONE = 2, VM_INHERIT_DEFAULT = 1, VM_KERN_MEMORY_OSFMK = 1,
-    VM_PROT_READ = 1, VM_PROT_WRITE = 2, VM_PROT_EXECUTE = 4, VMP_CS_ALL_TRUE = 0xf, CPU_TYPE_ARM64 = 0x100000c, Z_WAITOK = 0, Z_ZERO = 4, PAGE_SIZE = 4096 };
+    VM_PROT_READ = 1, VM_PROT_WRITE = 2, VM_PROT_EXECUTE = 4, VMP_CS_ALL_TRUE = 0xf, MEMORY_OBJECT_COPY_SYMMETRIC = 0, MEMORY_OBJECT_COPY_NONE = 1, CPU_TYPE_ARM64 = 0x100000c, Z_WAITOK = 0, Z_ZERO = 4, PAGE_SIZE = 4096 };
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 #define os_atomic_cmpxchg(at, old, new, order) ({ __typeof__(*(at)) o_ = (old); __atomic_compare_exchange_n(at, &o_, new, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED); })
+#define VM_OBJECT_SET_TRUE_SHARE(o, v) (void)(o)
+#define VM_PAGE_GET_PHYS_PAGE(p) ((p)->vmp_wpmapped)
+#define pmap_find_phys(m, a) (kernel_sees)
+#define kernel_pmap 0
 #define vm_object_lock(o) (void)(o)
 #define vm_object_unlock(o) (void)(o)
 #define disable_preemption() (void)0
@@ -60,15 +64,23 @@ void *memset(void *p, int c, unsigned long n) { for (unsigned long i = 0; i < n;
 void *memcpy(void *p, const void *q, unsigned long n) { for (unsigned long i = 0; i < n; i++) ((volatile char *)p)[i] = ((const char *)q)[i]; return p; }
 static int new_memory(u64 size) { int fd = (int)isle_call(279, (long)"isles", 0, 0, 0, 0, 0); isle_call(46, fd, (long)size, 0, 0, 0, 0); return fd; }
 static struct object objects[80]; static unsigned object_count;
+static int kernel_sees;                 /* the file behind the kernel's last mapping: its "physical page" */
 static vm_object_t vm_object_allocate(u64 size, __unused int serial) { vm_object_t o = &objects[object_count++]; o->fd = new_memory(size); o->size = size; o->references = 1; return o; }
 static void vm_object_reference(vm_object_t o) { o->references++; }
 static void vm_object_deallocate(vm_object_t o) { o->references--; }
-static kern_return_t vm_map_wire_kernel(__unused vm_map_t m, __unused u64 a, __unused u64 b, __unused int p, __unused int t, __unused int u) { return 0; }
+/* as XNU's: an object that may be copied and that another one holds too is exchanged for one of the mapping's own */
+static vm_object_t kernel_object;
+static kern_return_t vm_map_wire_kernel(__unused vm_map_t m, u64 a, u64 b, int p, __unused int t, __unused int u) {
+	if (kernel_object->copy_strategy == MEMORY_OBJECT_COPY_SYMMETRIC && kernel_object->references > 1) {
+		kernel_sees = new_memory(b - a); map_memory(a, b - a, p, 0x11, kernel_sees, 0);
+	}
+	return 0;
+}
 static void vm_map_remove(__unused vm_map_t m, __unused u64 a, __unused u64 b) { }
-static vm_page_t vm_page_lookup(__unused vm_object_t o, __unused u64 at) { static struct { int a, b; } p; return (vm_page_t)&p; }
+static vm_page_t vm_page_lookup(vm_object_t o, __unused u64 at) { static struct { int a, b; } p; p.b = o->fd; return (vm_page_t)&p; }
 static kern_return_t vm_map_enter(vm_map_t m, vm_map_offset_t *at, u64 size, __unused u64 mask, vm_map_kernel_flags_t f, vm_object_t o, u64 from,
     __unused int copy, int prot, __unused int most, __unused int inherit) {
-	if (f.anywhere) { *at = map_memory(0, size, prot, 1, o->fd, from); return (s64)*at < 0 && (s64)*at > -4096 ? 3 : 0; }
+	if (f.anywhere) { kernel_object = o; kernel_sees = o->fd; *at = map_memory(0, size, prot, 1, o->fd, from); return (s64)*at < 0 && (s64)*at > -4096 ? 3 : 0; }
 	if (fail_at-- == 0) return 3;
 	for (u64 a = m->base + *at; a < m->base + *at + size; a += 4096) if (there(a)) return 3;       /* no space */
 	mapped[mapped_count].from = m->base + *at; mapped[mapped_count++].to = m->base + *at + size;

@@ -697,9 +697,11 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		bpr = planeCount ? s->planes[0].bytesPerRow
 		    : alignUp((uint64_t) ((width + ew - 1) / ew) * bpe, MINISURF_ROW_ALIGN);
 	}
-	if (wrapped == NULL && planeCount == 0 && bpe == 4 && (bpr & (MINISURF_ROW_ALIGN - 1)) != 0) {
-		bpr = alignUp(bpr, MINISURF_ROW_ALIGN);
-	}
+	/*
+	 * (Rows of the maker's own length are left at it. Rounded up to what the Mali steps by, the maker went on writing them
+	 * at the length it had asked for: Safari's pictures, 1110 wide in rows of 4448 bytes, came out slanted by the 32 bytes
+	 * a row they were made longer, fetch90. A surface the GPU cannot step through is copied by the Metal driver.)
+	 */
 	/*
 	 * A surface around its maker's memory gets a copy of that memory (`snapshot`, below) with four
 	 * rows to spare after it, and the GPU's side sizes its own copy of one the same way (BoardGPU.cpp

@@ -84,6 +84,15 @@ isle_make(struct isle *isle, uint64_t at)
 	if (object == VM_OBJECT_NULL) {
 		return false;
 	}
+	/*
+	 * One memory for all who map it. vm_map_wire_kernel() gives a mapping whose object may still be copied, and that
+	 * somebody else holds too, an object of its own (vm_map_wire_stabilize_entry_object): the kernel wrote the islands
+	 * into that one, the programs saw the first one, empty, and not one branch was ever written (fetch87 to fetch90).
+	 */
+	vm_object_lock(object);
+	object->copy_strategy = MEMORY_OBJECT_COPY_NONE;
+	VM_OBJECT_SET_TRUE_SHARE(object, TRUE);
+	vm_object_unlock(object);
 	flags.vmkf_no_copy_on_read = 1;
 	flags.vmkf_range_id = KMEM_RANGE_ID_DATA_SHARED;
 	if (vm_map_enter(kernel_map, &address, ISLE_BYTES, 0, flags, object, 0, FALSE, VM_PROT_READ | VM_PROT_WRITE,
@@ -99,6 +108,14 @@ isle_make(struct isle *isle, uint64_t at)
 		return false;
 	}
 	bzero((void *)address, ISLE_BYTES);             /* (0 is an undefined instruction) */
+	vm_object_lock(object);
+	vm_page_t page = vm_page_lookup(object, 0);
+	const bool same = page != VM_PAGE_NULL && VM_PAGE_GET_PHYS_PAGE(page) == pmap_find_phys(kernel_pmap, address);
+	vm_object_unlock(object);
+	if (!same) {
+		printf("a64emu: islands: the kernel's mapping has another memory than the programs' will: none\n");
+		return false;                           /* (left as it is, wired: once in a boot, and it cannot happen) */
+	}
 	isle->at = at;
 	isle->words = (uint32_t *)address;
 	isle->used = 0;

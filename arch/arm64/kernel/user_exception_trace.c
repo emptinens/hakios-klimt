@@ -338,6 +338,28 @@ ustacks_task(task_t task, struct proc *proc)
 }
 
 /*
+ * A program that iOS ends for not answering in time (0x8badf00d), from exit_with_reason() while its threads still are where
+ * they were: the first ones, the main thread before all, which is the one that did not answer.
+ */
+void ustacks_hung(task_t task, struct proc *proc);
+
+void
+ustacks_hung(task_t task, struct proc *proc)
+{
+	static uint32_t busy, done;
+	const uint32_t threads = ustacks_threads;
+
+	if (os_atomic_load(&done, relaxed) >= 6 || !os_atomic_cmpxchg(&busy, 0, 1, acquire)) {
+		return;
+	}
+	os_atomic_inc(&done, relaxed);
+	ustacks_threads = 8;
+	ustacks_task(task, proc);
+	ustacks_threads = threads;
+	os_atomic_store(&busy, 0, release);
+}
+
+/*
  * ustacks_now("top"): the processes that have had the processor since this was last asked (the
  * first time: since boot), each with its share of that time. A system that feels slow is either
  * busy -- this says with what -- or waiting for something, and the two look the same on the screen.

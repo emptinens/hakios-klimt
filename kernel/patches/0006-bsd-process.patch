@@ -1040,7 +1040,7 @@ diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
  
  	KERNEL_DEBUG_CONSTANT(BSDDBG_CODE(DBG_BSD_PROC, BSD_PROC_EXITREASON_CREATE) | DBG_FUNC_NONE,
  	    proc_getpid(p), reason_namespace,
-@@ -1647,6 +1662,17 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+@@ -1647,6 +1662,22 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
  	int error = 0;
  	bool proc_exiting = false;
  
@@ -1053,6 +1053,11 @@ diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
 +		    proc_best_name(p), proc_getpid(p), WTERMSIG(rv), exit_reason->osr_namespace, exit_reason->osr_code,
 +		    (void *)VM_KERNEL_UNSLIDE(__builtin_return_address(0)));
 +		loader_log_line(line);
++		if (exit_reason->osr_code == 0x8badf00d) {      /* (it did not answer in time: what its threads wait for) */
++			extern void ustacks_hung(task_t task, struct proc *proc);
++
++			ustacks_hung(task, p);
++		}
 +	}
 +
  #if DEVELOPMENT || DEBUG
