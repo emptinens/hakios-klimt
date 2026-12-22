@@ -6,6 +6,7 @@
  *   mali=2      wakes GPUEB via GHPM sequence and checks MFG0 power status
  *   mali=3      sends GPUFREQ POWER_ON IPI over MBOX0 and reads GPU_ID / SHADER_PRESENT
  */
+#include <sys/sysctl.h>
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
@@ -543,6 +544,12 @@ mali_dvfs_account(uint32_t fstack_khz, int32_t temp, uint32_t longest_us, bool w
 	began = now;
 }
 
+/* kern.hakios.gpu_opp_limit=ROW: no clock above that row of the GPUEB's table (0: none; 7 1430, 20 1092, 30 832, 43 494 MHz):
+ * what a slower clock saves in heat and costs in frames is measured with it, over ssh */
+static int mali_opp_limit;
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_INT(_kern_hakios, OID_AUTO, gpu_opp_limit, CTLFLAG_RW | CTLFLAG_LOCKED, &mali_opp_limit, 0, "the fastest row of the GPU's clock table that may be asked for");
+
 /*
  * A look at the clock, every 100 ms: util_pct of that time the GPU had work, the longest piece of which took longest_us.
  * woken: a frame came while the clock was at the idle floor, and does not wait for the next look (at 364 MHz it takes three
@@ -624,6 +631,9 @@ hakios_mali_dvfs_tick(uint32_t util_pct, uint32_t longest_us, bool woken)
 		}
 	}
 
+	if (mali_opp_limit > 0 && min_opp < (uint32_t)mali_opp_limit) {
+		min_opp = (uint32_t)mali_opp_limit;
+	}
 	mali_dvfs_account(fstack, temp_raw, longest_us, woken, want_opp < min_opp);
 	if (want_opp < min_opp) {
 		want_opp = min_opp;

@@ -1,6 +1,6 @@
 diff -ru a/src/common-session.c b/src/common-session.c
---- a/src/common-session.c	2026-07-23 14:00:00.000000000 +0300
-+++ b/src/common-session.c	2026-11-12 14:44:05.987336603 +0300
+--- a/src/common-session.c
++++ b/src/common-session.c
 @@ -68,9 +68,11 @@
  	/* Sets it to lowdelay */
  	update_channel_prio();
@@ -50,8 +50,8 @@ diff -ru a/src/common-session.c b/src/common-session.c
  		char *passwd_crypt = pw->pw_passwd;
  #ifdef HAVE_SHADOW_H
 diff -ru a/src/svr-auth.c b/src/svr-auth.c
---- a/src/svr-auth.c	2026-07-23 14:00:00.000000000 +0300
-+++ b/src/svr-auth.c	2026-11-12 14:44:05.960041421 +0300
+--- a/src/svr-auth.c
++++ b/src/svr-auth.c
 @@ -312,6 +312,12 @@
  		usershell = "/bin/sh";
  	}
@@ -65,3 +65,38 @@ diff -ru a/src/svr-auth.c b/src/svr-auth.c
  	/* check the shell is valid. If /etc/shells doesn't exist, getusershell()
  	 * should return some standard shells like "/bin/sh" and "/bin/csh" (this
  	 * is platform-specific) */
+@@ -504,11 +510,18 @@
+ 	/* We can only change uid/gid as root ... */
+ 	if (getuid() == 0) {
+ 
++#ifdef HAKIOS_SHELL
++		/* hakios: root stays root. Its groups come through the directory service, which may not run: said, not fatal */
++		if (setgid(ses.authstate.pw_gid) < 0 || initgroups(ses.authstate.pw_name, ses.authstate.pw_gid) < 0) {
++			dropbear_log(LOG_WARNING, "root's groups are not set: %s", strerror(errno));
++		}
++#else
+ 		if ((setgid(ses.authstate.pw_gid) < 0) ||
+ 			(initgroups(ses.authstate.pw_name, 
+ 						ses.authstate.pw_gid) < 0)) {
+ 			dropbear_exit("Error changing user group");
+ 		}
++#endif
+ 
+ #if DROPBEAR_SVR_DROP_PRIVS
+ 		/* Retain utmp saved group so that wtmp/utmp can be written */
+diff -ru a/src/svr-authpubkey.c b/src/svr-authpubkey.c
+--- a/src/svr-authpubkey.c
++++ b/src/svr-authpubkey.c
+@@ -624,6 +624,12 @@
+ 		TRACE(("wrong ownership"))
+ 	}
+ 	/* check permissions - don't want group or others +w */
++#ifdef HAKIOS_SHELL
++	/* hakios: iOS ships / itself as 775 root:wheel, on a volume that is mounted read only; everything below it is checked */
++	if (strcmp(filename, "/") == 0) {
++		filestat.st_mode &= ~S_IWGRP;
++	}
++#endif
+ 	if (filestat.st_mode & (S_IWGRP | S_IWOTH)) {
+ 		badperm = 1;
+ 		TRACE(("wrong perms"))
