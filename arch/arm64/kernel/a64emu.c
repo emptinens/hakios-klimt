@@ -36,7 +36,8 @@ bool hakios_a64emu(arm_context_t *context);
 /* a64emu_isles.c: FEAT_CSSC's instructions in the shared cache overwritten with a branch to what does the same */
 extern bool hakios_isles_put(uint64_t pc, uint32_t instr);
 extern bool hakios_isles_was(uint64_t pc, uint32_t *instr);
-extern uint64_t hakios_isles_stat[4];
+extern uint64_t hakios_isles_stat[4], hakios_isles_why[6];
+extern uint32_t hakios_isles_last[2];
 
 /*
  * What the exception vector does by itself (a64emu_fast.h, locore.s): the instructions entered here, by their address,
@@ -415,6 +416,10 @@ fast_report(void)
 	    "again after their page came back; %llu times left as it is\n", (unsigned long long)fast, (unsigned long long)slow,
 	    (unsigned long long)hakios_isles_stat[0], (unsigned long long)hakios_isles_stat[2],
 	    (unsigned long long)hakios_isles_stat[1], (unsigned long long)hakios_isles_stat[3]);
+	printf("a64emu: left: %llu of a form not made, %llu table full, %llu no island near, %llu island not seen, %llu page not "
+	    "writable, %llu another word there; last %#x at word %#x\n", (unsigned long long)hakios_isles_why[0],
+	    (unsigned long long)hakios_isles_why[1], (unsigned long long)hakios_isles_why[2], (unsigned long long)hakios_isles_why[3],
+	    (unsigned long long)hakios_isles_why[4], (unsigned long long)hakios_isles_why[5], hakios_isles_last[0], hakios_isles_last[1]);
 }
 
 bool

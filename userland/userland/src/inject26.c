@@ -534,18 +534,32 @@ input_thread(__unused void *arg)
 		return NULL;
 	}
 	sleep(3);                       /* let backboardd get as far as starting its event server */
-	for (unsigned i = 0; screen == NULL && i < sizeof(types) / sizeof(types[0]); i++) {
+	/*
+	 * Until it is made: on a boot busier than the others the server was not ready yet and answered neither type of client
+	 * (fetch88), and a phone asked for once and no more stayed without touches for the whole run.
+	 */
+	for (unsigned i = 0; screen == NULL; i++) {
+		const int type = types[i % (sizeof(types) / sizeof(types[0]))];
+
+		if (i >= 2 && i % 2 == 0) {
+			if (i == 2) {
+				dispatch_semaphore_signal(input_services_made); /* who waits for the services is not held up */
+			}
+			sleep(1);
+		}
 		/* this waits until the server (this very program) answers */
-		client = IOHIDEventSystemClientCreateWithType(NULL, types[i], NULL);
-		if (client == NULL) {
-			say("hakios: input: no HID client of type %d\n", types[i]);
-			continue;
+		client = IOHIDEventSystemClientCreateWithType(NULL, type, NULL);
+		if (client != NULL) {
+			IOHIDEventSystemClientScheduleWithDispatchQueue(client, dispatch_queue_create("hakios.input", NULL));
+			screen = make_service(client, "HakiOS touch screen", HID_PAGE_DIGITIZER, HID_USAGE_TOUCH_SCREEN, true);
 		}
-		IOHIDEventSystemClientScheduleWithDispatchQueue(client, dispatch_queue_create("hakios.input", NULL));
-		screen = make_service(client, "HakiOS touch screen", HID_PAGE_DIGITIZER, HID_USAGE_TOUCH_SCREEN, true);
-		if (screen == NULL) {
-			say("hakios: input: a HID client of type %d may not create services\n", types[i]);
+		if (screen == NULL && (i < 4 || i % 20 == 0)) {
+			say("hakios: input: %s of type %d (try %u): asking again\n", client == NULL ? "no HID client" :
+			    "no touch screen service from a HID client", type, i + 1);
+		} else if (screen != NULL && i > 0) {
+			say("hakios: input: the touch screen service was made at try %u\n", i + 1);
 		}
+		/* (a client without a service is left as it is: its queue may still hold work of its) */
 	}
 	if (screen != NULL) {
 		buttons = make_service(client, "HakiOS buttons", HID_PAGE_CONSUMER, HID_USAGE_CONSUMER_CONTROL, false);

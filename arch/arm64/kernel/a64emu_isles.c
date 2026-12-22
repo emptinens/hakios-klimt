@@ -63,6 +63,9 @@ static unsigned isle_count;
 static struct isle_site *isle_sites;
 static uint32_t isle_site_count;
 uint64_t hakios_isles_stat[4];                          /* places, written again, words, places left as they are */
+uint64_t hakios_isles_why[6];                           /* why left: enum isle_why */
+uint32_t hakios_isles_last[2];                          /* the last one left: the instruction, its place (words from the base) */
+enum isle_why { WHY_FORM, WHY_FULL, WHY_FAR, WHY_UNSEEN, WHY_PAGE, WHY_OTHER };
 
 void hakios_isles_map(vm_shared_region_t region, vm_map_t map, int count, struct _sr_file_mappings *files);
 bool hakios_isles_put(uint64_t pc, uint32_t instr);
@@ -253,6 +256,7 @@ isle_place(struct isle_site *site, uint64_t offset, uint32_t instr, bool dead)
 	int64_t nearest = ISLE_REACH;
 
 	if (count == 0 || isle_site_count >= SITES / 4 * 3) {
+		hakios_isles_why[count == 0 ? WHY_FORM : WHY_FULL]++;
 		return false;
 	}
 	for (unsigned i = 0; i < isle_count; i++) {
@@ -265,6 +269,7 @@ isle_place(struct isle_site *site, uint64_t offset, uint32_t instr, bool dead)
 		}
 	}
 	if (best == ISLES) {
+		hakios_isles_why[WHY_FAR]++;
 		return false;
 	}
 	struct isle *isle = &isles[best];
@@ -289,7 +294,7 @@ isle_place(struct isle_site *site, uint64_t offset, uint32_t instr, bool dead)
 static bool
 isle_exchange(uint64_t pc, uint32_t instr, uint32_t branch)
 {
-	bool done = false;
+	bool done = false, seen = false;
 
 	disable_preemption();
 	pmap_paddr_t physical = pmap_find_pa(vm_map_pmap(current_map()), pc);
@@ -297,12 +302,16 @@ isle_exchange(uint64_t pc, uint32_t instr, uint32_t branch)
 		uint32_t *word = (uint32_t *)phystokv(physical);
 
 		/* (should the page have become another one meanwhile, it does not have this instruction at this place) */
-		if (mmu_kvtop_wpreflight((vm_offset_t)word) != 0 && os_atomic_cmpxchg(word, instr, branch, release)) {
+		seen = mmu_kvtop_wpreflight((vm_offset_t)word) != 0;
+		if (seen && os_atomic_cmpxchg(word, instr, branch, release)) {
 			InvalidatePoU_IcacheRegion((vm_offset_t)word, sizeof(*word));
 			done = true;
 		}
 	}
 	enable_preemption();
+	if (!done) {
+		hakios_isles_why[seen ? WHY_OTHER : WHY_PAGE]++;        /* (the lock is held) */
+	}
 	return done;
 }
 
@@ -335,10 +344,16 @@ hakios_isles_put(uint64_t pc, uint32_t instr)
 		/* (the branch goes nowhere the caller cannot follow it) */
 		if (copyin((user_addr_t)(start + to), &first, sizeof(first)) == 0 && first == isle->words[site->where & 0xffffU]) {
 			done = isle_exchange(pc, instr, isle_branch(offset, to));
+		} else {
+			hakios_isles_why[WHY_UNSEEN]++;
 		}
 		hakios_isles_stat[1] += known && done;
 	}
-	hakios_isles_stat[3] += !done;
+	if (!done) {
+		hakios_isles_stat[3]++;
+		hakios_isles_last[0] = instr;
+		hakios_isles_last[1] = (uint32_t)(offset >> 2);
+	}
 	lck_mtx_unlock(&isles_lock);
 	return done;
 }
