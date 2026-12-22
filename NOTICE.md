@@ -34,6 +34,10 @@ from what that driver does, not from its code.
 
 ## Other ports of Darwin to phones
 
+[ios-hyper](https://github.com/melvincarroz/ios-hyper) (iOS 27 on the Xiaomi 17 Pro Max, the same HakiOS tree and licences): the wallpaper gallery's
+own layout and the poster snapshots as PNG -- `components/wallpaper/inject_snapformat.c`, `inject_heicpng.c` and the editor's
+and the gallery's parts of `inject_poster.c` are its files.
+
 What other ports found about Darwin's own side -- what its daemons ask a driver and what they do with the answer --
 is credited where it is used, in the comment beside the code and in the commit: the OnePlus Nord 2 (MediaTek) port of
 iOS, `frxncyyy/ios-denniz`, branch `nord2-port-20261116` (its kernel pieces under APSL-2.0, its own credits in its
