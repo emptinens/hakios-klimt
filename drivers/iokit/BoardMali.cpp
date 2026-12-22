@@ -62,6 +62,8 @@ void hakios_mali_poll(void);
 void hakios_mali_dump(unsigned c, unsigned queue, const char *why);
 void hakios_mali_hang(unsigned c);
 int hakios_mali_hung(unsigned c);
+int hakios_mali_waits_turn(unsigned c);
+void hakios_mali_sched_say(void);
 uint64_t hakios_mali_cycles(void);
 bool hakios_mali_dvfs_tick(uint32_t util_pct, uint32_t longest_us, bool woken);
 void loader_log_line(const char * line);
@@ -75,7 +77,7 @@ void HakiosMaliStart(void);
 #define MALI_POINTS             256u            /* more than the jobs in flight (groupSubmit: 200) */
 #define MALI_ARRAY_MAX          64u     /* elements of one obj_array / handle array taken at a time */
 #define MALI_USER_VA_END        (1ull << 47)
-#define MALI_CLIENT_SLOTS       7u      /* = MALI_CLIENTS in mali.c: the clients the GPU serves at once (slot c = CSG slot c, AS c + 1) */
+#define MALI_CLIENT_SLOTS       24u     /* = MALI_CLIENTS in mali.c, whose scheduler gives their groups the hardware's seven slots by turns */
 #define MALI_SHOWN_WAIT_MS      16u     /* longest a submission waits if the display is copying its surface */
 #define MALI_DVFS_PERIOD_MS     100u
 #define MALI_DVFS_WOKEN_MS      30u     /* ... and the look after the one a frame asked for */
@@ -145,6 +147,8 @@ statPrint(void)
 		    (uint32_t) statUs(gStat.whoseTicks[0][2]), (uint32_t) statUs(gStat.whoseTicks[1][0]),
 		    (uint32_t) statUs(gStat.whoseTicks[1][1]), (uint32_t) statUs(gStat.whoseTicks[1][2]));
 	}
+	/* (said whatever the lines above come to: how many programs share the GPU, and what sharing costs) */
+	hakios_mali_sched_say();
 	gStat.subwaits = gStat.irqwakes = 0;
 	gStat.subwaitTicks = 0;
 	gStat.submits = gStat.cleans = gStat.waits = 0;
@@ -387,8 +391,8 @@ class HakiosMaliUserClient : public IOUserClient
 {
 	OSDeclareDefaultStructors(HakiosMaliUserClient);
 
-	bool                    fOwner;         /* this client holds a GPU client slot (fClient) */
-	unsigned                fClient;        /* the slot: its CSG slot, its AS (fClient + 1), its queues' doorbells */
+	bool                    fOwner;         /* this client holds one of the GPU's clients (fClient) */
+	unsigned                fClient;        /* its number in mali.c: its page tables, its group (0: the window server) */
 	bool                    fVm;
 	bool                    fGroup;
 	uint32_t                fGroupQueues;
@@ -470,12 +474,12 @@ HakiosMaliUserClient::start(IOService * provider)
 	slot = hakios_mali_client_open(strcmp(name, "backboardd") == 0);
 	if (slot < 0) {
 		IOLockUnlock(gMaliLock);
-		IOLog("HakiosMali: refused a client, all %u slots in use, proc=%s\n", MALI_CLIENT_SLOTS, name);
+		IOLog("HakiosMali: refused a client, all %u clients in use, proc=%s\n", MALI_CLIENT_SLOTS, name);
 		return false;
 	}
 	fClient = (unsigned) slot;
 	fOwner = true;
-	IOLog("HakiosMali: client open, slot %u, proc=%s\n", fClient, name);
+	IOLog("HakiosMali: client open, client %u, proc=%s\n", fClient, name);
 	IOLockUnlock(gMaliLock);
 	return true;
 }
@@ -766,6 +770,11 @@ watchStall(unsigned c, unsigned queue, uint64_t slept)
 		return;
 	}
 	uint64_t us = statUs(now - gWatch[c].since);
+	/* (a group that waits for its turn among many is not stuck; for ever is another matter) */
+	const bool turn = hakios_mali_waits_turn(c) != 0;
+	if (turn && us < 10000000ull) {
+		return;
+	}
 	if (us > 1000000ull && !gWatch[c].dumped) {
 		gWatch[c].dumped = true;
 		hakios_mali_dump(c, queue, "fence waited 1 s");
@@ -1418,10 +1427,11 @@ HakiosMaliUserClient::heapCreate(struct drm_panthor_tiler_heap_create * r)
 		return kIOReturnBadArgument;
 	}
 	/*
-	 * Boot-arg mali_heap_chunks=N (default 32): at least N chunks from the start. The late DATA_INVALID faults in the
-	 * heap came with 5 chunks and no TILER_OOM ever seen (grows=0): this tests whether the heap runs out unnoticed.
+	 * Boot-arg mali_heap_chunks=N: at least N chunks from the start. The late DATA_INVALID faults in the heap came with
+	 * 5 chunks and no TILER_OOM ever seen (grows=0): whether the heap runs out unnoticed is not known. The window server
+	 * has 32 (64 MB of wired memory), the others, of which there are many, 12.
 	 */
-	uint32_t initial = 32;
+	uint32_t initial = fClient == 0 ? 32 : 12;
 	(void) PE_parse_boot_argn("mali_heap_chunks", &initial, sizeof(initial));
 	if (initial < r->initial_chunk_count) {
 		initial = r->initial_chunk_count;

@@ -217,12 +217,69 @@ surfaceMemoryClear(thread_call_param_t unused0 __unused, thread_call_param_t unu
  * 14192640), and pictures of just the panel's bytes are others', never shown by themselves: more than a page over, and
  * less than 1 MB, is taken (MiniIOSurfaceWhole(), from the framebuffer with fb_direct), or 0 */
 #define SURFACE_WHOLE_MOST      8
+/*
+ * Memory for CoreAnimation's three (and one while they are made anew) is taken when the framebuffer starts: later there were
+ * no three pieces of 14 MB left in one (2 made, 2 failed), and one frame in three was copied. `memory` is held here for
+ * good; it is free when nobody else holds it.
+ */
+#define SURFACE_WHOLE_READY     4
 static vm_size_t        gSurfaceWhole;
+static IOLock *         gSurfaceWholeLock;
+static IOBufferMemoryDescriptor * gSurfaceWholeReady[SURFACE_WHOLE_READY];
 
 void
-MiniIOSurfaceWhole(vm_size_t bytes)
+MiniIOSurfaceWhole(vm_size_t bytes, vm_size_t exactly)
 {
+	unsigned made = 0;
+
+	if (gSurfaceWhole != 0) {
+		return;
+	}
+	gSurfaceWholeLock = IOLockAlloc();
+	for (unsigned i = 0; i < SURFACE_WHOLE_READY && gSurfaceWholeLock != NULL; i++) {
+		gSurfaceWholeReady[i] = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+		    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryHostPhysicallyContiguous, PAGE_SIZE + exactly, PAGE_SIZE);
+		made += gSurfaceWholeReady[i] != NULL;
+	}
 	gSurfaceWhole = bytes;
+	IOLog("MiniIOSurface: %u pieces of %llu bytes ready for frames the panel reads itself\n", made, (uint64_t) PAGE_SIZE + exactly);
+}
+
+/* One of the pieces above for a surface of `bytes` (with its state page), all zeroes; NULL: none free, or not that size. */
+static IOBufferMemoryDescriptor *
+surfaceWholeTake(vm_size_t bytes)
+{
+	IOBufferMemoryDescriptor * memory = NULL;
+
+	if (gSurfaceWhole == 0 || gSurfaceWholeLock == NULL) {
+		return NULL;
+	}
+	IOLockLock(gSurfaceWholeLock);
+	for (unsigned i = 0; i < SURFACE_WHOLE_READY && memory == NULL; i++) {
+		if (gSurfaceWholeReady[i] != NULL && gSurfaceWholeReady[i]->getRetainCount() == 1 &&
+		    gSurfaceWholeReady[i]->getCapacity() == bytes) {
+			memory = gSurfaceWholeReady[i];
+			memory->retain();
+		}
+	}
+	IOLockUnlock(gSurfaceWholeLock);
+	if (memory != NULL) {
+		bzero(memory->getBytesNoCopy(), bytes);
+		surfaceMemoryWriteBack(memory->getBytesNoCopy(), bytes);
+	}
+	return memory;
+}
+
+/* Is it one of them? Then the last hold but ours going makes it free again. */
+static bool
+surfaceWholeIs(IOBufferMemoryDescriptor * memory)
+{
+	for (unsigned i = 0; i < SURFACE_WHOLE_READY; i++) {
+		if (gSurfaceWholeReady[i] == memory) {
+			return true;
+		}
+	}
+	return false;
 }
 
 /* Where BYTES of a surface's pixels are in physical memory if they are in one piece there; 0 if not, or if not ours. */
@@ -243,9 +300,12 @@ MiniIOSurfacePhysical(MiniIOSurface * s, vm_size_t bytes)
 static IOBufferMemoryDescriptor *
 surfaceMemory(vm_size_t bytes)
 {
-	IOBufferMemoryDescriptor * memory = NULL;
+	IOBufferMemoryDescriptor * memory = surfaceWholeTake(bytes);
 	bool clear = false;
 
+	if (memory != NULL) {
+		return memory;
+	}
 	if (bytes >= SURFACE_KEEP_FROM && gSurfaceKeptLock != NULL) {
 		IOLockLock(gSurfaceKeptLock);
 		for (int pass = 0; pass < 2 && memory == NULL; pass++) {
@@ -309,6 +369,10 @@ surfaceMemoryBack(IOBufferMemoryDescriptor * memory)
 {
 	IOBufferMemoryDescriptor * evicted = NULL;
 
+	if (surfaceWholeIs(memory)) {
+		memory->release();
+		return;
+	}
 	if (memory->getCapacity() >= SURFACE_KEEP_FROM && memory->getRetainCount() != 1) {
 		OSIncrementAtomic(&gSurfacesNotKept[0]);
 	}

@@ -2018,9 +2018,12 @@ csf_c6_user_vm(uint64_t *pgd, volatile uint32_t *glb_in, const volatile uint32_t
 /*
  * ---- The kernel side of HakiosMali (drivers/iokit/BoardMali.cpp) ----------------------------------
  *
- * Up to MALI_CLIENTS clients. Client c has its own user address space (AS c + 1), CSG slot c (the firmware's
- * slots, from their GCB, c < ncsg) and up to three queues (CS0..2). Each queue has its own user doorbell page
- * (MALI_DB_USER_MAX pages in all, shared by the clients). The shape is panthor's: a queue's ring is the kernel's, mapped in the user
+ * Up to MALI_CLIENTS clients, each with its own page tables, one group of up to three queues (CS0..2), its own suspend
+ * buffers and user I/O pages. The hardware has fewer places: MALI_SLOTS of them, a place being CSG slot s together with
+ * address space s + 1. A client's group sits in a slot while it has one (mali_client.slot); when a client without a slot
+ * has work, the least recently run group that is not running is suspended and gives its slot up, and the newcomer is
+ * started or resumed there ("Slots" below). The window server (client 0) keeps slot 0. Each queue of a group in a slot has
+ * a user doorbell page (MALI_DB_USER_MAX pages in all). The shape is panthor's: a queue's ring is the kernel's, mapped in the user
  * VM at MALI_KVA_*, and a submission is a CALL of a stream in the user's own memory followed by a
  * SYNC_ADD32 of the queue's sequence number. The caller (BoardMali.cpp) serializes every call.
  *
@@ -2043,10 +2046,11 @@ csf_c6_user_vm(uint64_t *pgd, volatile uint32_t *glb_in, const volatile uint32_t
 #define MALI_KVA_HEAP_CHUNKS    0xffff10000000ULL
 #define MALI_HEAP_CHUNKS_MAX    64U
 #define MALI_HEAP_BYTES_MAX     (128ULL << 20)  /* the heap's chunks, initial and grown */
-#define MALI_CLIENTS            7U              /* the most clients the service takes (AS 1..7, CSG slots 0..6) */
+#define MALI_CLIENTS            24U             /* the most clients the service takes (MALI_CLIENT_SLOTS in BoardMali.cpp) */
+#define MALI_SLOTS              7U              /* the groups that sit in the hardware at once (AS 1..7, CSG slots 0..6) */
 #define MALI_CSG_MAX            8U              /* the firmware's CSG slots the service reads (GLB group count, capped) */
 #define MALI_DB_USER_MAX        15U             /* user doorbells: MALI_CSF_KERNEL_DB0 + n * 0x10000, n = 1..15 (in MALI_SIZE 0x480000) */
-#define MALI_FW_IF_BASE         0x4100000ULL    /* a slot's firmware-side buffers in AS0: base + c * MALI_FW_IF_STRIDE */
+#define MALI_FW_IF_BASE         0x4100000ULL    /* client c's firmware-side buffers in AS0: base + c * MALI_FW_IF_STRIDE */
 #define MALI_FW_IF_STRIDE       0x20000ULL
 #define MALI_FW_SUSP_OFF        0x0000ULL       /* suspend buffer, 7 pages */
 #define MALI_FW_PROTM_OFF       0x7000ULL       /* protected-mode suspend buffer, 7 pages */
@@ -2057,7 +2061,6 @@ csf_c6_user_vm(uint64_t *pgd, volatile uint32_t *glb_in, const volatile uint32_t
 struct mali_csg_if {
 	uint64_t in, out;
 	uint64_t cs_in[MALI_API_QUEUES], cs_out[MALI_API_QUEUES];
-	uint64_t susp_va, protm_va;     /* the slot's suspend buffers (AS0) */
 	uint32_t features;              /* group control block: features (0x00) */
 	uint32_t susp_size, protm_size; /* group control block: SUSPEND_SIZE (0x0c), PROTM_SUSPEND_SIZE (0x10), bytes */
 	uint32_t stream_num;            /* group control block: STREAM_NUM (0x14) */
@@ -2070,9 +2073,14 @@ struct mali_api_queue {
 };
 
 struct mali_client {
-	bool open;                      /* the client holds slot c (the caller serializes, see BoardMali.cpp) */
+	bool open;                      /* a program holds client c (the caller serializes, see BoardMali.cpp) */
+	int slot;                       /* the slot its group sits in, -1 none (then a live group is suspended in its own buffers) */
+	uint64_t ran_us;                /* when the group last got the GPU: the one longest without it gives its slot up first */
+	uint32_t wake_fails;            /* resumes that failed one after the other */
 	bool vm_live;
-	bool vm_as_on;                  /* AS c + 1 is programmed in the MMU; false after a recovery reset until re-enabled */
+	bool vm_as_on;                  /* AS slot + 1 is programmed with this client's tables */
+	uint64_t susp_va, protm_va;     /* the group's suspend buffers (AS0) */
+	void *susp_kva, *protm_kva;     /* their memory (client 0's is the boot's own) */
 	struct mali_vm vm;
 	bool group_live;
 	unsigned nqueues;
@@ -2092,7 +2100,8 @@ struct mali_client {
 	uint32_t oom_logged;
 	uint64_t first_submit_us;       /* now_us() at the group's first submit; EP_CURRENT is logged 100 ms after (hakios_mali_poll) */
 	bool ep_cur_logged;
-	uint32_t ep_req;                /* the CSG_EP_REQ written at group create */
+	uint32_t ep_req;                /* the CSG_EP_REQ, without its priority (that is the slot's) */
+	uint32_t allow_c, allow_f;      /* the shader cores its compute and fragment work may use */
 	bool sched_susp;                /* the group is SUSPENDED in the firmware by the host scheduler (mali_sched_run resumes it) */
 };
 
@@ -2101,11 +2110,21 @@ static struct {
 	uint64_t *pgd;                  /* AS0 (MCU) tables, for the interface pages */
 	volatile uint32_t *glb_in;
 	const volatile uint32_t *glb_out;
-	unsigned ncsg;                  /* usable CSG slots (contiguous from 0); client c takes slot c */
+	unsigned ncsg;                  /* usable CSG slots (contiguous from 0) */
+	unsigned nslots;                /* those with an address space of their own: min(ncsg, MALI_SLOTS, AS present) */
+	unsigned nclients;              /* clients with firmware-side buffers */
+	int slot_client[MALI_SLOTS];    /* the client whose group sits in slot s, -1 none */
 	struct mali_csg_if csg[MALI_CSG_MAX];
 	bool db_used[MALI_DB_USER_MAX + 1U];
 	struct mali_client c[MALI_CLIENTS];
 } mali_api;
+
+/* The firmware's interface of the slot client c's group sits in (only while it sits in one) */
+static inline const struct mali_csg_if *
+mali_if(unsigned c)
+{
+	return &mali_api.csg[mali_api.c[c].slot];
+}
 
 /* Write 64-bit CS_INSERT to client c's queue q user input page (pool I/O for c==0, cached kmem + clean for c>0). */
 static void
@@ -2114,6 +2133,21 @@ mali_uin_write64(unsigned c, unsigned q, uint64_t val)
 	volatile uint32_t *p = (volatile uint32_t *)mali_api.c[c].uin_cpu[q];
 	p[0] = (uint32_t)val;
 	p[1] = (uint32_t)(val >> 32);
+	if (c > 0U) {
+		mali_flush_range((const void *)p, 64U);
+	}
+}
+
+/*
+ * Where the CS goes on in its ring when its group is resumed (the user input page's second word, CS_EXTRACT_INIT):
+ * what it had read when it was suspended (panthor: cs_slot_prog_locked).
+ */
+static void
+mali_uin_extract_init(unsigned c, unsigned q, uint64_t val)
+{
+	volatile uint32_t *p = (volatile uint32_t *)mali_api.c[c].uin_cpu[q];
+	p[2] = (uint32_t)val;
+	p[3] = (uint32_t)(val >> 32);
 	if (c > 0U) {
 		mali_flush_range((const void *)p, 64U);
 	}
@@ -2193,11 +2227,11 @@ hakios_mali_vm_create(unsigned c)
 	if (!mali_api.ready || mali_api.c[c].vm_live) {
 		return -1;
 	}
-	if (!mali_vm_init(&mali_api.c[c].vm, c + 1U) || !mali_vm_enable(&mali_api.c[c].vm)) {
+	if (!mali_vm_init(&mali_api.c[c].vm, 0U)) {
 		return -1;
 	}
-	mali_api.c[c].vm_live = true;
-	mali_api.c[c].vm_as_on = true;
+	mali_api.c[c].vm_live = true;           /* (the MMU gets the tables with the group's slot: mali_slot_take) */
+	mali_api.c[c].vm_as_on = false;
 	return 0;
 }
 
@@ -2326,14 +2360,17 @@ mali_as_flush(uint32_t as, uint64_t va, uint64_t size)
 	return 0;
 }
 
-/* AS c + 1 (client c's) LOCK / FLUSH_MEM / UNLOCK over [va, va + size) */
+/* Client c's address space: LOCK / FLUSH_MEM / UNLOCK over [va, va + size). Without a slot the GPU holds nothing of it */
 int
 hakios_mali_vm_flush(unsigned c, uint64_t va, uint64_t size)
 {
 	if (c >= MALI_CLIENTS || !mali_api.c[c].vm_live) {
 		return -1;
 	}
-	return mali_as_flush(c + 1U, va, size);
+	if (!mali_api.c[c].vm_as_on) {
+		return 0;
+	}
+	return mali_as_flush((uint32_t)mali_api.c[c].slot + 1U, va, size);
 }
 
 #define MALI_AS_FAULT_IRQ(as)   ((1U << (as)) | (1U << ((as) + 16U)))  /* MMU_IRQ bits for AS n: page fault, bus fault */
@@ -2441,7 +2478,7 @@ mali_as1_fault_decode(unsigned c, uint64_t addr)
 static bool
 mali_as1_fault_recover(unsigned c, bool *fault_out)
 {
-	const uint32_t as = c + 1U;
+	const uint32_t as = (uint32_t)mali_api.c[c].slot + 1U;
 	uint32_t fs = rd(mali_base + MALI_AS_REG(as, 0x1cU));
 	uint32_t raw = rd(mali_base + MALI_MMU_IRQ_RAWSTAT) & MALI_AS_FAULT_IRQ(as);
 	*fault_out = fs != 0U || raw != 0U;
@@ -2487,10 +2524,10 @@ mali_slot0_terminate_once(unsigned c)
 {
 	uint64_t *pgd = mali_api.pgd;
 	bool ok = true;
-	const uint64_t csg_in_va = mali_api.csg[c].in, csg_out_va = mali_api.csg[c].out;
+	const uint64_t csg_in_va = mali_if(c)->in, csg_out_va = mali_if(c)->out;
 	uint32_t req = csf_read_gpu_u32(pgd, csg_in_va + 0x00U, &ok);
 	csf_write_gpu_u32(pgd, csg_in_va + 0x00U, req & ~0x7U);           /* STATE = TERMINATE (0) */
-	csf_glb_db_toggle(mali_api.glb_in, mali_api.glb_out, c);                  /* GLB_DB_REQ bit c, only that bit */
+	csf_glb_db_toggle(mali_api.glb_in, mali_api.glb_out, (unsigned)mali_api.c[c].slot);                  /* GLB_DB_REQ bit c, only that bit */
 	__asm__ volatile("dsb sy; isb" ::: "memory");
 	wr(mali_base + MALI_CSF_KERNEL_DB0, 1U);
 	uint32_t ack = 0U;
@@ -2517,7 +2554,10 @@ static uint32_t
 mali_api_slot_terminate(unsigned c)
 {
 	bool ok = true;
-	uint32_t ack = csf_read_gpu_u32(mali_api.pgd, mali_api.csg[c].out + 0x00U, &ok);
+	if (mali_api.c[c].slot < 0) {
+		return 0U;                      /* suspended in its own buffers: nothing of it is in the hardware */
+	}
+	uint32_t ack = csf_read_gpu_u32(mali_api.pgd, mali_if(c)->out + 0x00U, &ok);
 	uint32_t st = ack & 0x7U;
 	if (st == 0U || st == 2U) {
 		return 0U;
@@ -2580,26 +2620,23 @@ mali_db_free(unsigned d)
 	}
 }
 
-/* The first free client: an open slot the firmware has (CSG slot c and AS c + 1 present). -1 when there is none */
+/* The first free client; client 0 is the window server's (it alone keeps its slot). -1 when there is none */
 int
 hakios_mali_client_open(int server)
 {
 	if (!mali_api.ready) {
 		return -1;
 	}
-	uint32_t as_present = rd(mali_base + 0x0018U);
-	/* (slot 0 is the window server's: however many programs have the GPU, one that starts again finds room) */
-	for (unsigned c = server ? 0 : 1; c < MALI_CLIENTS && c < mali_api.ncsg; c++) {
-		if (mali_api.c[c].open || (as_present & (1U << (c + 1U))) == 0U) {
-			continue;
+	for (unsigned c = server ? 0 : 1; c < mali_api.nclients; c++) {
+		if (!mali_api.c[c].open) {
+			mali_api.c[c].open = true;
+			return (int)c;
 		}
-		mali_api.c[c].open = true;
-		return (int)c;
 	}
 	return -1;
 }
 
-/* The client's group, heap and VM are gone (the caller has ended them): its slot is free for the next client */
+/* The client's group, heap and VM are gone (the caller has ended them): its number is free for the next client */
 void
 hakios_mali_client_close(unsigned c)
 {
@@ -2627,8 +2664,11 @@ mali_slot_dump(unsigned c, unsigned nqueues)
 	mali_slot_dumps++;
 	uint64_t *pgd = mali_api.pgd;
 	bool ok = true;
-	const uint64_t in = mali_api.csg[c].in, out = mali_api.csg[c].out;
-	const unsigned as = c + 1U;
+	if (mali_api.c[c].slot < 0) {
+		return;
+	}
+	const uint64_t in = mali_if(c)->in, out = mali_if(c)->out;
+	const unsigned as = (unsigned)mali_api.c[c].slot + 1U;
 	hakios_say("mali: slot %u dump CSG_REQ=%#x CSG_ACK=%#x state=%u IRQ_REQ=%#x IRQ_ACK=%#x DB_REQ=%#x DB_ACK=%#x\n", c,
 	    csf_read_gpu_u32(pgd, in + 0x00U, &ok), csf_read_gpu_u32(pgd, out + 0x00U, &ok),
 	    csf_read_gpu_u32(pgd, out + 0x00U, &ok) & 0x7U, csf_read_gpu_u32(pgd, out + 0x0cU, &ok),
@@ -2640,12 +2680,12 @@ mali_slot_dump(unsigned c, unsigned nqueues)
 	    csf_read_gpu_u32(pgd, in + 0x28U, &ok), csf_read_gpu_u32(pgd, in + 0x50U, &ok),
 	    csf_read_gpu_u32(pgd, in + 0x54U, &ok));
 	hakios_say("mali: slot %u dump susp va=%#llx (fw %#llx) protm va=%#llx (fw %#llx)\n", c,
-	    (unsigned long long)mali_api.csg[c].susp_va,
+	    (unsigned long long)mali_api.c[c].susp_va,
 	    (unsigned long long)(((uint64_t)csf_read_gpu_u32(pgd, in + 0x44U, &ok) << 32) | csf_read_gpu_u32(pgd, in + 0x40U, &ok)),
-	    (unsigned long long)mali_api.csg[c].protm_va,
+	    (unsigned long long)mali_api.c[c].protm_va,
 	    (unsigned long long)(((uint64_t)csf_read_gpu_u32(pgd, in + 0x4cU, &ok) << 32) | csf_read_gpu_u32(pgd, in + 0x48U, &ok)));
 	for (unsigned q = 0; q < nqueues && q < MALI_API_QUEUES; q++) {
-		const uint64_t cin = mali_api.csg[c].cs_in[q], cout = mali_api.csg[c].cs_out[q];
+		const uint64_t cin = mali_if(c)->cs_in[q], cout = mali_if(c)->cs_out[q];
 		hakios_say("mali: slot %u cs%u REQ=%#x ACK=%#x CONFIG=%#x ring=%#x%08x size=%#x uin=%#x uout=%#x db=%u extract=%#x\n",
 		    c, q, csf_read_gpu_u32(pgd, cin + 0x00U, &ok), csf_read_gpu_u32(pgd, cout + 0x00U, &ok),
 		    csf_read_gpu_u32(pgd, cin + 0x04U, &ok), csf_read_gpu_u32(pgd, cin + 0x14U, &ok),
@@ -2654,8 +2694,8 @@ mali_slot_dump(unsigned c, unsigned nqueues)
 		    mali_api.c[c].db[q], (uint32_t)mali_uout_read64(c, q));
 	}
 	hakios_say("mali: slot %u glb REQ=%#x ACK=%#x DB_REQ=%#x DB_ACK=%#x bit%u req^ack=%u\n", c, mali_api.glb_in[0],
-	    mali_api.glb_out[0], mali_api.glb_in[2], mali_api.glb_out[2], c,
-	    ((mali_api.glb_in[2] ^ mali_api.glb_out[2]) >> c) & 1U);
+	    mali_api.glb_out[0], mali_api.glb_in[2], mali_api.glb_out[2], as - 1U,
+	    ((mali_api.glb_in[2] ^ mali_api.glb_out[2]) >> (as - 1U)) & 1U);
 	hakios_say("mali: slot %u as%u TRANSTAB=%#llx MEMATTR=%#llx TRANSCFG=%#llx STATUS=%#x FAULTSTATUS=%#x FAULTADDR=%#llx\n",
 	    c, as,
 	    (unsigned long long)(((uint64_t)rd(mali_base + MALI_AS_REG(as, 0x04U)) << 32) | rd(mali_base + MALI_AS_REG(as, 0x00U))),
@@ -2666,22 +2706,32 @@ mali_slot_dump(unsigned c, unsigned nqueues)
 }
 
 /*
- * ---- Host scheduler (time slices between resident CSG groups) ----------------------------------------------------
+ * ---- Host scheduler (time slices between the clients' groups) ----------------------------------------------------
  * The GPU has one tiler, so the firmware gives the endpoints to one group at a time: a second resident group stays
  * at 0 endpoints (EP_REQ echo 0) until the first leaves them. One group is "active" (it holds the endpoints). It keeps
- * them while it has work and its slice (MALI_SCHED_SLICE_US) lasts; when it is idle, or its slice ran out while another
- * group has work, it is SUSPENDED (CSG_REQ state 2) and the next group with work gets them (RESUME, state 3, if it was
- * suspended). Work = a queue whose submitted seqno is not done. Runs only with two or more live groups; under gMaliLock.
+ * them while it has work and its slice lasts; when it is idle, or its slice ran out while another group has work, it is
+ * SUSPENDED (CSG_REQ state 2) and the next group with work gets them (RESUME, state 3, if it was suspended). The window
+ * server comes after every slice of another program, then whoever has been without the GPU longest: however many programs
+ * draw, a frame of the screen waits for one short slice. Work = a queue whose submitted seqno is not done. Runs only with
+ * two or more live groups; under gMaliLock.
  */
 #define MALI_SCHED_TICK_US      2000ULL         /* the tick acts at most this often (polls and submits call it) */
-#define MALI_SCHED_SLICE_US     20000ULL        /* an active group with work keeps the endpoints this long */
+#define MALI_SCHED_SLICE_US     20000ULL        /* an active group with work keeps the endpoints this long ... */
+#define MALI_SCHED_UI_US        12000ULL        /* ... the window server this long when another group has work ... */
+#define MALI_SCHED_APP_US       8000ULL         /* ... and any other this long when the window server has work */
 #define MALI_SCHED_LOG_MAX      20U             /* scheduling actions logged */
 
-static int mali_sched_active = -1;              /* the slot that holds the endpoints, -1 none */
+static int mali_sched_active = -1;              /* the client that holds the endpoints, -1 none */
 static uint64_t mali_sched_since_us;            /* when `mali_sched_active` got them */
 static uint64_t mali_sched_tick_last_us;
 static unsigned mali_sched_logged;
 static unsigned mali_sched_fails_logged;
+static struct { uint32_t switches, parks, us, longest_us; } mali_sched_stat;     /* since the last hakios_mali_sched_stat */
+
+void hakios_mali_hang(unsigned c);
+void hakios_mali_sched_stat(uint32_t out[4]);
+void hakios_mali_sched_say(void);
+int hakios_mali_waits_turn(unsigned c);
 
 static bool
 mali_sched_live(unsigned c)
@@ -2689,7 +2739,7 @@ mali_sched_live(unsigned c)
 	return mali_api.c[c].group_live && !mali_api.c[c].hung;
 }
 
-/* Does slot c have a queue whose submitted seqno is not done yet? */
+/* Does client c have a queue whose submitted seqno is not done yet? */
 static bool
 mali_sched_has_work(unsigned c)
 {
@@ -2702,24 +2752,42 @@ mali_sched_has_work(unsigned c)
 	return false;
 }
 
-/* CSG_REQ state `state` (2 SUSPEND, 3 RESUME) for slot c, through its GLB doorbell; bounded wait (100 ms) for the ack */
+/* Tell the firmware that queue q of client c (in a slot) has work: its kernel doorbell, then its user doorbell */
+static void
+mali_ring(unsigned c, unsigned q)
+{
+	csf_g0_ring_cs(mali_api.pgd, (unsigned)mali_api.c[c].slot, mali_if(c)->in, mali_if(c)->out, mali_api.glb_in,
+	    mali_api.glb_out, q);
+	wr(mali_base + CSF_USER_DB(mali_api.c[c].db[q]), 1U);
+}
+
+/* A short wait for the firmware: it answers within tens of microseconds, less than a sleep and its wakeup take */
+static void
+mali_fw_pause(uint64_t since)
+{
+	if (now_us() - since > 40ULL) {
+		sleep_us(50);
+	}
+}
+
+/* CSG_REQ state `state` (2 SUSPEND, 3 RESUME) for client c's slot, through its GLB doorbell; bounded wait (100 ms) for the ack */
 static bool
 mali_sched_set_state(unsigned c, uint32_t state)
 {
 	bool ok = true;
 	uint64_t *pgd = mali_api.pgd;
-	const uint64_t in = mali_api.csg[c].in, out = mali_api.csg[c].out;
+	const uint64_t in = mali_if(c)->in, out = mali_if(c)->out;
 	uint32_t req = csf_read_gpu_u32(pgd, in + 0x00U, &ok);
 	csf_write_gpu_u32(pgd, in + 0x00U, (req & ~0x7U) | state);
-	csf_glb_db_toggle(mali_api.glb_in, mali_api.glb_out, c);
+	csf_glb_db_toggle(mali_api.glb_in, mali_api.glb_out, (unsigned)mali_api.c[c].slot);
 	__asm__ volatile("dsb sy; isb" ::: "memory");
 	wr(mali_base + MALI_CSF_KERNEL_DB0, 1U);
-	uint64_t deadline = now_us() + 100000ULL;
-	while (now_us() < deadline) {
+	const uint64_t began = now_us();
+	while (now_us() - began < 100000ULL) {
 		if ((csf_read_gpu_u32(pgd, out + 0x00U, &ok) & 0x7U) == state) {
 			return true;
 		}
-		sleep_us(100);
+		mali_fw_pause(began);
 	}
 	return false;
 }
@@ -2738,24 +2806,251 @@ mali_sched_log(const char *reason, int from, int to)
 static void
 mali_sched_fail(const char *what, unsigned c)
 {
-	if (mali_sched_fails_logged < 8U) {
+	if (mali_sched_fails_logged < 12U) {
 		mali_sched_fails_logged++;
-		hakios_say("mali: sched %s failed c=%u uptime=%llu ms\n", what, c, (unsigned long long)mali_uptime_ms());
+		hakios_say("mali: sched %s failed c=%u slot=%d uptime=%llu ms\n", what, c, mali_api.c[c].slot,
+		    (unsigned long long)mali_uptime_ms());
 	}
 }
 
-/* Resume a suspended slot c and ring its queues so the firmware sees the work */
-static bool
-mali_sched_resume(unsigned c)
+/*
+ * ---- Slots: which groups sit in the hardware ---------------------------------------------------------------------
+ * As panthor does it (tick_ctx_apply, group_unbind_locked, group_bind_locked, csg_slot_prog_locked): a group that leaves
+ * its slot has been SUSPENDED, so the firmware has written its state to the group's own suspend buffer; its caches and TLB
+ * entries are flushed and its address space is taken out of the MMU. A group that comes back gets a slot, that slot's
+ * address space with its own tables, its rings and buffers written into the slot's interface, and RESUME.
+ */
+
+/* Client c's group leaves its slot. It must not run: it is suspended, terminated, or was never started */
+static void
+mali_slot_drop(unsigned c)
 {
-	if (!mali_sched_set_state(c, 3U)) {
+	struct mali_client *cl = &mali_api.c[c];
+	bool ok = true;
+
+	if (cl->slot < 0) {
+		return;
+	}
+	const uint32_t as = (uint32_t)cl->slot + 1U;
+	uint32_t irq = csf_read_gpu_u32(mali_api.pgd, mali_if(c)->out + 0x0cU, &ok);
+	csf_write_gpu_u32(mali_api.pgd, mali_if(c)->in + 0x0cU, irq);           /* nothing left to answer for this group */
+	for (unsigned q = 0; q < cl->nqueues; q++) {
+		uint32_t req = csf_read_gpu_u32(mali_api.pgd, mali_if(c)->cs_in[q] + 0x00U, &ok);
+		csf_write_gpu_u32(mali_api.pgd, mali_if(c)->cs_in[q] + 0x00U, req & ~0x7U);      /* STOP: the slot's next group starts clean */
+		mali_db_free(cl->db[q]);
+		cl->db[q] = 0U;
+	}
+	if (cl->vm_as_on) {
+		if (mali_as_flush(as, 0ULL, 1ULL << 48) != 0 || !mali_as_disable(as)) {
+			hakios_say("mali: AS%u of client %u did not answer as it left uptime=%llu ms\n", as, c,
+			    (unsigned long long)mali_uptime_ms());
+		}
+		cl->vm_as_on = false;
+	}
+	mali_api.slot_client[cl->slot] = -1;
+	cl->slot = -1;
+}
+
+/* The group of another client gives its slot up: suspended if it is not yet, its state then in its own buffer */
+static bool
+mali_slot_park(unsigned c)
+{
+	static unsigned logged;
+
+	if (mali_sched_live(c) && !mali_api.c[c].sched_susp) {
+		if (!mali_sched_set_state(c, 2U)) {
+			mali_sched_fail("suspend to park", c);
+			mali_api.c[c].ran_us = now_us();        /* (the next one that needs a slot asks another) */
+			return false;
+		}
+		mali_api.c[c].sched_susp = true;
+		if (mali_sched_active == (int)c) {
+			mali_sched_active = -1;
+		}
+	}
+	if (logged < 16U) {
+		logged++;
+		hakios_say("mali: slot %d: client %u leaves it, work %d uptime=%llu ms\n", mali_api.c[c].slot, c,
+		    mali_sched_live(c) && mali_sched_has_work(c) ? 1 : 0, (unsigned long long)mali_uptime_ms());
+	}
+	mali_slot_drop(c);
+	mali_sched_stat.parks++;
+	return true;
+}
+
+/*
+ * A slot for client c's group, with its address space and doorbells: a free one, or that of the group longest without the
+ * GPU (one without work before one with, never the one that runs). Slot 0 is the window server's. The group is not in it
+ * yet: mali_group_program.
+ */
+static bool
+mali_slot_take(unsigned c)
+{
+	struct mali_client *cl = &mali_api.c[c];
+	int s = -1;
+
+	if (cl->slot >= 0) {
+		return true;
+	}
+	if (c == 0U) {
+		s = 0;
+	} else {
+		for (unsigned i = 1; i < mali_api.nslots && s < 0; i++) {
+			if (mali_api.slot_client[i] < 0) {
+				s = (int)i;
+			}
+		}
+		if (s < 0) {
+			int out = -1;
+			bool out_work = true;
+			for (unsigned i = 1; i < mali_api.nslots; i++) {
+				const unsigned o = (unsigned)mali_api.slot_client[i];
+				const bool work = mali_sched_live(o) && mali_sched_has_work(o);
+				if (work && mali_sched_active == (int)o) {
+					continue;
+				}
+				if (out < 0 || (out_work && !work) ||
+				    (work == out_work && mali_api.c[o].ran_us < mali_api.c[out].ran_us)) {
+					out = (int)o;
+					out_work = work;
+				}
+			}
+			if (out < 0) {
+				return false;
+			}
+			s = mali_api.c[out].slot;
+			if (!mali_slot_park((unsigned)out)) {
+				return false;
+			}
+		}
+	}
+	for (unsigned q = 0; q < cl->nqueues; q++) {
+		cl->db[q] = (uint16_t)mali_db_alloc();
+		if (cl->db[q] == 0U) {
+			while (q-- > 0U) {
+				mali_db_free(cl->db[q]);
+				cl->db[q] = 0U;
+			}
+			hakios_say("mali: no free user doorbell (client %u)\n", c);
+			return false;
+		}
+	}
+	cl->slot = s;
+	mali_api.slot_client[s] = (int)c;
+	cl->vm.as = (unsigned)s + 1U;
+	wr(mali_base + MALI_MMU_IRQ_CLEAR, MALI_AS_FAULT_IRQ(cl->vm.as));       /* (a fault of the slot's last group) */
+	if (!mali_vm_enable(&cl->vm)) {
+		hakios_say("mali: AS%u of client %u not enabled uptime=%llu ms\n", cl->vm.as, c,
+		    (unsigned long long)mali_uptime_ms());
+		mali_slot_drop(c);
 		return false;
 	}
-	for (unsigned q = 0; q < mali_api.c[c].nqueues; q++) {
-		csf_g0_ring_cs(mali_api.pgd, c, mali_api.csg[c].in, mali_api.csg[c].out, mali_api.glb_in, mali_api.glb_out, q);
-		wr(mali_base + CSF_USER_DB(mali_api.c[c].db[q]), 1U);
-	}
+	cl->vm_as_on = true;
 	return true;
+}
+
+/*
+ * Write client c's group into its slot's interface and START (state 1) or RESUME (state 3) it: each queue's ring, user I/O
+ * and doorbell, the cores, the address space, the suspend buffers. Bounded wait (100 ms) for the firmware's answer.
+ */
+static bool
+mali_group_program(unsigned c, uint32_t state)
+{
+	struct mali_client *cl = &mali_api.c[c];
+	const struct mali_csg_if *g = mali_if(c);
+	const unsigned slot = (unsigned)cl->slot;
+	uint64_t *pgd = mali_api.pgd;
+	bool ok = true;
+
+	for (unsigned q = 0; q < MALI_API_QUEUES; q++) {
+		const uint64_t in = g->cs_in[q], out = g->cs_out[q];
+		uint32_t ack0 = csf_read_gpu_u32(pgd, out + 0x00U, &ok);
+		if (q >= cl->nqueues) {
+			csf_write_gpu_u32(pgd, in + 0x00U, ack0 & 0x80000000U);             /* STOP */
+			continue;
+		}
+		const uint64_t ring_va = MALI_KVA_RING + (uint64_t)q * MALI_API_RING_SIZE;
+		mali_uin_extract_init(c, q, state == 3U ? mali_uout_read64(c, q) : 0ULL);
+		csf_write_gpu_u32(pgd, in + 0x10U, (uint32_t)ring_va);
+		csf_write_gpu_u32(pgd, in + 0x14U, (uint32_t)(ring_va >> 32));
+		csf_write_gpu_u32(pgd, in + 0x18U, MALI_API_RING_SIZE);
+		for (uint32_t off = CS_IN_HEAP_START; off < CS_IN_HEAP_END + 8U; off += 4U) {
+			csf_write_gpu_u32(pgd, in + off, 0U);   /* only the answer to a TILER_OOM sets them */
+		}
+		csf_write_gpu_u32(pgd, in + 0x30U, (uint32_t)cl->uin_va[q]);
+		csf_write_gpu_u32(pgd, in + 0x34U, (uint32_t)(cl->uin_va[q] >> 32));
+		csf_write_gpu_u32(pgd, in + 0x38U, (uint32_t)cl->uout_va[q]);
+		csf_write_gpu_u32(pgd, in + 0x3cU, (uint32_t)(cl->uout_va[q] >> 32));
+		csf_write_gpu_u32(pgd, in + 0x04U, ((uint32_t)cl->db[q] << 8) | 0U);    /* the queue's user doorbell */
+		for (uint32_t off = 0x40U; off <= 0x54U; off += 4U) {
+			csf_write_gpu_u32(pgd, in + off, 0U);
+		}
+		csf_write_gpu_u32(pgd, in + 0x0cU, 0xffffffffU);
+		csf_write_gpu_u32(pgd, in + 0x00U, (ack0 & (0x80000000U | CS_REQ_TILER_OOM)) | 0x1500U | 1U); /* START + SYNC_WAIT + BIT12 + EMPTY (r49) */
+	}
+	/*
+	 * CSG_EP_REQ: compute endpoints [7:0], fragment [15:8], tiler [19:16] (one), priority [31:28].
+	 * Higher value = higher priority (panthor: PANTHOR_GROUP_PRIORITY_REALTIME = 3 is the top enum value).
+	 * Slot 0 (backboardd) gets 15, slot s gets 15 - s, so every slot has a distinct priority.
+	 */
+	const uint32_t ep_req = cl->ep_req | ((15U - slot) << 28);
+	csf_write_gpu_u32(pgd, g->in + 0x20U, cl->allow_c);
+	csf_write_gpu_u32(pgd, g->in + 0x24U, 0U);
+	csf_write_gpu_u32(pgd, g->in + 0x28U, cl->allow_f);
+	csf_write_gpu_u32(pgd, g->in + 0x2cU, 0U);
+	csf_write_gpu_u32(pgd, g->in + 0x30U, 1U);
+	csf_write_gpu_u32(pgd, g->in + 0x34U, ep_req);
+	csf_write_gpu_u32(pgd, g->in + 0x54U, 0U);                         /* ITER_TRACE_CONFIG (panthor csg input +0x54) */
+	csf_write_gpu_u32(pgd, g->in + 0x50U, slot + 1U);                  /* the slot's address space */
+	csf_write_gpu_u32(pgd, g->in + 0x40U, (uint32_t)cl->susp_va);
+	csf_write_gpu_u32(pgd, g->in + 0x44U, (uint32_t)(cl->susp_va >> 32));
+	csf_write_gpu_u32(pgd, g->in + 0x48U, (uint32_t)cl->protm_va);
+	csf_write_gpu_u32(pgd, g->in + 0x4cU, (uint32_t)(cl->protm_va >> 32));
+	csf_write_gpu_u32(pgd, g->in + 0x04U, 0xffffffffU);
+	/* EP_REQ must be visible in the slot's own input page before the EP_CFG toggle below */
+	if (csf_read_gpu_u32(pgd, g->in + 0x34U, &ok) != ep_req) {
+		hakios_say("mali: slot %u EP_REQ readback %#x != written %#x (write not visible)\n", slot,
+		    csf_read_gpu_u32(pgd, g->in + 0x34U, &ok), ep_req);
+	}
+	uint32_t csg_ack0 = csf_read_gpu_u32(pgd, g->out + 0x00U, &ok);
+	uint32_t csg_req = (csg_ack0 & ~0x17U) | ((csg_ack0 & 0x10U) ^ 0x10U) | state;
+	csf_write_gpu_u32(pgd, g->in + 0x00U, csg_req);
+	/* the start is a GLB doorbell for this slot (GLB_DB_REQ bit s), not slot 0's: slot 0's bit woke nothing in slot s */
+	for (unsigned q = 0; q < cl->nqueues; q++) {
+		csf_g0_ring_cs(pgd, slot, g->in, g->out, mali_api.glb_in, mali_api.glb_out, q);
+	}
+	const uint64_t began = now_us();
+	while (now_us() - began < 100000ULL) {
+		uint32_t csg_ack = csf_read_gpu_u32(pgd, g->out + 0x00U, &ok);
+		uint32_t cs_ack = csf_read_gpu_u32(pgd, g->cs_out[0] + 0x00U, &ok);
+		if ((csg_ack & 0x17U) == (csg_req & 0x17U) && (state == 3U || (cs_ack & 0x7U) == 1U)) {
+			return true;
+		}
+		mali_fw_pause(began);
+	}
+	return false;
+}
+
+/* Client c's suspended group gets the endpoints: resumed where it is, or put into a slot first. Its queues are rung */
+static bool
+mali_sched_wake(unsigned c)
+{
+	struct mali_client *cl = &mali_api.c[c];
+	const bool up = cl->slot >= 0 ? mali_sched_set_state(c, 3U) : (mali_slot_take(c) && mali_group_program(c, 3U));
+
+	if (up) {
+		for (unsigned q = 0; q < cl->nqueues; q++) {
+			mali_ring(c, q);
+		}
+		cl->sched_susp = false;
+		cl->wake_fails = 0;
+		return true;
+	}
+	mali_sched_fail("resume", c);
+	if (++cl->wake_fails >= 3U) {
+		hakios_mali_hang(c);            /* its fences end, and the program makes a new group */
+	}
+	return false;
 }
 
 /* One scheduling decision (see the block comment). `force` skips the MALI_SCHED_TICK_US gate (a submit to a suspended group) */
@@ -2763,7 +3058,7 @@ static void
 mali_sched_run(bool force)
 {
 	unsigned live = 0;
-	for (unsigned c = 0; c < MALI_CLIENTS; c++) {
+	for (unsigned c = 0; c < mali_api.nclients; c++) {
 		live += mali_sched_live(c) ? 1U : 0U;
 	}
 	if (live < 2U) {
@@ -2780,16 +3075,17 @@ mali_sched_run(bool force)
 		a = -1;
 		mali_sched_active = -1;
 	}
-	bool a_busy = a >= 0 && mali_sched_has_work((unsigned)a);
-	if (a_busy && now - mali_sched_since_us < MALI_SCHED_SLICE_US) {
+	const bool a_busy = a >= 0 && mali_sched_has_work((unsigned)a);
+	const bool ui_work = mali_sched_live(0) && mali_sched_has_work(0);
+	const uint64_t slice = a == 0 ? MALI_SCHED_UI_US : (ui_work ? MALI_SCHED_APP_US : MALI_SCHED_SLICE_US);
+	if (a_busy && now - mali_sched_since_us < slice) {
 		return;                         /* its slice has not run out */
 	}
-	/* the next live slot with work after a (slot 0 first when nothing is active) */
-	unsigned base = a < 0 ? MALI_CLIENTS - 1U : (unsigned)a;
-	int w = -1;
-	for (unsigned i = 1U; i <= MALI_CLIENTS && w < 0; i++) {
-		unsigned c = (base + i) % MALI_CLIENTS;
-		if ((int)c != a && mali_sched_live(c) && mali_sched_has_work(c)) {
+	/* the window server, unless it has just had its turn; then the live client with work longest without the GPU */
+	int w = a != 0 && ui_work ? 0 : -1;
+	for (unsigned c = 1; w != 0 && c < mali_api.nclients; c++) {
+		if ((int)c != a && mali_sched_live(c) && mali_sched_has_work(c) &&
+		    (w < 0 || mali_api.c[c].ran_us < mali_api.c[w].ran_us)) {
 			w = (int)c;
 		}
 	}
@@ -2797,32 +3093,32 @@ mali_sched_run(bool force)
 		return;                         /* nobody else wants the endpoints */
 	}
 	const char *reason = a < 0 ? "start" : (a_busy ? "slice" : "idle");
-	for (unsigned s = 0; s < MALI_CLIENTS; s++) {
-		if ((int)s != w && mali_sched_live(s) && !mali_api.c[s].sched_susp) {
-			if (!mali_sched_set_state(s, 2U)) {
-				mali_sched_fail("suspend", s);
+	for (unsigned s = 0; s < mali_api.nslots; s++) {
+		const int o = mali_api.slot_client[s];
+		if (o >= 0 && o != w && mali_sched_live((unsigned)o) && !mali_api.c[o].sched_susp) {
+			if (!mali_sched_set_state((unsigned)o, 2U)) {
+				mali_sched_fail("suspend", (unsigned)o);
 				return;
 			}
-			mali_api.c[s].sched_susp = true;
+			mali_api.c[o].sched_susp = true;
 		}
 	}
+	mali_api.c[w].ran_us = now;
 	if (mali_api.c[w].sched_susp) {
-		if (!mali_sched_resume((unsigned)w)) {
-			mali_sched_fail("resume", (unsigned)w);
+		if (!mali_sched_wake((unsigned)w)) {
 			mali_sched_active = -1;
 			return;
 		}
-		mali_api.c[w].sched_susp = false;
 	} else {
 		bool ok = true;
 		uint64_t *pgd = mali_api.pgd;
-		const uint64_t csg_in = mali_api.csg[w].in, csg_out = mali_api.csg[w].out;
+		const uint64_t csg_in = mali_if((unsigned)w)->in, csg_out = mali_if((unsigned)w)->out;
 		uint32_t fw_ep = csf_read_gpu_u32(pgd, csg_out + 0x14U, &ok);
 		if (fw_ep == 0U) {
 			uint32_t ack0 = csf_read_gpu_u32(pgd, csg_out + 0x00U, &ok);
 			uint32_t req = (ack0 & ~0x17U) | ((ack0 & 0x10U) ^ 0x10U) | (ack0 & 0x7U);
 			csf_write_gpu_u32(pgd, csg_in + 0x00U, req);
-			csf_glb_db_toggle(mali_api.glb_in, mali_api.glb_out, (unsigned)w);
+			csf_glb_db_toggle(mali_api.glb_in, mali_api.glb_out, (unsigned)mali_api.c[w].slot);
 			__asm__ volatile("dsb sy; isb" ::: "memory");
 			wr(mali_base + MALI_CSF_KERNEL_DB0, 1U);
 			uint64_t deadline = now_us() + 50000ULL;
@@ -2834,17 +3130,26 @@ mali_sched_run(bool force)
 			}
 			fw_ep = csf_read_gpu_u32(pgd, csg_out + 0x14U, &ok);
 			if (fw_ep == 0U && mali_sched_set_state((unsigned)w, 2U)) {
-				(void)mali_sched_resume((unsigned)w);
+				mali_api.c[w].sched_susp = true;
+				if (!mali_sched_wake((unsigned)w)) {
+					mali_sched_active = -1;
+					return;
+				}
 			}
 		}
 		for (unsigned q = 0; q < mali_api.c[w].nqueues; q++) {
-			csf_g0_ring_cs(pgd, (unsigned)w, csg_in, csg_out, mali_api.glb_in, mali_api.glb_out, q);
-			wr(mali_base + CSF_USER_DB(mali_api.c[w].db[q]), 1U);
+			mali_ring((unsigned)w, q);
 		}
 	}
 	mali_sched_log(reason, a, w);
 	mali_sched_active = w;
 	mali_sched_since_us = now_us();
+	const uint32_t us = (uint32_t)(mali_sched_since_us - now);
+	mali_sched_stat.switches++;
+	mali_sched_stat.us += us;
+	if (us > mali_sched_stat.longest_us) {
+		mali_sched_stat.longest_us = us;
+	}
 }
 
 /* A group went away: if one live group is left and it is suspended, resume it (it is the only one that needs the endpoints) */
@@ -2853,7 +3158,7 @@ mali_sched_alone(void)
 {
 	int only = -1;
 	unsigned live = 0;
-	for (unsigned c = 0; c < MALI_CLIENTS; c++) {
+	for (unsigned c = 0; c < mali_api.nclients; c++) {
 		if (mali_sched_live(c)) {
 			live++;
 			only = (int)c;
@@ -2866,15 +3171,44 @@ mali_sched_alone(void)
 		return;
 	}
 	if (mali_api.c[only].sched_susp) {
-		if (!mali_sched_resume((unsigned)only)) {
-			mali_sched_fail("resume-alone", (unsigned)only);
+		if (!mali_sched_wake((unsigned)only)) {
 			return;
 		}
-		mali_api.c[only].sched_susp = false;
 		mali_sched_log("alone", -1, only);
 	}
 	mali_sched_active = only;
 	mali_sched_since_us = now_us();
+}
+
+/* Since the last call: changes of the running group, groups put out of their slot, the time that took, the longest (us) */
+void
+hakios_mali_sched_stat(uint32_t out[4])
+{
+	out[0] = mali_sched_stat.switches;
+	out[1] = mali_sched_stat.parks;
+	out[2] = mali_sched_stat.us;
+	out[3] = mali_sched_stat.longest_us;
+	memset(&mali_sched_stat, 0, sizeof(mali_sched_stat));
+}
+
+void
+hakios_mali_sched_say(void)
+{
+	static unsigned lines;
+	uint32_t s[4];
+
+	hakios_mali_sched_stat(s);
+	if (s[0] != 0U && lines < 60U) {
+		lines++;
+		hakios_say("mali: turns in 5 s: %u, %u with a change of slot, %u us in all, the longest %u us\n", s[0], s[1], s[2], s[3]);
+	}
+}
+
+/* Is client c's group waiting for its turn (suspended by the scheduler)? Its fences then stand still without a fault of its own */
+int
+hakios_mali_waits_turn(unsigned c)
+{
+	return mali_sched_live(c) && mali_api.c[c].sched_susp ? 1 : 0;
 }
 
 int
@@ -2886,55 +3220,10 @@ hakios_mali_group_create(unsigned c, unsigned nqueues, uint64_t compute_mask, ui
 	if (!mali_api.ready || !mali_api.c[c].vm_live || mali_api.c[c].group_live || nqueues == 0 || nqueues > MALI_API_QUEUES) {
 		return -1;
 	}
-	const uint64_t csg_in_va = mali_api.csg[c].in, csg_out_va = mali_api.csg[c].out;
 	const uint64_t leaf_rw = 0x65bULL | (1ULL << 54);
 	mali_api.c[c].hung = false;
 	mali_api.c[c].sched_susp = false;
-	for (unsigned q = 0; q < nqueues; q++) {
-		mali_api.c[c].db[q] = (uint16_t)mali_db_alloc();
-		if (mali_api.c[c].db[q] == 0U) {
-			while (q-- > 0U) {
-				mali_db_free(mali_api.c[c].db[q]);
-			}
-			hakios_say("mali: api group create: no free user doorbell (client %u)\n", c);
-			return -1;
-		}
-	}
-
-	/*
-	 * The slot must not be running when a new group is started in it: a START on a running slot is not
-	 * answered (seen: the third client in a boot timed out). Whatever the last client left, terminate it.
-	 * No recovery here: a group that is not live blocking its slot refuses this start only.
-	 */
-	{
-		uint32_t state = csf_read_gpu_u32(pgd, csg_out_va + 0x00U, &ok) & 0x7U;
-		if (state == 1U || state == 3U) {
-			uint32_t now = mali_slot0_terminate_once(c);
-			hakios_say("mali: api group create: slot %u was running (state %u), now state %u\n", c, state, now);
-			if (now != 0U && now != 2U) {
-				for (unsigned q = 0; q < nqueues; q++) {
-					mali_db_free(mali_api.c[c].db[q]);
-					mali_api.c[c].db[q] = 0U;
-				}
-				hakios_say("mali: slot %u stuck; group refused (no reset)\n", c);
-				return -1;
-			}
-		}
-	}
-
-	/* a recovery in the slot check marked the previous group hung; no group is live here, so the new one starts clean */
-	mali_api.c[c].hung = false;
-
-	/* After a recovery reset AS1 is off in the MMU: re-enable it with the client's existing tables */
-	if (!mali_api.c[c].vm_as_on) {
-		if (!mali_vm_enable(&mali_api.c[c].vm)) {
-			hakios_say("mali: api AS1 re-enable timed out uptime=%llu ms\n", (unsigned long long)mali_uptime_ms());
-			return -1;
-		}
-		mali_api.c[c].vm_as_on = true;
-		hakios_say("mali: api AS1 re-enabled with the existing tables uptime=%llu ms\n",
-		    (unsigned long long)mali_uptime_ms());
-	}
+	mali_api.c[c].wake_fails = 0;
 
 	if (mali_api.c[c].sync == NULL) {
 		mali_api.c[c].sync = (volatile uint32_t *)mali_kmem_alloc(MALI_PAGE_SIZE);
@@ -2957,18 +3246,9 @@ hakios_mali_group_create(unsigned c, unsigned nqueues, uint64_t compute_mask, ui
 			return -1;
 		}
 	}
-	(void)hakios_mali_vm_flush(c, MALI_KVA_RING, 0x200000ULL);
 	memset((void *)mali_api.c[c].sync, 0, MALI_PAGE_SIZE);
 	mali_flush_range((const void *)mali_api.c[c].sync, MALI_PAGE_SIZE);
-
-	for (unsigned q = 0; q < MALI_API_QUEUES; q++) {
-		const uint64_t in = mali_api.csg[c].cs_in[q], out = mali_api.csg[c].cs_out[q];
-		uint32_t ack0 = csf_read_gpu_u32(pgd, out + 0x00U, &ok);
-		if (q >= nqueues) {
-			csf_write_gpu_u32(pgd, in + 0x00U, ack0 & 0x80000000U);             /* STOP */
-			continue;
-		}
-		const uint64_t ring_va = MALI_KVA_RING + (uint64_t)q * MALI_API_RING_SIZE;
+	for (unsigned q = 0; q < nqueues; q++) {
 		memset((void *)mali_api.c[c].q[q].ring, 0, MALI_API_RING_SIZE);
 		mali_flush_range((const void *)mali_api.c[c].q[q].ring, MALI_API_RING_SIZE);
 		mali_api.c[c].q[q].insert = 0;
@@ -2979,99 +3259,62 @@ hakios_mali_group_create(unsigned c, unsigned nqueues, uint64_t compute_mask, ui
 			mali_flush_range((const void *)mali_api.c[c].uin_cpu[q], MALI_PAGE_SIZE);
 			mali_flush_range((const void *)mali_api.c[c].uout_cpu[q], MALI_PAGE_SIZE);
 		}
-		csf_write_gpu_u32(pgd, in + 0x10U, (uint32_t)ring_va);
-		csf_write_gpu_u32(pgd, in + 0x14U, (uint32_t)(ring_va >> 32));
-		csf_write_gpu_u32(pgd, in + 0x18U, MALI_API_RING_SIZE);
-		for (uint32_t off = CS_IN_HEAP_START; off < CS_IN_HEAP_END + 8U; off += 4U) {
-			csf_write_gpu_u32(pgd, in + off, 0U);   /* only the answer to a TILER_OOM sets them */
-		}
-		csf_write_gpu_u32(pgd, in + 0x30U, (uint32_t)mali_api.c[c].uin_va[q]);
-		csf_write_gpu_u32(pgd, in + 0x34U, (uint32_t)(mali_api.c[c].uin_va[q] >> 32));
-		csf_write_gpu_u32(pgd, in + 0x38U, (uint32_t)mali_api.c[c].uout_va[q]);
-		csf_write_gpu_u32(pgd, in + 0x3cU, (uint32_t)(mali_api.c[c].uout_va[q] >> 32));
-		csf_write_gpu_u32(pgd, in + 0x04U, ((uint32_t)mali_api.c[c].db[q] << 8) | 0U);   /* the queue's user doorbell */
-		for (uint32_t off = 0x40U; off <= 0x54U; off += 4U) {
-			csf_write_gpu_u32(pgd, in + off, 0U);
-		}
-		csf_write_gpu_u32(pgd, in + 0x0cU, 0xffffffffU);
-		csf_write_gpu_u32(pgd, in + 0x00U, (ack0 & (0x80000000U | CS_REQ_TILER_OOM)) | 0x1500U | 1U); /* START + SYNC_WAIT + BIT12 + EMPTY (r49) */
-		hakios_say("mali: slot %u cs %u in=%#llx out=%#llx\n", c, q, (unsigned long long)in, (unsigned long long)out);
 	}
 
 	uint32_t present = rd(mali_base + MALI_SHADER_PRESENT_LO);
 	uint32_t n_compute = 0, n_fragment = 0;
-	uint32_t allow_c = mali_api_cores(compute_mask, present, max_compute, &n_compute);
-	uint32_t allow_f = mali_api_cores(fragment_mask, present, max_fragment, &n_fragment);
-	/*
-	 * CSG_EP_REQ: compute endpoints [7:0], fragment [15:8], tiler [19:16] (one), priority [31:28].
-	 * Higher value = higher priority (panthor: PANTHOR_GROUP_PRIORITY_REALTIME = 3 is the top enum value).
-	 * Slot 0 (backboardd) gets 15, slot c gets 15 - c, so every slot has a distinct priority.
-	 */
-	uint32_t prio = (c < 16U) ? (15U - c) : 0U;
-	uint32_t ep_req = (n_compute & 0xffU) | ((n_fragment & 0xffU) << 8) | (1U << 16) | (prio << 28);
-	mali_api.c[c].ep_req = ep_req;
-	csf_write_gpu_u32(pgd, csg_in_va + 0x20U, allow_c);
-	csf_write_gpu_u32(pgd, csg_in_va + 0x24U, 0U);
-	csf_write_gpu_u32(pgd, csg_in_va + 0x28U, allow_f);
-	csf_write_gpu_u32(pgd, csg_in_va + 0x2cU, 0U);
-	csf_write_gpu_u32(pgd, csg_in_va + 0x30U, 1U);
-	csf_write_gpu_u32(pgd, csg_in_va + 0x34U, ep_req);
-	csf_write_gpu_u32(pgd, csg_in_va + 0x54U, 0U);                         /* ITER_TRACE_CONFIG (panthor csg input +0x54) */
-	csf_write_gpu_u32(pgd, csg_in_va + 0x50U, c + 1U);                         /* AS1 */
-	csf_write_gpu_u32(pgd, csg_in_va + 0x40U, (uint32_t)mali_api.csg[c].susp_va);
-	csf_write_gpu_u32(pgd, csg_in_va + 0x44U, (uint32_t)(mali_api.csg[c].susp_va >> 32));
-	csf_write_gpu_u32(pgd, csg_in_va + 0x48U, (uint32_t)mali_api.csg[c].protm_va);
-	csf_write_gpu_u32(pgd, csg_in_va + 0x4cU, (uint32_t)(mali_api.csg[c].protm_va >> 32));
-	csf_write_gpu_u32(pgd, csg_in_va + 0x04U, 0xffffffffU);
-	/* EP_REQ must be visible in slot c's own input page before the EP_CFG toggle below */
-	if (csf_read_gpu_u32(pgd, csg_in_va + 0x34U, &ok) != ep_req) {
-		hakios_say("mali: slot %u EP_REQ readback %#x != written %#x (write not visible)\n", c,
-		    csf_read_gpu_u32(pgd, csg_in_va + 0x34U, &ok), ep_req);
-	}
-	hakios_say("mali: slot %u GCB features=%#x suspend_size=%#x protm_suspend_size=%#x stream_num=%u\n", c,
-	    mali_api.csg[c].features, mali_api.csg[c].susp_size, mali_api.csg[c].protm_size, mali_api.csg[c].stream_num);
-	uint32_t csg_ack0 = csf_read_gpu_u32(pgd, csg_out_va + 0x00U, &ok);
-	uint32_t csg_req = (csg_ack0 & ~0x17U) | ((csg_ack0 & 0x10U) ^ 0x10U) | 1U;
-	csf_write_gpu_u32(pgd, csg_in_va + 0x00U, csg_req);
-	/* the start is a GLB doorbell for this slot (GLB_DB_REQ bit c), not slot 0's: slot 0's bit woke nothing in slot c */
-	csf_g0_ring_cs(pgd, c, csg_in_va, csg_out_va, mali_api.glb_in, mali_api.glb_out, 0U);
+	mali_api.c[c].allow_c = mali_api_cores(compute_mask, present, max_compute, &n_compute);
+	mali_api.c[c].allow_f = mali_api_cores(fragment_mask, present, max_fragment, &n_fragment);
+	mali_api.c[c].ep_req = (n_compute & 0xffU) | ((n_fragment & 0xffU) << 8) | (1U << 16);
 
-	uint64_t deadline = now_us() + 100000ULL;
-	for (unsigned i = 0; i < 1000U && now_us() < deadline; i++) {
-		uint32_t csg_ack = csf_read_gpu_u32(pgd, csg_out_va + 0x00U, &ok);
-		uint32_t cs_ack = csf_read_gpu_u32(pgd, mali_api.csg[c].cs_out[0] + 0x00U, &ok);
-		if ((csg_ack & 0x17U) == (csg_req & 0x17U) && (cs_ack & 0x7U) == 1U) {
-			mali_api.c[c].group_live = true;
-			mali_api.c[c].nqueues = nqueues;
-			if (mali_sched_active < 0) {
-				mali_sched_active = (int)c;
-				mali_sched_since_us = now_us();
+	mali_api.c[c].nqueues = nqueues;
+	if (!mali_slot_take(c)) {
+		mali_api.c[c].nqueues = 0;
+		hakios_say("mali: api group create: no slot for client %u\n", c);
+		return -1;
+	}
+	/*
+	 * The slot must not be running when a new group is started in it: a START on a running slot is not
+	 * answered (seen: the third client in a boot timed out). Whatever the last client left, terminate it.
+	 * No recovery here: a group that is not live blocking its slot refuses this start only.
+	 */
+	{
+		uint32_t state = csf_read_gpu_u32(pgd, mali_if(c)->out + 0x00U, &ok) & 0x7U;
+		if (state == 1U || state == 3U) {
+			uint32_t now = mali_slot0_terminate_once(c);
+			hakios_say("mali: api group create: slot %d was running (state %u), now state %u\n", mali_api.c[c].slot, state,
+			    now);
+			if (now != 0U && now != 2U) {
+				hakios_say("mali: slot %d stuck; group refused (no reset)\n", mali_api.c[c].slot);
+				mali_slot_drop(c);
+				mali_api.c[c].nqueues = 0;
+				return -1;
 			}
-			/* CSG_OUT's EP_REQ (0x14) is what the firmware took of the request; a difference is logged, not a failure */
-			uint32_t ep_fw = csf_read_gpu_u32(pgd, csg_out_va + 0x14U, &ok);
-			uint32_t ep_expected = (n_compute & 0xffU) | ((n_fragment & 0xffU) << 8) | ((n_compute & 0xfU) << 16);
-			if (ep_fw != ep_req && ep_fw != ep_expected && ep_fw != 0x10101U) {
-				hakios_say("mali: api group ep_req not taken (wrote %#x, fw %#x)\n", ep_req, ep_fw);
-			}
-			hakios_say("mali: api group up queues=%u ep_req=%#x allow_c=%#x allow_f=%#x\n", nqueues, ep_req, allow_c,
-			    allow_f);
-			return 0;
 		}
-		sleep_us(100);
+	}
+	if (mali_group_program(c, 1U)) {
+		mali_api.c[c].group_live = true;
+		mali_api.c[c].ran_us = now_us();
+		if (mali_sched_active < 0) {
+			mali_sched_active = (int)c;
+			mali_sched_since_us = now_us();
+		}
+		/* CSG_OUT's EP_REQ (0x14) is what the firmware took of the request; a difference is logged, not a failure */
+		uint32_t ep_fw = csf_read_gpu_u32(pgd, mali_if(c)->out + 0x14U, &ok);
+		hakios_say("mali: api group up client %u slot %d queues=%u ep_req=%#x (fw %#x) allow_c=%#x allow_f=%#x\n", c,
+		    mali_api.c[c].slot, nqueues, mali_api.c[c].ep_req, ep_fw, mali_api.c[c].allow_c, mali_api.c[c].allow_f);
+		return 0;
 	}
 	/*
 	 * The firmware did not take this client's start. Refuse this group only: dump the slot, stop it cleanly (no reset,
-	 * no recovery: the other clients' groups and the GPU are not touched) and give the doorbells back.
+	 * no recovery: the other clients' groups and the GPU are not touched) and give the slot back.
 	 */
 	mali_slot_dump(c, nqueues);
 	(void)mali_slot0_terminate_once(c);
-	for (unsigned q = 0; q < nqueues; q++) {
-		mali_db_free(mali_api.c[c].db[q]);
-		mali_api.c[c].db[q] = 0U;
-	}
+	hakios_say("mali: slot %d start timed out; client %u refused (no reset)\n", mali_api.c[c].slot, c);
+	mali_slot_drop(c);
 	mali_api.c[c].group_live = false;
 	mali_api.c[c].nqueues = 0;
-	hakios_say("mali: slot %u start timed out; refused (no reset)\n", c);
 	return -1;
 }
 
@@ -3085,18 +3328,16 @@ hakios_mali_group_destroy(unsigned c)
 		mali_sched_active = -1;
 	}
 	uint32_t ended = mali_api_slot_terminate(c);
-	for (unsigned q = 0; q < mali_api.c[c].nqueues; q++) {
-		mali_db_free(mali_api.c[c].db[q]);
-	}
-	if (ended != 0U) {
+	if (ended != 0U && mali_api.c[c].slot >= 0) {
 		/* not terminated: try a suspend, so at least it is not running */
-		(void)v11_phase2_suspend(mali_api.pgd, mali_api.csg[c].in, mali_api.csg[c].out, mali_api.csg[c].cs_out[0], mali_api.glb_in, mali_api.glb_out);
+		(void)v11_phase2_suspend(mali_api.pgd, mali_if(c)->in, mali_if(c)->out, mali_if(c)->cs_out[0], mali_api.glb_in, mali_api.glb_out);
 	}
 	{
 		bool ok2 = true;
-		hakios_say("mali: api group destroy terminated=%d CSG_ACK=%#x\n", ended == 0U ? 1 : 0,
-		    csf_read_gpu_u32(mali_api.pgd, mali_api.csg[c].out, &ok2));
+		hakios_say("mali: api group destroy client %u slot %d terminated=%d CSG_ACK=%#x\n", c, mali_api.c[c].slot,
+		    ended == 0U ? 1 : 0, mali_api.c[c].slot < 0 ? 0U : csf_read_gpu_u32(mali_api.pgd, mali_if(c)->out, &ok2));
 	}
+	mali_slot_drop(c);                      /* (the GPU forgets this address space: the unmaps below need no flush of their own) */
 	for (unsigned q = 0; q < mali_api.c[c].nqueues; q++) {
 		for (uint64_t off = 0; off < MALI_API_RING_SIZE; off += MALI_PAGE_SIZE) {
 			(void)hakios_mali_vm_unmap(c, MALI_KVA_RING + (uint64_t)q * MALI_API_RING_SIZE + off);
@@ -3147,8 +3388,9 @@ hakios_mali_group_submit(unsigned c, unsigned queue, uint64_t stream_va, uint32_
 	}
 	mali_uin_write64(c, queue, q->insert);
 	__asm__ volatile("dsb sy; isb" ::: "memory");
-	csf_g0_ring_cs(mali_api.pgd, c, mali_api.csg[c].in, mali_api.csg[c].out, mali_api.glb_in, mali_api.glb_out, queue);
-	wr(mali_base + CSF_USER_DB(mali_api.c[c].db[queue]), 1U);
+	if (mali_api.c[c].slot >= 0) {
+		mali_ring(c, queue);
+	}
 	*seq_out = q->seq;
 	if (mali_api.c[c].sched_susp || (mali_sched_active >= 0 && mali_sched_active != (int)c)) {
 		mali_sched_run(true);           /* this group needs the endpoints now, not at the next tick */
@@ -3176,9 +3418,11 @@ hakios_mali_seq_done(unsigned c, unsigned queue, uint32_t seq)
 	if (!mali_api.c[c].group_live || queue >= mali_api.c[c].nqueues || mali_api.c[c].hung) {
 		return 1;                               /* nothing more will come: what waited on it is over */
 	}
-	uint32_t irq_req = csf_read_gpu_u32(mali_api.pgd, mali_api.csg[c].out + 0x0cU, &ok);
-	if (ok) {
-		csf_write_gpu_u32(mali_api.pgd, mali_api.csg[c].in + 0x0cU, irq_req);
+	if (mali_api.c[c].slot >= 0) {
+		uint32_t irq_req = csf_read_gpu_u32(mali_api.pgd, mali_if(c)->out + 0x0cU, &ok);
+		if (ok) {
+			csf_write_gpu_u32(mali_api.pgd, mali_if(c)->in + 0x0cU, irq_req);
+		}
 	}
 	mali_inval_range((const void *)&mali_api.c[c].sync[queue * 2U], 4U);
 	return (int32_t)(mali_api.c[c].sync[queue * 2U] - seq) >= 0 ? 1 : 0;
@@ -3188,10 +3432,10 @@ uint32_t
 hakios_mali_queue_fatal(unsigned c, unsigned queue)
 {
 	bool ok = true;
-	if (!mali_api.c[c].group_live || queue >= mali_api.c[c].nqueues) {
+	if (!mali_api.c[c].group_live || queue >= mali_api.c[c].nqueues || mali_api.c[c].slot < 0) {
 		return 0;
 	}
-	return csf_read_gpu_u32(mali_api.pgd, mali_api.csg[c].cs_out[queue] + 0x84U, &ok);
+	return csf_read_gpu_u32(mali_api.pgd, mali_if(c)->cs_out[queue] + 0x84U, &ok);
 }
 
 /*
@@ -3453,18 +3697,18 @@ void
 mali_poll_client(unsigned c)
 {
 	bool ok = true;
-	if (!mali_api.c[c].group_live || mali_api.c[c].hung) {
+	if (!mali_api.c[c].group_live || mali_api.c[c].hung || mali_api.c[c].slot < 0) {
 		return;
 	}
 	if (!mali_api.c[c].ep_cur_logged && mali_api.c[c].first_submit_us != 0 && now_us() - mali_api.c[c].first_submit_us >= 100000ULL) {
 		/* CSG_OUT STATUS_EP_CURRENT (0x10) once, 100 ms after the first submit: what the firmware runs the group with */
 		mali_api.c[c].ep_cur_logged = true;
 		hakios_say("mali: api group ep current=%#x (ep_req written %#x, fw ep_req %#x)\n",
-		    csf_read_gpu_u32(mali_api.pgd, mali_api.csg[c].out + 0x10U, &ok), mali_api.c[c].ep_req,
-		    csf_read_gpu_u32(mali_api.pgd, mali_api.csg[c].out + 0x14U, &ok));
+		    csf_read_gpu_u32(mali_api.pgd, mali_if(c)->out + 0x10U, &ok), mali_api.c[c].ep_req,
+		    csf_read_gpu_u32(mali_api.pgd, mali_if(c)->out + 0x14U, &ok));
 	}
 	for (unsigned q = 0; q < mali_api.c[c].nqueues; q++) {
-		const uint64_t in = mali_api.csg[c].cs_in[q], out = mali_api.csg[c].cs_out[q];
+		const uint64_t in = mali_if(c)->cs_in[q], out = mali_if(c)->cs_out[q];
 		uint32_t req = csf_read_gpu_u32(mali_api.pgd, in + 0x00U, &ok);
 		uint32_t ack = csf_read_gpu_u32(mali_api.pgd, out + 0x00U, &ok);
 		if (ok && ((req ^ ack) & CS_REQ_FAULT) != 0U) {
@@ -3483,7 +3727,8 @@ mali_poll_client(unsigned c)
 			    csf_read_gpu_u32(mali_api.pgd, out + 0x88U, &ok));
 			req = (req & ~CS_REQ_FAULT) | (ack & CS_REQ_FAULT);
 			csf_write_gpu_u32(mali_api.pgd, in + 0x00U, req);
-			csf_g0_ring_cs(mali_api.pgd, c, mali_api.csg[c].in, mali_api.csg[c].out, mali_api.glb_in, mali_api.glb_out, q);
+			csf_g0_ring_cs(mali_api.pgd, (unsigned)mali_api.c[c].slot, mali_if(c)->in, mali_if(c)->out, mali_api.glb_in,
+		    mali_api.glb_out, q);
 		}
 		if (!ok || ((req ^ ack) & CS_REQ_TILER_OOM) == 0U) {
 			continue;
@@ -3495,7 +3740,8 @@ mali_poll_client(unsigned c)
 		csf_write_gpu_u32(mali_api.pgd, in + CS_IN_HEAP_END, (uint32_t)ptr);
 		csf_write_gpu_u32(mali_api.pgd, in + CS_IN_HEAP_END + 4U, (uint32_t)(ptr >> 32));
 		csf_write_gpu_u32(mali_api.pgd, in + 0x00U, (req & ~CS_REQ_TILER_OOM) | (ack & CS_REQ_TILER_OOM));
-		csf_g0_ring_cs(mali_api.pgd, c, mali_api.csg[c].in, mali_api.csg[c].out, mali_api.glb_in, mali_api.glb_out, q);
+		csf_g0_ring_cs(mali_api.pgd, (unsigned)mali_api.c[c].slot, mali_if(c)->in, mali_if(c)->out, mali_api.glb_in,
+		    mali_api.glb_out, q);
 		if (mali_api.c[c].oom_logged < 32U) {
 			mali_api.c[c].oom_logged++;
 			uint32_t vt_start = csf_read_gpu_u32(mali_api.pgd, out + CS_OUT_HEAP_VT_START, &ok);
@@ -3511,7 +3757,7 @@ mali_poll_client(unsigned c)
 void
 hakios_mali_poll(void)
 {
-	for (unsigned c = 0; c < MALI_CLIENTS; c++) {
+	for (unsigned c = 0; c < mali_api.nclients; c++) {
 		if (mali_api.c[c].group_live) {
 			mali_poll_client(c);
 		}
@@ -3542,14 +3788,14 @@ static uint32_t mali_stall_logged;
 static void
 mali_slot_stall_dump(unsigned c, unsigned queue)
 {
-	if (c == 0U || c >= MALI_CLIENTS || (mali_stall_logged & (1U << c)) != 0U) {
+	if (c == 0U || c >= MALI_CLIENTS || mali_api.c[c].slot < 0 || (mali_stall_logged & (1U << c)) != 0U) {
 		return;
 	}
 	mali_stall_logged |= 1U << c;
 	bool ok = true;
 	uint64_t *pgd = mali_api.pgd;
-	const uint64_t in = mali_api.csg[c].cs_in[queue], out = mali_api.csg[c].cs_out[queue];
-	const uint64_t csg_in = mali_api.csg[c].in, csg_out = mali_api.csg[c].out;
+	const uint64_t in = mali_if(c)->cs_in[queue], out = mali_if(c)->cs_out[queue];
+	const uint64_t csg_in = mali_if(c)->in, csg_out = mali_if(c)->out;
 	const uint64_t uo = mali_api.c[c].uout_va[queue];
 	uint64_t extract = mali_uout_read64(c, queue);
 	uint64_t ring = ((uint64_t)csf_read_gpu_u32(pgd, in + 0x14U, &ok) << 32) | csf_read_gpu_u32(pgd, in + 0x10U, &ok);
@@ -3570,8 +3816,8 @@ mali_slot_stall_dump(unsigned c, unsigned queue)
 	    csf_read_gpu_u32(pgd, csg_in + 0x08U, &ok), csf_read_gpu_u32(pgd, csg_out + 0x08U, &ok),
 	    csf_read_gpu_u32(pgd, csg_in + 0x0cU, &ok), csf_read_gpu_u32(pgd, csg_out + 0x0cU, &ok));
 	hakios_say("mali: stall c=%u GLB REQ=%#x ACK=%#x DB_REQ=%#x DB_ACK=%#x bit%u req^ack=%u\n", c,
-	    mali_api.glb_in[0], mali_api.glb_out[0], mali_api.glb_in[2], mali_api.glb_out[2], c,
-	    ((mali_api.glb_in[2] ^ mali_api.glb_out[2]) >> c) & 1U);
+	    mali_api.glb_in[0], mali_api.glb_out[0], mali_api.glb_in[2], mali_api.glb_out[2],
+	    (unsigned)mali_api.c[c].slot, ((mali_api.glb_in[2] ^ mali_api.glb_out[2]) >> mali_api.c[c].slot) & 1U);
 }
 
 /*
@@ -3588,14 +3834,20 @@ hakios_mali_dump(unsigned c, unsigned queue, const char *why)
 	if (mali_dumps >= 4U) {
 		return;
 	}
+	if (mali_api.c[c].slot < 0) {
+		mali_dumps++;
+		hakios_say("mali: DUMP %u (%s) client %u has no slot: seq last=%u done=%u active=%d\n", mali_dumps, why, c,
+		    mali_api.c[c].q[queue].seq, hakios_mali_seq_value(c, queue), mali_sched_active);
+		return;
+	}
 	mali_dumps++;
 	uint64_t *pgd = mali_api.pgd;
 	bool ok = true;
-	const uint64_t csg_in = mali_api.csg[c].in, csg_out = mali_api.csg[c].out;
+	const uint64_t csg_in = mali_if(c)->in, csg_out = mali_if(c)->out;
 	hakios_say("mali: DUMP %u (%s) stalled queue=%u seq last=%u done=%u hung=%u\n", mali_dumps, why, queue,
 	    mali_api.c[c].q[queue].seq, hakios_mali_seq_value(c, queue), mali_api.c[c].hung ? 1U : 0U);
 	for (unsigned q = 0; q < mali_api.c[c].nqueues; q++) {
-		const uint64_t in = mali_api.csg[c].cs_in[q], out = mali_api.csg[c].cs_out[q];
+		const uint64_t in = mali_if(c)->cs_in[q], out = mali_if(c)->cs_out[q];
 		uint64_t extract = mali_uout_read64(c, q);
 		hakios_say("mali: DUMP cs%u insert=%#llx extract=%#llx seq=%u req=%#x ack=%#x status_wait=%#x\n", q,
 		    (unsigned long long)mali_api.c[c].q[q].insert, (unsigned long long)extract, mali_api.c[c].q[q].seq,
@@ -3627,7 +3879,8 @@ hakios_mali_dump(unsigned c, unsigned queue, const char *why)
 	    rd(mali_base + MALI_MCU_STATUS), rd(mali_base + MALI_GPU_FAULTSTATUS),
 	    (unsigned long long)(((uint64_t)rd(mali_base + MALI_GPU_FAULTADDR_HI) << 32) | rd(mali_base + MALI_GPU_FAULTADDR_LO)),
 	    rd(mali_base + MALI_SHADER_READY_LO), rd(mali_base + MALI_TILER_READY_LO));
-	for (unsigned as = 0; as <= 1U; as++) {
+	for (unsigned i = 0; i <= 1U; i++) {
+		const unsigned as = i == 0 ? 0U : (unsigned)mali_api.c[c].slot + 1U;
 		hakios_say("mali: DUMP as%u fault=%#x(%#llx)\n", as, rd(mali_base + MALI_AS_REG(as, 0x1cU)),
 		    (unsigned long long)(((uint64_t)rd(mali_base + MALI_AS_REG(as, 0x24U)) << 32) |
 		    rd(mali_base + MALI_AS_REG(as, 0x20U))));
@@ -3655,6 +3908,13 @@ hakios_mali_hang(unsigned c)
 	}
 	uint32_t ended = mali_api_slot_terminate(c);
 	mali_api.c[c].hung = true;
+	if (ended == 0U) {
+		mali_slot_drop(c);
+	}
+	if (mali_sched_active == (int)c) {
+		mali_sched_active = -1;
+	}
+	mali_sched_alone();                     /* (one left, suspended for this one's sake, would wait for ever) */
 	hakios_say("mali: group hung, terminated (slot state %u)\n", ended);
 }
 
@@ -3679,7 +3939,8 @@ hakios_mali_group_wait(unsigned c, unsigned queue, uint32_t seq, uint32_t timeou
 		if ((int32_t)(mali_api.c[c].sync[queue * 2U] - seq) >= 0) {
 			return 0;
 		}
-		uint32_t fatal = csf_read_gpu_u32(mali_api.pgd, mali_api.csg[c].cs_out[queue] + 0x84U, &ok);
+		uint32_t fatal = mali_api.c[c].slot < 0 ? 0U :
+		    csf_read_gpu_u32(mali_api.pgd, mali_if(c)->cs_out[queue] + 0x84U, &ok);
 		if (fatal != 0U) {
 			*fatal_out = fatal;
 			return 2;
@@ -3709,7 +3970,7 @@ mali_api_fw_map(uint64_t *pgd, uint64_t va, void *kva, unsigned pages, uint64_t 
 /*
  * The service's firmware side, after the boot self tests. Every CSG slot the firmware reports is read from its group
  * control block (CSG and CS interface VAs, the stream count), and kept while all its interfaces are there, from slot
- * 0 up. Slot 0 keeps the boot's own buffers (the arguments: its suspend buffers and queue 0..2 user I/O). Slots c >= 1
+ * 0 up. Client 0 keeps the boot's own buffers (the arguments: its suspend buffers and queue 0..2 user I/O). Clients c >= 1
  * get wired kernel memory mapped into AS0 at MALI_FW_IF_BASE + c * MALI_FW_IF_STRIDE: suspend buffers and user I/O.
  * Each client's ring and sequence page are wired too, mapped into the client's own AS by group create.
  */
@@ -3761,63 +4022,81 @@ mali_api_setup(uint64_t *pgd, uint64_t susp0, uint64_t protm0, const uint64_t ui
 		mali_api.ncsg = i + 1U;
 	}
 
-	for (unsigned c = 0; c < mali_api.ncsg && c < MALI_CLIENTS; c++) {
-		struct mali_csg_if *g = &mali_api.csg[c];
+	/* a slot is a CSG slot with an address space of its own */
+	const uint32_t as_present = rd(mali_base + 0x0018U);
+	mali_api.nslots = 0;
+	while (mali_api.nslots < mali_api.ncsg && mali_api.nslots < MALI_SLOTS &&
+	    (as_present & (1U << (mali_api.nslots + 1U))) != 0U) {
+		mali_api.slot_client[mali_api.nslots++] = -1;
+	}
+	/* the firmware writes SUSPEND_SIZE / PROTM_SUSPEND_SIZE bytes into a client's buffers, whatever slot it sits in */
+	uint32_t susp_most = 0;
+	for (unsigned i = 0; i < mali_api.nslots; i++) {
+		susp_most = mali_api.csg[i].susp_size > susp_most ? mali_api.csg[i].susp_size : susp_most;
+		susp_most = mali_api.csg[i].protm_size > susp_most ? mali_api.csg[i].protm_size : susp_most;
+	}
+	for (unsigned c = 0; c < MALI_CLIENTS; c++) {
+		mali_api.c[c].slot = -1;
+	}
+	mali_api.nclients = 0;
+	for (unsigned c = 0; c < MALI_CLIENTS; c++) {
+		struct mali_client *cl = &mali_api.c[c];
 		if (c == 0) {
-			g->susp_va = susp0;
-			g->protm_va = protm0;
+			cl->susp_va = susp0;
+			cl->protm_va = protm0;
 			for (unsigned q = 0; q < MALI_API_QUEUES; q++) {
-				mali_api.c[0].uin_va[q] = uin0[q];
-				mali_api.c[0].uout_va[q] = uout0[q];
-				mali_api.c[0].uin_cpu[q] = uin0_cpu[q];
-				mali_api.c[0].uout_cpu[q] = uout0_cpu[q];
+				cl->uin_va[q] = uin0[q];
+				cl->uout_va[q] = uout0[q];
+				cl->uin_cpu[q] = uin0_cpu[q];
+				cl->uout_cpu[q] = uout0_cpu[q];
 			}
+			mali_api.nclients = 1U;
 			continue;
 		}
+		if (susp_most > MALI_FW_SUSP_PAGES * MALI_PAGE_SIZE) {
+			hakios_say("mali: api: firmware needs suspend buffers of %#x, mapped %#x: one client\n", susp_most,
+			    (unsigned)(MALI_FW_SUSP_PAGES * MALI_PAGE_SIZE));
+			break;
+		}
+		/* (the memory is kept over a recovery, which begins the firmware's tables anew) */
 		const uint64_t base = MALI_FW_IF_BASE + (uint64_t)c * MALI_FW_IF_STRIDE;
-		/* the firmware writes SUSPEND_SIZE / PROTM_SUSPEND_SIZE bytes into these buffers: refuse a slot that needs more */
-		if (g->susp_size > MALI_FW_SUSP_PAGES * MALI_PAGE_SIZE || g->protm_size > MALI_FW_SUSP_PAGES * MALI_PAGE_SIZE) {
-			hakios_say("mali: api slot %u: firmware needs suspend %#x / protm %#x, mapped %#x: slots kept %u\n", c,
-			    g->susp_size, g->protm_size, (unsigned)(MALI_FW_SUSP_PAGES * MALI_PAGE_SIZE), c);
-			mali_api.ncsg = c;
-			break;
+		if (cl->susp_kva == NULL) {
+			cl->susp_kva = mali_kmem_alloc(MALI_FW_SUSP_PAGES * MALI_PAGE_SIZE);
 		}
-		void *susp = mali_kmem_alloc(MALI_FW_SUSP_PAGES * MALI_PAGE_SIZE);
-		void *protm = mali_kmem_alloc(MALI_FW_SUSP_PAGES * MALI_PAGE_SIZE);
-		if (susp == NULL || protm == NULL ||
-		    !mali_api_fw_map(pgd, base + MALI_FW_SUSP_OFF, susp, MALI_FW_SUSP_PAGES, leaf_rw_sh) ||
-		    !mali_api_fw_map(pgd, base + MALI_FW_PROTM_OFF, protm, MALI_FW_SUSP_PAGES, leaf_rw_sh)) {
-			hakios_say("mali: api slot %u: suspend buffers not mapped, %u slots kept\n", c, c);
-			mali_api.ncsg = c;
-			break;
+		if (cl->protm_kva == NULL) {
+			cl->protm_kva = mali_kmem_alloc(MALI_FW_SUSP_PAGES * MALI_PAGE_SIZE);
 		}
-		g->susp_va = base + MALI_FW_SUSP_OFF;
-		g->protm_va = base + MALI_FW_PROTM_OFF;
-		bool all = true;
+		bool all = cl->susp_kva != NULL && cl->protm_kva != NULL &&
+		    mali_api_fw_map(pgd, base + MALI_FW_SUSP_OFF, cl->susp_kva, MALI_FW_SUSP_PAGES, leaf_rw_sh) &&
+		    mali_api_fw_map(pgd, base + MALI_FW_PROTM_OFF, cl->protm_kva, MALI_FW_SUSP_PAGES, leaf_rw_sh);
+		cl->susp_va = base + MALI_FW_SUSP_OFF;
+		cl->protm_va = base + MALI_FW_PROTM_OFF;
 		for (unsigned q = 0; q < MALI_API_QUEUES && all; q++) {
 			const uint64_t uin_va = base + MALI_FW_UIO_OFF + (uint64_t)q * 0x2000ULL;
-			void *uin = mali_kmem_alloc(MALI_PAGE_SIZE), *uout = mali_kmem_alloc(MALI_PAGE_SIZE);
-			if (uin == NULL || uout == NULL || !mali_api_fw_map(pgd, uin_va, uin, 1U, leaf_nc_sh) ||
-			    !mali_api_fw_map(pgd, uin_va + MALI_PAGE_SIZE, uout, 1U, leaf_nc_sh)) {
-				all = false;
-				break;
+			if (cl->uin_cpu[q] == NULL) {
+				cl->uin_cpu[q] = (volatile uint8_t *)mali_kmem_alloc(MALI_PAGE_SIZE);
 			}
-			mali_api.c[c].uin_va[q] = uin_va;
-			mali_api.c[c].uout_va[q] = uin_va + MALI_PAGE_SIZE;
-			mali_api.c[c].uin_cpu[q] = (volatile uint8_t *)uin;
-			mali_api.c[c].uout_cpu[q] = (volatile uint8_t *)uout;
+			if (cl->uout_cpu[q] == NULL) {
+				cl->uout_cpu[q] = (volatile uint8_t *)mali_kmem_alloc(MALI_PAGE_SIZE);
+			}
+			all = cl->uin_cpu[q] != NULL && cl->uout_cpu[q] != NULL &&
+			    mali_api_fw_map(pgd, uin_va, (void *)(uintptr_t)cl->uin_cpu[q], 1U, leaf_nc_sh) &&
+			    mali_api_fw_map(pgd, uin_va + MALI_PAGE_SIZE, (void *)(uintptr_t)cl->uout_cpu[q], 1U, leaf_nc_sh);
+			cl->uin_va[q] = uin_va;
+			cl->uout_va[q] = uin_va + MALI_PAGE_SIZE;
 		}
 		if (!all) {
-			hakios_say("mali: api slot %u: user I/O not mapped, %u slots kept\n", c, c);
-			mali_api.ncsg = c;
+			hakios_say("mali: api client %u: its firmware buffers are not mapped, %u clients kept\n", c, c);
 			break;
 		}
+		mali_api.nclients = c + 1U;
 	}
-	if (mali_api.ncsg > 1U) {
-		(void)mali_as_flush(0U, MALI_FW_IF_BASE, (uint64_t)mali_api.ncsg * MALI_FW_IF_STRIDE);
+	if (mali_api.nclients > 1U) {
+		(void)mali_as_flush(0U, MALI_FW_IF_BASE, (uint64_t)mali_api.nclients * MALI_FW_IF_STRIDE);
 	}
-	mali_api.ready = mali_api.ncsg != 0U;
-	hakios_say("mali: api ready: %u CSG slots\n", mali_api.ncsg);
+	mali_api.ready = mali_api.nslots != 0U;
+	hakios_say("mali: api ready: %u CSG slots, %u used, %u clients (%u of %u firmware tables)\n", mali_api.ncsg, mali_api.nslots,
+	    mali_api.nclients, mali_pt_used, MALI_PT_PAGES_LIMIT);
 }
 
 static void
@@ -4890,14 +5169,9 @@ mali_recover_locked(void)
 	mali_recoveries++;
 	hakios_say("mali: recover start n=%u uptime=%llu ms\n", mali_recoveries, (unsigned long long)mali_uptime_ms());
 	/* every live group is lost with the reset: each client's next group create re-creates its own */
-	bool was_live[MALI_CLIENTS];
+	bool in_slot[MALI_CLIENTS];
 	for (unsigned c = 0; c < MALI_CLIENTS; c++) {
-		was_live[c] = mali_api.c[c].group_live;
-		if (was_live[c]) {
-			for (unsigned q = 0; q < mali_api.c[c].nqueues; q++) {
-				mali_db_free(mali_api.c[c].db[q]);
-			}
-		}
+		in_slot[c] = mali_api.c[c].group_live && mali_api.c[c].slot >= 0;
 		mali_api.c[c].group_live = false;
 		mali_api.c[c].hung = true;
 	}
@@ -4909,7 +5183,7 @@ mali_recover_locked(void)
 	/* 1. stop every CSG slot a client had a group in (the reset below stops the rest) */
 	bool ok = true;
 	for (unsigned c = 0; c < MALI_CLIENTS; c++) {
-		if (was_live[c]) {
+		if (in_slot[c]) {
 			uint32_t st = mali_slot0_terminate_once(c);
 			mali_recover_step("terminate", st == 0U);
 		}
@@ -4923,12 +5197,9 @@ mali_recover_locked(void)
 	}
 	mali_recover_step("heap_free", true);
 
-	/* 3. unmap every client's AS; the reset clears them anyway, so a failure here is logged and not fatal */
+	/* 3. every slot is given up: address space, doorbells; the reset clears the MMU anyway */
 	for (unsigned c = 0; c < MALI_CLIENTS; c++) {
-		if (mali_api.c[c].vm_as_on) {
-			ok = mali_as_disable(c + 1U) && ok;
-			mali_api.c[c].vm_as_on = false;
-		}
+		mali_slot_drop(c);
 	}
 	mali_recover_step("as_disable", ok);
 
@@ -4966,15 +5237,7 @@ mali_recover_locked(void)
 		mali_recover_step("irq", mali_irq_attached);
 	}
 
-	/* every live client's AS back in the MMU, with its tables (each client re-creates its group, as its GET_STATE says) */
-	for (unsigned c = 0; ok && c < MALI_CLIENTS; c++) {
-		if (mali_api.c[c].vm_live) {
-			ok = mali_vm_enable(&mali_api.c[c].vm);
-			mali_api.c[c].vm_as_on = ok;
-			mali_recover_step("as_reenable", ok);
-		}
-	}
-
+	/* (each client makes a new group, as its GET_STATE says, and gets a slot and its address space back with it) */
 	if (!ok) {
 		mali_api.ready = false;
 		hakios_say("mali: recover failed; GPU left off for this boot uptime=%llu ms\n",

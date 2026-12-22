@@ -321,10 +321,12 @@ extern "C" uint64_t hakios_panel_back_pa(void);
 extern "C" bool hakios_panel_te_ticks(uint64_t *last_rise_abs, uint64_t *period_us);
 extern "C" uint8_t * hakios_panel_async_wait_back(uint32_t us_max);
 extern "C" void hakios_panel_async_commit(void);
-extern "C" bool hakios_panel_show_direct(uint64_t pa);
+extern "C" bool hakios_panel_show_direct(uint64_t pa, const void * pixels, size_t bytes, bool force);
+extern "C" bool hakios_panel_direct_proven(void);
 /*
  * Boot-arg fb_direct=1 (klimt; after ios-hyper's for its phone): a frame of one whole-panel layer is not copied, the
- * display reads the surface itself (klimt_panel.c hakios_panel_show_direct). 0, the default: every frame is copied.
+ * display reads the surface itself (klimt_panel.c hakios_panel_show_direct), once the panel's checksum has shown that it
+ * reads there what the copy holds. 2: without that proof. 0, the default: every frame is copied.
  */
 static TUNABLE(uint32_t, gDirect, "fb_direct", 0);
 extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
@@ -944,7 +946,9 @@ IOMobileFramebuffer::start(IOService * provider)
 			}
 			hakios_panel_db_attach(fBase, (uint8_t *) va, pa);
 			if (gDirect) {
-				MiniIOSurfaceWhole((vm_size_t) PAGE_SIZE + size);
+				/* CoreAnimation's own: the rows to the next 64, in pieces of 64 KB, and one more (14483456 bytes here) */
+				MiniIOSurfaceWhole((vm_size_t) PAGE_SIZE + size,
+				    (((vm_size_t) fRowBytes * ((fPanelHeight + 63u) & ~63u) + 0xffff) & ~(vm_size_t) 0xffff) + 0x10000);
 			}
 			IOLog("MiniIOMobileFramebuffer: second panel framebuffer at %#llx (%u KB), write-combined\n",
 			    (unsigned long long) pa, (unsigned) (size >> 10));
@@ -2113,6 +2117,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, const
 	 * The GPU's pixels are what it drew (BoardMali): the GPU's work on each surface is waited for (not longer than
 	 * SWAP_MALI_US; then it is read as it is), and the CPU's cache lines of it are synced before they are read here.
 	 */
+	MiniIOSurface * unsynced = NULL;
 	{
 		uint64_t synced = mach_absolute_time();
 		bool mali = boardHasMali();
@@ -2129,7 +2134,12 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, const
 					    swapWord(swap, SWAP_ID), swapWord(swap, SWAP_SURFACE(layer)), SWAP_MALI_US);
 				}
 			}
-			MiniIOSurfaceCPUSync(surfaces[layer]);
+			/* (a frame the panel will read by itself is not read here: its lines are synced below if it is after all) */
+			if (layer == 0 && gDirect && surfaces[0] != NULL && surfaces[0]->gpuShared != 0 && hakios_panel_direct_proven()) {
+				unsynced = surfaces[0];
+			} else {
+				MiniIOSurfaceCPUSync(surfaces[layer]);
+			}
 		}
 		fStatSync += mach_absolute_time() - synced;
 	}
@@ -2178,7 +2188,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, const
 
 					if (held == s0) {
 						composed = at;
-						direct = hakios_panel_show_direct(pa);
+						direct = hakios_panel_show_direct(pa, s0->pixels(), (size_t) fPanelHeight * fRowBytes, gDirect > 1);
 					}
 					if (direct) {
 						/* the panel has let go of the one before: its transfer was over before this one's began */
@@ -2196,6 +2206,10 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, const
 					}
 				}
 				if (!direct) {
+					if (unsynced != NULL) {
+						MiniIOSurfaceCPUSync(unsynced);
+						unsynced = NULL;
+					}
 					asyncBack = hakios_panel_async_wait_back(PANEL_WAIT_US);
 				}
 				panelled += mach_absolute_time() - at;
@@ -2242,6 +2256,10 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, const
 
 	bool panelHeld = false;
 
+	if (!directFullScreen && unsynced != NULL) {
+		MiniIOSurfaceCPUSync(unsynced);
+		unsynced = NULL;
+	}
 	if (!directFullScreen) {
 		/*
 		 * The panel reads the framebuffer out while its transfer is on the wire: nothing may be written to it then (klimt_panel.c).
@@ -2429,6 +2447,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, const
 	IOLockUnlock(fSwapLock);
 	drawn = mach_absolute_time();
 	if (recorded != NULL) {
+		if (unsynced != NULL && fRecBase != NULL && !fRecDone) {
+			MiniIOSurfaceCPUSync(unsynced);
+		}
 		record(recorded);
 	}
 	fSwapsShown++;

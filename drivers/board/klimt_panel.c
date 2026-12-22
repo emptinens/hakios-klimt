@@ -56,7 +56,8 @@ uint64_t hakios_panel_back_pa(void);
 bool hakios_panel_te_ticks(uint64_t *last_rise_abs, uint64_t *period_us);
 uint8_t * hakios_panel_async_wait_back(uint32_t us_max);
 void hakios_panel_async_commit(void);
-bool hakios_panel_show_direct(uint64_t pa);
+bool hakios_panel_show_direct(uint64_t pa, const void * pixels, size_t bytes, bool force);
+bool hakios_panel_direct_proven(void);
 
 #define PANEL_CTL_MAGIC         0x48434c4bU     /* the shim's refresh control word: "KLCH" */
 #define PANEL_CTL_OWNS          4U              /* offsets in it */
@@ -98,7 +99,7 @@ static LCK_MTX_DECLARE(panel_async_mtx, &panel_grp);    /* never nested with pan
  * Double buffering (boot-arg panel_db, default on): the display engine scans out the address held in one register. The
  * scan reads the first page of each display block below (the OVL, RDMA, MUTEX and WDMA units of the MT6991 display; the
  * addresses are from hakios-klimt/dumps/phone.dts) for the boot framebuffer's address. Exactly one hit: that register
- * (LSB) and the word after it (MSB, bits 32..35) get the second framebuffer's address at each flip, MSB first. The
+ * (LSB) and the one with its bits 32..35 (MSB, PANEL_DB_MSB_OFF on) get the second framebuffer's address at each flip, MSB first. The
  * second framebuffer is below 4 GB (PANEL_DB_BACK_PA), so the MSB register is written as 0. Read-only scan: 24 pages,
  * 1024 words a page, and a deadline.
  */
@@ -109,7 +110,13 @@ static LCK_MTX_DECLARE(panel_async_mtx, &panel_grp);    /* never nested with pan
 #define PANEL_DB_NEAR           16U             /* words either side of a hit looked at for the row pitch */
 #define PANEL_DB_LOGS           16U             /* hits said, at most */
 #define PANEL_DB_DEADLINE_US    50000ULL
-#define PANEL_DB_MSB_OFF        4U              /* the address MSB register is the word after the LSB one (bits 32..35) */
+/*
+ * MediaTek's own driver for this chip (mediatek_v2/mtk_disp_ovl_exdma.c, is_support_34bits): a layer's address is at 0xf40,
+ * its compressed header's at 0xf44, and the high bits of both at 0xf4c, the address's in bits 0..3, the header's in 8..11.
+ * (The high bits went to 0xf44 once: with fb_direct the panel read another 4 GB, all black.)
+ */
+#define PANEL_DB_MSB_OFF        0xCU
+#define PANEL_DB_MSB_MASK       0xFU
 #define PANEL_DB_PA_LIMIT       (1ULL << 36)    /* the second framebuffer's address must be below this */
 #define PANEL_DB_TRIAL_US       2000000ULL      /* the first 2 s from the first flip: a timeout or a readback mismatch switches db off */
 /*
@@ -166,7 +173,7 @@ static struct {
 	bool db_scanned;        /* panel_db_once_locked() ran: the scan happens once, from whichever caller asks first */
 	bool db_hit;            /* the scan found exactly one register holding the boot framebuffer's address (boot-arg panel_db) */
 	vm_offset_t db_reg;     /* that register (the address LSB, bits 0..31), mapped */
-	vm_offset_t db_msb;     /* the MSB register after it (bits 32..35), mapped: 0 while the boot framebuffer is shown */
+	vm_offset_t db_msb;     /* the register with bits 32..35 of it (its bits 0..3), mapped: 0 while the boot framebuffer is shown */
 	bool db_on;             /* two framebuffers attached: each present flips the panel to the one not read so far */
 	uint64_t db_trial_until_us;     /* 0 until the first flip; then first flip + PANEL_DB_TRIAL_US: until then a timeout or a readback mismatch switches db off */
 	uint8_t * db_va[2];     /* the two framebuffers, [0] the boot one (scanned at init), [1] the second */
@@ -462,7 +469,7 @@ hakios_panel_frame_begin(uint32_t us_max)
 static void
 panel_db_write_locked(uint64_t pa)
 {
-	wr(P.db_msb, (uint32_t)(pa >> 32));
+	wr(P.db_msb, (rd(P.db_msb) & ~PANEL_DB_MSB_MASK) | (uint32_t)(pa >> 32));
 	wr(P.db_reg, (uint32_t) pa);
 }
 
@@ -497,7 +504,7 @@ panel_flip_and_present_locked(void)
 		panel_db_write_locked(pa);
 		if (trial) {
 			uint32_t lsb = rd(P.db_reg);
-			uint32_t msb = rd(P.db_msb);
+			uint32_t msb = rd(P.db_msb) & PANEL_DB_MSB_MASK;
 			bool match = lsb == (uint32_t) pa && msb == (uint32_t)(pa >> 32);
 
 			hakios_say("panel-db: flip readback lsb=%#x msb=%#x, wanted %#x %#x%s\n", lsb, msb, (uint32_t) pa,
@@ -589,12 +596,100 @@ hakios_panel_async_commit(void)
  * frame at pa has to stay as it is until the next frame is triggered (the timer may show it again). False: not shown,
  * nothing changed. An address the register does not read back, or DIRECT_LATE transfers in a row that do not end,
  * switch this off for good.
+ *
+ * It is proven first, by the panel's own checksum of what it was sent (OVL0_OUTPROC0, the last block of the overlay on the
+ * main screen's path): a frame copied into the framebuffer below 4 GB is sent twice, then the same frame from pa. The two
+ * copies must have one sum, and it is good when pa has it too, for DIRECT_GOOD_WANTED different frames. Another sum
+ * DIRECT_BAD_MOST times, or no sum to go by in DIRECT_TRIES: off, and every frame is copied as before. `force`: no proof asked.
  */
 #define DIRECT_LATE             3U
-static bool panel_direct_off;
+#define DIRECT_GOOD_WANTED      3U
+#define DIRECT_BAD_MOST         2U
+#define DIRECT_TRIES            40U
+#define DIRECT_TRY_US           300000ULL       /* between two tries: each takes four transfers */
+#define PANEL_OUTPROC_PA        0x32970000ULL   /* phone.dts: disp-ovl0-outproc0 */
+#define PANEL_OUTPROC_TRIG      0x00CU
+#define PANEL_OUTPROC_CRC       0x100U
+#define PANEL_OUTPROC_CRC_EN    (1U << 8)       /* where the overlay before it has it (DISP_REG_OVL_TRIG); tried only if the sum reads 0 */
+static bool panel_direct_off, panel_direct_good;
+
+/* Does the panel read the frames of XNU's memory right, as far as is known? Then nothing needs their pixels on the CPU. */
+bool
+hakios_panel_direct_proven(void)
+{
+	return panel_direct_good && !panel_direct_off;
+}
+
+/* The frame at pa is sent, and its transfer waited for: what the overlay's end says its sum is (0: not over in time). Lock held. */
+static uint32_t
+panel_direct_sum_locked(vm_offset_t outproc, uint64_t pa)
+{
+	__builtin_arm_dsb(0xF);
+	panel_db_write_locked(pa);
+	panel_present();
+	panel_wait_locked(PANEL_ASYNC_WAIT_US);
+	return P.clear ? rd(outproc + PANEL_OUTPROC_CRC) : 0U;
+}
+
+/* One try of the proof, the panel idle and nothing handed over. The frame is on the panel afterwards, from the framebuffer. Lock held. */
+static void
+panel_direct_try_locked(uint64_t pa, const void * pixels, size_t bytes)
+{
+	static vm_offset_t outproc;
+	static unsigned tries, good, bad, unlike;
+	static uint32_t last;
+	static uint64_t next_us;
+	volatile uint64_t * to = (volatile uint64_t *)(void *)P.db_va[P.db_cur ^ 1];
+	const uint64_t * from = pixels;
+	uint64_t copy = P.db_pa[P.db_cur ^ 1], now = now_us();
+	uint32_t before, one, two, own;
+
+	if (now < next_us) {
+		return;
+	}
+	next_us = now + DIRECT_TRY_US;
+	if (outproc == 0) {
+		outproc = ml_io_map((vm_offset_t)PANEL_OUTPROC_PA, 0x1000);
+	}
+	tries++;
+	before = rd(outproc + PANEL_OUTPROC_CRC);
+	for (size_t i = 0; i < bytes / sizeof(*from); i++) {
+		to[i] = from[i];
+	}
+	one = panel_direct_sum_locked(outproc, copy);
+	two = panel_direct_sum_locked(outproc, copy);
+	own = panel_direct_sum_locked(outproc, pa);
+	(void)panel_direct_sum_locked(outproc, copy);
+	P.db_cur ^= 1;
+	if (one == 0 && two == 0) {
+		if (tries == 1) {
+			wr(outproc + PANEL_OUTPROC_TRIG, rd(outproc + PANEL_OUTPROC_TRIG) | PANEL_OUTPROC_CRC_EN);
+		}
+	} else if (one != two) {
+		unlike++;
+	} else if (own != one) {
+		bad++;
+	} else if (one != last) {
+		good++;
+		last = one;
+	}
+	if (tries <= 4 || own != one || good >= DIRECT_GOOD_WANTED) {
+		hakios_say("panel-direct: try %u at %#llx: the sum before %#x, copied %#x and %#x, by itself %#x (good %u, bad %u, unlike %u)\n",
+		    tries, (unsigned long long)pa, before, one, two, own, good, bad, unlike);
+	}
+	if (good >= DIRECT_GOOD_WANTED) {
+		panel_direct_good = true;
+		hakios_say("panel-direct: proven, the panel reads the frames themselves\n");
+	} else if (bad >= DIRECT_BAD_MOST || tries >= DIRECT_TRIES) {
+		panel_direct_off = true;
+		hakios_say("panel-direct: off (%s; outproc trig %#x sta %#x en %#x), the frames are copied\n",
+		    bad >= DIRECT_BAD_MOST ? "the panel reads something else there" : "no checksum to prove it by",
+		    rd(outproc + PANEL_OUTPROC_TRIG), rd(outproc), rd(outproc + 0x20U));
+	}
+}
 
 bool
-hakios_panel_show_direct(uint64_t pa)
+hakios_panel_show_direct(uint64_t pa, const void * pixels, size_t bytes, bool force)
 {
 	static unsigned late, said;
 	bool shown = false;
@@ -606,18 +701,25 @@ hakios_panel_show_direct(uint64_t pa)
 	lck_mtx_lock(&panel_mtx);
 	/* (not before the flips themselves have passed their trial: the first frames are copied) */
 	if (P.db_on && P.db_trial_until_us != 0 && now_us() >= P.db_trial_until_us) {
+		if (!panel_direct_good && !force) {
+			panel_wait_locked(PANEL_ASYNC_WAIT_US);
+			if (P.clear) {
+				panel_direct_try_locked(pa, pixels, bytes);
+			}
+			lck_mtx_unlock(&panel_mtx);
+			return false;
+		}
 		panel_wait_locked(PANEL_ASYNC_WAIT_US);
 		if (P.clear) {
 			late = 0;
 			__builtin_arm_dsb(0xF);
 			panel_db_write_locked(pa);
-			if (rd(P.db_reg) == (uint32_t)pa && rd(P.db_msb) == (uint32_t)(pa >> 32)) {
+			if (rd(P.db_reg) == (uint32_t)pa && (rd(P.db_msb) & PANEL_DB_MSB_MASK) == (uint32_t)(pa >> 32)) {
 				panel_present();
 				panel_stats();
 				shown = true;
 				if (said++ == 0) {
-					hakios_say("panel-direct: the panel reads the frames themselves, the first at %#llx\n",
-					    (unsigned long long)pa);
+					hakios_say("panel-direct: the first frame by itself, at %#llx\n", (unsigned long long)pa);
 				}
 			} else {
 				hakios_say("panel-direct: off (%#llx reads back as %#x %#x)\n", (unsigned long long)pa,
@@ -691,7 +793,7 @@ hakios_panel_db_attach(uint8_t * front, uint8_t * back, uint64_t back_pa)
 		return;
 	}
 	lck_mtx_lock(&panel_mtx);
-	msb = rd(P.db_msb);
+	msb = rd(P.db_msb) & PANEL_DB_MSB_MASK;
 	if (msb != 0) {
 		/* the MSB register does not read 0 with the boot framebuffer shown: the scan's address model is wrong, so no flips */
 		lck_mtx_unlock(&panel_mtx);
@@ -998,7 +1100,7 @@ panel_db_scan(void)
 	uint32_t hits = 0;
 	uint64_t deadline = now_us() + PANEL_DB_DEADLINE_US;
 	vm_offset_t first_va = 0;
-	bool first_msb = false;         /* the word after the first hit is on the same page: the MSB register */
+	bool first_msb = false;         /* the MSB register for the first hit is on the same page */
 	bool complete = true;
 
 	for (unsigned p = 0; p < PANEL_DB_PAGES; p++) {
@@ -1029,7 +1131,7 @@ panel_db_scan(void)
 				}
 				if (hits == 0) {
 					first_va = va + (vm_offset_t)(w * 4U);
-					first_msb = w + 1 < PANEL_DB_WORDS;
+					first_msb = w + PANEL_DB_MSB_OFF / 4U < PANEL_DB_WORDS;
 				}
 			}
 			hits++;

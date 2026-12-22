@@ -219,8 +219,8 @@ void            MiniIOSurfaceCost(uint32_t * made, uint64_t * making, uint32_t *
 extern "C" void MiniIOSurfaceVolatile(uint32_t * idle, uint64_t * idleBytes, uint32_t * marked, uint64_t * markedBytes);
 /* Clear the memory that is kept of surfaces that are gone, for the next ones: when the caller has a moment. */
 void            MiniIOSurfaceClearKept(void);
-/* fb_direct: surfaces of so many bytes (the whole panel) get memory in one physical piece; and where a surface's piece is (0: none) */
-void            MiniIOSurfaceWhole(vm_size_t bytes);
+/* fb_direct: surfaces of so many bytes (the whole panel; CoreAnimation's: `exactly`) get memory in one physical piece; and where a surface's piece is (0: none) */
+void            MiniIOSurfaceWhole(vm_size_t bytes, vm_size_t exactly);
 uint64_t        MiniIOSurfacePhysical(MiniIOSurface * s, vm_size_t bytes);
 /* Wait, for so many milliseconds at most, until the GPU is done with a surface's pixels (BoardGPU.cpp). */
 bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);
