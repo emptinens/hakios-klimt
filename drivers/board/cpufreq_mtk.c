@@ -225,6 +225,10 @@ static const uint32_t cpu_rest_mhz[CPUFREQ_MTK_DOMAINS] = { 1000, 1100, 1200 };
 static uint32_t asked_mhz[CPUFREQ_MTK_DOMAINS] = { 2400, 3000, 3300 };
 static int cpu_follow = 1;
 SYSCTL_DECL(_kern_hakios);
+/* The chip's own temperatures, every 100 ms, -273 before the first (the battery's says little of them: 44 C beside 83) */
+static int chip_cpu_c = -273, chip_soc_c = -273;
+SYSCTL_INT(_kern_hakios, OID_AUTO, chip_cpu_c, CTLFLAG_RD | CTLFLAG_LOCKED, &chip_cpu_c, 0, "the hottest processor sensor, C");
+SYSCTL_INT(_kern_hakios, OID_AUTO, chip_soc_c, CTLFLAG_RD | CTLFLAG_LOCKED, &chip_soc_c, 0, "the hottest sensor of the rest of the chip, C");
 SYSCTL_INT(_kern_hakios, OID_AUTO, cpu_follow, CTLFLAG_RW | CTLFLAG_LOCKED, &cpu_follow, 0, "the CPU clocks follow the load");
 
 /* The next clock of a cluster asked for CUR MHz, at most CAP, whose busiest core was BUSY % busy; *held counts the calm looks */
@@ -528,6 +532,8 @@ cpufreq_mtk_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 		cpu_raw = soc_raw = 0U;
 		hakios_lvts_read(&cpu_raw, NULL, &soc_raw);
+		chip_cpu_c = cpu_raw ? LVTS_C(cpu_raw) : -273;
+		chip_soc_c = soc_raw ? LVTS_C(soc_raw) : -273;
 		if (cpu_raw < 0x1000U) {
 			cpu_raw = 0U;
 		}

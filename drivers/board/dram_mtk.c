@@ -28,6 +28,7 @@
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 
 #include "kernel.h"
@@ -58,6 +59,10 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
 static vm_offset_t dvfsrc;
 static uint32_t dram_level, dram_after, dram_start = 1;
+/* kern.hakios.dram_level: the level asked for, changed while it runs (0 to 8), to measure what the memory's speed costs */
+static int dram_live = -1;
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_INT(_kern_hakios, OID_AUTO, dram_level, CTLFLAG_RW | CTLFLAG_LOCKED, &dram_live, 0, "the memory's speed asked for, 1 (slowest) to 8; 0: none");
 
 static void
 dram_say(const char *when)
@@ -147,7 +152,7 @@ dram_thread(__unused void *parameter, __unused wait_result_t result)
 	bool copied = false, asked = dram_level == 0;
 
 	dram_say("start");
-	for (uint32_t second = 0, lines = 0; lines < DRAM_LINES; second++) {
+	for (uint32_t second = 0, lines = 0;; second++) {
 		if (!copied && second >= COPY_AT_S) {
 			copied = true;
 			dram_copy("copy");
@@ -160,7 +165,12 @@ dram_thread(__unused void *parameter, __unused wait_result_t result)
 			dram_say("after");
 			dram_copy("after");
 		}
-		if (second % 5 == 0) {
+		if (asked && dram_live >= 0 && dram_live <= (int)DRAM_LEVEL_MAX && (uint32_t)dram_live != dram_level) {
+			dram_level = (uint32_t)dram_live;
+			wr(dvfsrc + DVFSRC_SW_REQ, (rd(dvfsrc + DVFSRC_SW_REQ) & ~REQ_DRAM_MASK) | dram_level << REQ_DRAM_SHIFT);
+			dram_say("live");
+		}
+		if (second % 5 == 0 && lines < DRAM_LINES) {
 			dram_say("now");
 			lines++;
 		}
