@@ -56,6 +56,7 @@ uint64_t hakios_panel_back_pa(void);
 bool hakios_panel_te_ticks(uint64_t *last_rise_abs, uint64_t *period_us);
 uint8_t * hakios_panel_async_wait_back(uint32_t us_max);
 void hakios_panel_async_commit(void);
+bool hakios_panel_show_direct(uint64_t pa);
 
 #define PANEL_CTL_MAGIC         0x48434c4bU     /* the shim's refresh control word: "KLCH" */
 #define PANEL_CTL_OWNS          4U              /* offsets in it */
@@ -580,6 +581,57 @@ hakios_panel_async_commit(void)
 	__atomic_store_n(&P.pending_flip, true, __ATOMIC_RELEASE);
 	thread_wakeup((event_t)&P.pending_flip);
 	lck_mtx_unlock(&panel_async_mtx);
+}
+
+/*
+ * A frame shown without a copy: the panel reads it at pa itself (one physical piece, the framebuffers' pitch). Waits for
+ * the flip handed over before and for the transfer in flight, so on return the panel reads nothing shown before, and the
+ * frame at pa has to stay as it is until the next frame is triggered (the timer may show it again). False: not shown,
+ * nothing changed. An address the register does not read back, or DIRECT_LATE transfers in a row that do not end,
+ * switch this off for good.
+ */
+#define DIRECT_LATE             3U
+static bool panel_direct_off;
+
+bool
+hakios_panel_show_direct(uint64_t pa)
+{
+	static unsigned late, said;
+	bool shown = false;
+
+	if (panel_direct_off || pa == 0 || pa >= PANEL_DB_PA_LIMIT || (pa & 0xFFFULL) != 0 ||
+	    hakios_panel_async_wait_back(PANEL_ASYNC_WAIT_US) == NULL) {
+		return false;
+	}
+	lck_mtx_lock(&panel_mtx);
+	/* (not before the flips themselves have passed their trial: the first frames are copied) */
+	if (P.db_on && P.db_trial_until_us != 0 && now_us() >= P.db_trial_until_us) {
+		panel_wait_locked(PANEL_ASYNC_WAIT_US);
+		if (P.clear) {
+			late = 0;
+			__builtin_arm_dsb(0xF);
+			panel_db_write_locked(pa);
+			if (rd(P.db_reg) == (uint32_t)pa && rd(P.db_msb) == (uint32_t)(pa >> 32)) {
+				panel_present();
+				panel_stats();
+				shown = true;
+				if (said++ == 0) {
+					hakios_say("panel-direct: the panel reads the frames themselves, the first at %#llx\n",
+					    (unsigned long long)pa);
+				}
+			} else {
+				hakios_say("panel-direct: off (%#llx reads back as %#x %#x)\n", (unsigned long long)pa,
+				    rd(P.db_msb), rd(P.db_reg));
+				panel_db_write_locked(P.db_pa[P.db_cur]);
+				panel_direct_off = true;
+			}
+		} else if (++late >= DIRECT_LATE) {
+			hakios_say("panel-direct: off (%u transfers in a row did not end)\n", late);
+			panel_direct_off = true;
+		}
+	}
+	lck_mtx_unlock(&panel_mtx);
+	return shown;
 }
 
 static void

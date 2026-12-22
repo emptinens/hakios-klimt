@@ -212,6 +212,30 @@ surfaceMemoryClear(thread_call_param_t unused0 __unused, thread_call_param_t unu
 	MiniIOSurfaceClearKept();
 }
 
+/* The bytes of a picture of the whole panel (MiniIOSurfaceWhole(), from the framebuffer with fb_direct), or 0 */
+#define SURFACE_WHOLE_MOST      8
+static vm_size_t        gSurfaceWhole;
+
+void
+MiniIOSurfaceWhole(vm_size_t bytes)
+{
+	gSurfaceWhole = bytes;
+}
+
+/* Where BYTES of a surface's pixels are in physical memory if they are in one piece there; 0 if not, or if not ours. */
+uint64_t
+MiniIOSurfacePhysical(MiniIOSurface * s, vm_size_t bytes)
+{
+	IOByteCount length = 0;
+	addr64_t pa;
+
+	if (s == NULL || s->client != NULL || s->memory == NULL || s->memory->getCapacity() < PAGE_SIZE + bytes) {
+		return 0;
+	}
+	pa = s->memory->getPhysicalSegment(PAGE_SIZE, &length, kIOMemoryMapperNone);
+	return length >= bytes ? pa : 0;
+}
+
 /* Memory for a surface: the state page and `bytes` after it, all zeroes. */
 static IOBufferMemoryDescriptor *
 surfaceMemory(vm_size_t bytes)
@@ -237,6 +261,26 @@ surfaceMemory(vm_size_t bytes)
 		if (memory != NULL && !clear) {
 			bzero(memory->getBytesNoCopy(), gSurfaceClear ? bytes : PAGE_SIZE);
 			surfaceMemoryWriteBack(memory->getBytesNoCopy(), gSurfaceClear ? bytes : PAGE_SIZE);
+		}
+	}
+	/*
+	 * A picture of the whole panel in one physical piece, for the display to read by itself (fb_direct). At most
+	 * SURFACE_WHOLE_MOST a boot, and none after two failures: finding 14 MB in one piece takes long on a full phone.
+	 */
+	if (memory == NULL && gSurfaceWhole != 0 && bytes >= gSurfaceWhole && bytes <= gSurfaceWhole + 4 * PAGE_SIZE) {
+		static SInt32 made, failed;
+
+		if (made < SURFACE_WHOLE_MOST && failed < 2) {
+			memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+			    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryHostPhysicallyContiguous, bytes, PAGE_SIZE);
+			if (memory != NULL) {
+				OSIncrementAtomic(&made);
+				bzero(memory->getBytesNoCopy(), memory->getCapacity());
+				surfaceMemoryWriteBack(memory->getBytesNoCopy(), memory->getCapacity());
+			} else {
+				OSIncrementAtomic(&failed);
+			}
+			IOLog("MiniIOSurface: whole-panel memory in one piece: %d made, %d failed\n", (int) made, (int) failed);
 		}
 	}
 	if (memory == NULL) {

@@ -321,6 +321,12 @@ extern "C" uint64_t hakios_panel_back_pa(void);
 extern "C" bool hakios_panel_te_ticks(uint64_t *last_rise_abs, uint64_t *period_us);
 extern "C" uint8_t * hakios_panel_async_wait_back(uint32_t us_max);
 extern "C" void hakios_panel_async_commit(void);
+extern "C" bool hakios_panel_show_direct(uint64_t pa);
+/*
+ * Boot-arg fb_direct=1 (klimt; after ios-hyper's for its phone): a frame of one whole-panel layer is not copied, the
+ * display reads the surface itself (klimt_panel.c hakios_panel_show_direct). 0, the default: every frame is copied.
+ */
+static TUNABLE(uint32_t, gDirect, "fb_direct", 0);
 extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 /* The 16 MB reserved for the second panel framebuffer (klimt_panel.c PANEL_DB_BACK_SIZE): the size must fit */
 #define PANEL_BACK_RESERVED 0x1000000ULL
@@ -546,6 +552,8 @@ public:
 	};
 	struct MaliSnap fSwapMali[SWAP_QUEUE][SWAP_LAYERS];
 	unsigned        fSwapFirst, fSwapsWaiting;
+	MiniIOSurface * fDirect;                /* fb_direct: the surface the panel reads, held until it reads another; or NULL */
+	uint32_t        fStatDirect;            /* frames shown so */
 	/*
 	 * ... and not whenever the GPU happens to be done, but on a beat of the refresh rate
 	 * (boot-arg fb_beat=0: at once): frames then follow each other at an even pace whatever
@@ -935,6 +943,9 @@ IOMobileFramebuffer::start(IOService * provider)
 				words[i] = 0;
 			}
 			hakios_panel_db_attach(fBase, (uint8_t *) va, pa);
+			if (gDirect) {
+				MiniIOSurfaceWhole((vm_size_t) PAGE_SIZE + size);
+			}
 			IOLog("MiniIOMobileFramebuffer: second panel framebuffer at %#llx (%u KB), write-combined\n",
 			    (unsigned long long) pa, (unsigned) (size >> 10));
 		} else {
@@ -2127,7 +2138,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, const
 	 * the non-displayed panel buffer in parallel stripes, skipping fBackBuffer compose and intermediate copy.
 	 */
 	uint8_t * asyncBack = NULL;
-	bool directFullScreen = false;
+	bool directFullScreen = false, direct = false;
 
 	if (!fDiff && fBackBuffer != NULL && hakios_panel_active() && hakios_backlight_dim() >= 256 &&
 	    fWidth == fPanelWidth && fHeight == fPanelHeight) {
@@ -2161,7 +2172,32 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, const
 			    s0->holds((uint64_t) (fPanelHeight - 1) * fRowBytes, (uint64_t) fPanelWidth * 4)) {
 				uint64_t at = mach_absolute_time();
 
-				asyncBack = hakios_panel_async_wait_back(PANEL_WAIT_US);
+				if (gDirect && fGraphics && s0->gpuShared != 0) {
+					uint64_t pa = MiniIOSurfacePhysical(s0, (vm_size_t) fPanelHeight * fRowBytes);
+					MiniIOSurface * held = pa != 0 ? MiniIOSurfaceCopy(s0->sid) : NULL;
+
+					if (held == s0) {
+						composed = at;
+						direct = hakios_panel_show_direct(pa);
+					}
+					if (direct) {
+						/* the panel has let go of the one before: its transfer was over before this one's began */
+						if (fDirect != NULL) {
+							MiniIOSurfaceDrop(fDirect);
+						}
+						fDirect = held;
+						fStatDirect++;
+						directFullScreen = true;
+						fOver = false;
+						layers = 1;
+						recorded = s0;
+					} else if (held != NULL) {
+						MiniIOSurfaceDrop(held);
+					}
+				}
+				if (!direct) {
+					asyncBack = hakios_panel_async_wait_back(PANEL_WAIT_US);
+				}
 				panelled += mach_absolute_time() - at;
 				if (asyncBack != NULL) {
 					static bool directLogged;
@@ -2356,8 +2392,15 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, const
 			}
 		}
 	}
-	if (asyncBack != NULL) {
+	if (direct) {
+		/* (triggered already) */
+	} else if (asyncBack != NULL) {
 		hakios_panel_async_commit();
+		/* the panel reads the last direct frame until this copy is flipped to: only then is that let go of */
+		if (fDirect != NULL && hakios_panel_async_wait_back(PANEL_WAIT_US) != NULL) {
+			MiniIOSurfaceDrop(fDirect);
+			fDirect = NULL;
+		}
 	} else {
 		hakios_panel_frame_end(panelHeld);
 	}
@@ -2443,6 +2486,11 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, const
 		if (surfaces[0] != NULL) {
 			IOLog("MiniIOMobileFramebuffer: the last swap's surface %u: its last GPU submission %u (0: none ever named it)\n",
 			    surfaces[0]->sid, surfaces[0]->drawn);
+		}
+		if (gDirect) {
+			IOLog("MiniIOMobileFramebuffer: fb_direct: %u of the %u frames read by the panel itself; the GPU and caches "
+			    "waited for %llu us a frame\n", fStatDirect, fStatFrames, sync / fStatFrames / NSEC_PER_USEC);
+			fStatDirect = 0;
 		}
 		fStatSwapsLate = fStatStale = fStatStaleShown = 0;
 		/*
