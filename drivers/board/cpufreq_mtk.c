@@ -24,6 +24,7 @@
 #include <mach/mach_types.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 
 #include "board.h"
@@ -35,6 +36,7 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
 extern processor_t thread_bind(processor_t processor);
 extern int hakios_bind_core(unsigned n);                /* osfmk/arm64/psci_smp.c: the n-th processor that is up, bound to */
+extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);               /* osfmk/arm64/machine_routines.c */
 extern void hakios_lvts_read(uint32_t *cpu_raw, uint32_t *gpu_raw, uint32_t *soc_raw);
 
 #define CPUFREQ_MTK_BLOCK_PA    0x0c2c0000ULL   /* the three blocks lie in this 8 KB */
@@ -55,7 +57,8 @@ extern void hakios_lvts_read(uint32_t *cpu_raw, uint32_t *gpu_raw, uint32_t *soc
 #define CPUFREQ_MTK_LATER_US    30000000U
 #define CPUFREQ_MTK_CHAIN_ADDS  200000U
 #define CPUFREQ_MTK_RUNS        8U
-#define CPUFREQ_MTK_GOV_MS      100U
+#define CPUFREQ_MTK_GOV_MS      20U
+#define CPUFREQ_MTK_HEAT_TICKS  5U              /* the sensors every so many looks at the load */
 
 struct cpufreq_mtk_domain {
 	uint32_t phys;          /* the block */
@@ -208,11 +211,48 @@ log_measure(const char *label, const uint32_t mhz[CPUFREQ_MTK_CPUS], const bool 
 	}
 }
 
+/*
+ * The clock follows the load, within the thermal tier: until perf31 every core was asked for its tier's clock all the time,
+ * and a phone at rest took 550 mA and more from the battery with the cable in. Every 20 ms, for each cluster, the busiest of
+ * its cores: from CPU_BUSY_TOP % on the tier's clock at once; below, what brings that core to CPU_BUSY_AIM %, but only after
+ * CPU_HOLD_LOOKS looks in a row that wanted less (a frame's work comes in bursts), and never less than cpu_rest_mhz.
+ * kern.hakios.cpu_follow=0: the tier's clock always, to measure the difference.
+ */
+#define CPU_BUSY_TOP            60U
+#define CPU_BUSY_AIM            45U
+#define CPU_HOLD_LOOKS          8U
+static const uint32_t cpu_rest_mhz[CPUFREQ_MTK_DOMAINS] = { 1000, 1100, 1200 };
+static uint32_t asked_mhz[CPUFREQ_MTK_DOMAINS] = { 2400, 3000, 3300 };
+static int cpu_follow = 1;
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_INT(_kern_hakios, OID_AUTO, cpu_follow, CTLFLAG_RW | CTLFLAG_LOCKED, &cpu_follow, 0, "the CPU clocks follow the load");
+
+/* The next clock of a cluster asked for CUR MHz, at most CAP, whose busiest core was BUSY % busy; *held counts the calm looks */
+static uint32_t
+follow_load(uint32_t cur, uint32_t cap, uint32_t rest, uint32_t busy, uint32_t *held)
+{
+	uint32_t want;
+
+	rest = rest < cap ? rest : cap;
+	want = busy >= CPU_BUSY_TOP ? cap : cur * busy / CPU_BUSY_AIM;
+	want = want < rest ? rest : (want > cap ? cap : want);
+	if (want >= cur || cur > cap) {
+		*held = 0;
+		return want;
+	}
+	if (++*held < CPU_HOLD_LOOKS) {
+		return cur;
+	}
+	*held = 0;
+	return want;
+}
+
 /* A cpu's FDVFS target word: ceil(target_kHz / 26000) for its cluster's target */
 static uint32_t
 fdvfs_word(unsigned cpu)
 {
-	uint32_t khz = domains[cluster_of(cpu)].target_mhz * 1000U;
+	/* (cpu 3 is the bootloader's display loop: asleep but for a few microseconds a millisecond, it asks for the least) */
+	uint32_t khz = (cpu == 3U ? 400U : asked_mhz[cluster_of(cpu)]) * 1000U;
 
 	return (khz + 26000U - 1U) / 26000U;
 }
@@ -231,7 +271,7 @@ apply_cpu_targets(struct cpufreq_mtk_state st[CPUFREQ_MTK_DOMAINS], vm_offset_t 
 			if (!st[d].usable) {
 				continue;
 			}
-			while (want + 1U < st[d].n && st[d].mhz[want] > domains[d].target_mhz) {
+			while (want + 1U < st[d].n && st[d].mhz[want] > asked_mhz[d]) {
 				want++;
 			}
 			if (!(rd(st[d].reg + CPUFREQ_MTK_ENABLE) & 1U)) {
@@ -443,14 +483,50 @@ cpufreq_mtk_thread(__unused void *parameter, __unused wait_result_t result)
 	mtk_tcm = ml_io_map((vm_offset_t)MTK_TCM_PA, 0x4000U);
 	unsigned logged = 0, tier_said = 0;
 	uint32_t in_tier[4] = { 0, 0, 0, 0 };
+	uint32_t held[CPUFREQ_MTK_DOMAINS] = { 0 }, cpu_raw = 0U, soc_raw = 0U, hottest_raw = 0U;
+	uint64_t idle_was[CPUFREQ_MTK_CPUS] = { 0 }, asked_sum[CPUFREQ_MTK_DOMAINS] = { 0 }, then = mach_absolute_time();
 	char label[24];
 
 	for (;;) {
-		uint32_t cpu_raw = 0U, soc_raw = 0U, hottest_raw = 0U;
+		uint32_t busy[CPUFREQ_MTK_DOMAINS] = { 0 };
+		uint64_t now;
+		bool changed = false;
 		unsigned next_tier;
 
 		sleep_ms(CPUFREQ_MTK_GOV_MS);
 		ticks++;
+		now = mach_absolute_time();
+		for (unsigned c = 0; c < CPUFREQ_MTK_CPUS; c++) {
+			uint64_t idle = 0, was = idle_was[c];
+
+			if (!present[c] || !ml_cpu_idle_time((int)c, &idle)) {
+				continue;
+			}
+			idle_was[c] = idle;
+			if (was != 0 && idle >= was && now > then) {
+				uint64_t rested = idle - was;
+				uint32_t b = rested >= now - then ? 0U : (uint32_t)(100U - 100U * rested / (now - then));
+				unsigned d = logical_cluster_of(c, !present[7]);
+
+				busy[d] = b > busy[d] ? b : busy[d];
+			}
+		}
+		then = now;
+		for (unsigned d = 0; d < CPUFREQ_MTK_DOMAINS; d++) {
+			uint32_t next = cpu_follow ? follow_load(asked_mhz[d], domains[d].target_mhz, cpu_rest_mhz[d], busy[d], &held[d]) :
+			    domains[d].target_mhz;
+
+			changed = changed || next != asked_mhz[d];
+			asked_mhz[d] = next;
+			asked_sum[d] += next;
+		}
+		if (changed) {
+			apply_cpu_targets(st, fdvfs, use_fdvfs);
+		}
+		if (ticks % CPUFREQ_MTK_HEAT_TICKS != 0U) {
+			continue;
+		}
+		cpu_raw = soc_raw = 0U;
 		hakios_lvts_read(&cpu_raw, NULL, &soc_raw);
 		if (cpu_raw < 0x1000U) {
 			cpu_raw = 0U;
@@ -465,18 +541,19 @@ cpufreq_mtk_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 		in_tier[tier]++;
 		if (ticks % (10000U / CPUFREQ_MTK_GOV_MS) == 0U) {
-			hakios_say("mtk cpufreq: 10 s: cool %u%% sustained %u%% hot %u%% critical %u%%; cpu %d C, soc %d C now\n",
-			    in_tier[0], in_tier[1], in_tier[2], in_tier[3], cpu_raw ? LVTS_C(cpu_raw) : 0,
-			    soc_raw ? LVTS_C(soc_raw) : 0);
+			hakios_say("mtk cpufreq: 10 s: cool %u%% sustained %u%% hot %u%% critical %u%%; asked for %llu/%llu/%llu MHz on average; "
+			    "cpu %d C, soc %d C now\n", in_tier[0], in_tier[1], in_tier[2], in_tier[3],
+			    asked_sum[0] / (10000U / CPUFREQ_MTK_GOV_MS), asked_sum[1] / (10000U / CPUFREQ_MTK_GOV_MS),
+			    asked_sum[2] / (10000U / CPUFREQ_MTK_GOV_MS), cpu_raw ? LVTS_C(cpu_raw) : 0, soc_raw ? LVTS_C(soc_raw) : 0);
+			asked_sum[0] = asked_sum[1] = asked_sum[2] = 0U;
 			in_tier[0] = in_tier[1] = in_tier[2] = in_tier[3] = 0U;
 		}
 		next_tier = eval_thermal_tier(tier, hottest_raw);
 		if (next_tier != tier) {
 			tier = next_tier;
 			for (unsigned d = 0; d < CPUFREQ_MTK_DOMAINS; d++) {
-				domains[d].target_mhz = cpu_tier_mhz[tier][d];
+				domains[d].target_mhz = cpu_tier_mhz[tier][d];         /* (asked for at the next look, 20 ms) */
 			}
-			apply_cpu_targets(st, fdvfs, use_fdvfs);
 			if (tier_said++ < 40U) {
 				hakios_say("mtk cpufreq: thermal tier %u (%u/%u/%u MHz, cpu %d C, soc %d C)\n",
 				    tier, domains[0].target_mhz, domains[1].target_mhz, domains[2].target_mhz,

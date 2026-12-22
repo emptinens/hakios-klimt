@@ -276,10 +276,20 @@ void core1_refresh_loop(void) {
     last_trig = next - period;
     beat_time = next;
     beat_seen = refresh_ctl.heartbeat;
+    // Asleep between two looks at the time: the timer sends an event each time bit 12 of the counter goes up
+    // (CNTKCTL_EL1: EVNTI 12, EVNTEN; 0.6 ms at 13 MHz). The loop used to spin, one core at 100 % for ever.
+    {
+        uint64_t ctl;
+        __asm__ volatile("mrs %0, cntkctl_el1" : "=r"(ctl));
+        ctl = (ctl & ~(0xfULL << 4 | 1ULL << 3)) | 12ULL << 4 | 1ULL << 2;
+        __asm__ volatile("msr cntkctl_el1, %0; isb" :: "r"(ctl));
+    }
     while (1) {
-        do {
+        while (1) {
             __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(now));
-        } while ((int64_t)(now - next) < 0);
+            if ((int64_t)(now - next) >= 0) break;
+            __asm__ volatile("wfe");
+        }
         next += kick;
         if ((int64_t)(now - next) >= 0) next = now + kick;
         mmio_write32(0x1c010008ULL, 0x1971U);
