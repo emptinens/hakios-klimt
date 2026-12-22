@@ -61,7 +61,8 @@ void hakios_mali_dump(unsigned c, unsigned queue, const char *why);
 void hakios_mali_hang(unsigned c);
 int hakios_mali_hung(unsigned c);
 uint64_t hakios_mali_cycles(void);
-void hakios_mali_dvfs_tick(uint32_t util_pct);
+bool hakios_mali_dvfs_tick(uint32_t util_pct, uint32_t longest_us, bool woken);
+void loader_log_line(const char * line);
 void HakiosMaliStart(void);
 }
 
@@ -75,12 +76,15 @@ void HakiosMaliStart(void);
 #define MALI_CLIENT_SLOTS       7u      /* = MALI_CLIENTS in mali.c: the clients the GPU serves at once (slot c = CSG slot c, AS c + 1) */
 #define MALI_SHOWN_WAIT_MS      16u     /* longest a submission waits if the display is copying its surface */
 #define MALI_DVFS_PERIOD_MS     100u
+#define MALI_DVFS_WOKEN_MS      30u     /* ... and the look after the one a frame asked for */
 
 static IOLock * gMaliLock;              /* every client's state and every call into mali.c (one lock: the calls never overlap) */
 static uint32_t gMaliGen[MALI_CLIENT_SLOTS];
 static thread_call_t gDvfsCall;
 static uint64_t gDvfsLastWall;
 static uint64_t gDvfsLastGpuTicks;
+static bool gDvfsFloor;                 /* the clock is at its idle floor: the next submission asks for a look at once */
+static bool gDvfsWoken;                 /* ... and did */
 
 /*
  * HakiosMali: stat (under gMaliLock): what the GPU's side did since the last line. Every MALI_STAT_PERIOD while there are
@@ -105,6 +109,7 @@ static struct {
 	uint64_t subwaitTicks;
 	uint64_t whoseTicks[2][MALI_STAT_QUEUES];       /* gpuTicks by queue: of client 0 (backboardd, the screen), of the rest */
 	uint64_t totalGpuTicks;                 /* monotonic sum for 100 ms DVFS sampling */
+	uint64_t longest;                       /* the longest stretch a queue was busy that ended since the last look */
 } gStat;
 
 static uint64_t
@@ -173,6 +178,11 @@ statQueued(unsigned c, unsigned q, uint32_t seq)
 			gStat.busySince[c][q] = mach_absolute_time();
 		}
 		gStat.busyLast[c][q] = seq;
+		if (gDvfsFloor && gDvfsCall != NULL) {
+			gDvfsFloor = false;
+			gDvfsWoken = true;
+			(void) thread_call_enter(gDvfsCall);
+		}
 	}
 }
 
@@ -187,6 +197,9 @@ statDone(unsigned c, unsigned q, uint32_t seq)
 		gStat.gpuTicks += delta;
 		gStat.whoseTicks[c != 0][q] += delta;
 		gStat.totalGpuTicks += delta;
+		if (delta > gStat.longest) {
+			gStat.longest = delta;
+		}
 		gStat.busy[c][q] = false;
 	}
 }
@@ -227,9 +240,12 @@ static void
 dvfsTick(thread_call_param_t param __unused, thread_call_param_t unused __unused)
 {
 	uint64_t now, next;
-	uint32_t util = 0;
+	uint32_t util = 0, longest = 0;
+	bool woken;
 
 	IOLockLock(gMaliLock);
+	woken = gDvfsWoken;
+	gDvfsWoken = false;
 	now = mach_absolute_time();
 	if (hakios_mali_ready()) {
 		bool anyBusy = false;
@@ -287,14 +303,16 @@ dvfsTick(thread_call_param_t param __unused, thread_call_param_t unused __unused
 		}
 		gDvfsLastWall = now;
 		gDvfsLastGpuTicks = gStat.totalGpuTicks;
+		longest = (uint32_t) statUs(gStat.longest);
+		gStat.longest = 0;
 	}
 	IOLockUnlock(gMaliLock);
 
 	if (hakios_mali_ready()) {
-		hakios_mali_dvfs_tick(util);
+		gDvfsFloor = hakios_mali_dvfs_tick(util, longest, woken);
 	}
 	if (gDvfsCall != NULL) {
-		clock_interval_to_deadline(MALI_DVFS_PERIOD_MS, NSEC_PER_MSEC, &next);
+		clock_interval_to_deadline(woken ? MALI_DVFS_WOKEN_MS : MALI_DVFS_PERIOD_MS, NSEC_PER_MSEC, &next);
 		thread_call_enter_delayed(gDvfsCall, next);
 	}
 }

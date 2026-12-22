@@ -407,11 +407,14 @@ static uint32_t mali_gpueb_magic_cached;
 static volatile uint32_t mali_dvfs_busy;
 static bool mali_dvfs_disabled;
 static unsigned mali_dvfs_idle_streak;
+static unsigned mali_dvfs_slower;               /* looks in a row that asked for a lower clock */
+#define MALI_DVFS_FLOOR         48U             /* the idle floor: 624 MHz, the stacks 364 */
+#define MALI_FRAME_GOAL_US      6000U           /* of the 8333 us a frame has at 120 Hz: the rest is the CPU's and the display's */
 
 void hakios_mali_gpufreq_status(uint32_t *fgpu_khz, uint32_t *fstack_khz, int32_t *temp_mc,
     uint32_t *opp_gpu, uint32_t *opp_stack);
 int hakios_mali_set_opp(uint32_t gpu_opp, uint32_t stack_opp);
-void hakios_mali_dvfs_tick(uint32_t util_pct);
+bool hakios_mali_dvfs_tick(uint32_t util_pct, uint32_t longest_us, bool woken);
 
 static void
 gpufreq_shared_map(void)
@@ -489,8 +492,64 @@ hakios_mali_set_opp(uint32_t gpu_opp, uint32_t stack_opp)
 
 void hakios_cputop_start(void);
 
-void
-hakios_mali_dvfs_tick(uint32_t util_pct)
+/* Every 5 s of use, where the clock was: the share of the time at each speed asked for, and what held it back */
+static void
+mali_dvfs_account(uint32_t fstack_khz, int32_t temp, uint32_t longest_us, bool woken, bool hot)
+{
+	static uint64_t last, began;
+	static uint64_t at[5], held;
+	static uint32_t top_khz, longest, wakes, lines;
+	uint64_t now = mach_absolute_time(), ns, all;
+	unsigned k = mali_cur_stack_opp >= 43U ? 0U : mali_cur_stack_opp >= 30U ? 1U : mali_cur_stack_opp >= 14U ? 2U :
+	    mali_cur_stack_opp >= 1U ? 3U : 4U;
+
+	if (last != 0) {
+		at[k] += now - last;
+		held += hot ? now - last : 0;
+	} else {
+		began = now;
+	}
+	last = now;
+	top_khz = fstack_khz > top_khz ? fstack_khz : top_khz;
+	longest = longest_us > longest ? longest_us : longest;
+	wakes += woken;
+	all = now - began;
+	absolutetime_to_nanoseconds(all, &ns);
+	if (ns < 5ULL * NSEC_PER_SEC) {
+		return;
+	}
+	if (lines < 48U && at[0] < all) {
+		lines++;
+		hakios_say("mali: clock of 5 s: idle %u%% 832 %u%% 1092 %u%% 1430 %u%% 1612 %u%%; stacks up to %u MHz, now %u; "
+		    "woken %u; longest work %u us; held back by heat %u%%, temp %d\n", (uint32_t)(at[0] * 100U / all),
+		    (uint32_t)(at[1] * 100U / all), (uint32_t)(at[2] * 100U / all), (uint32_t)(at[3] * 100U / all),
+		    (uint32_t)(at[4] * 100U / all), top_khz / 1000U, fstack_khz / 1000U, wakes, longest,
+		    (uint32_t)(held * 100U / all), temp);
+	}
+	/* asked for 1430 MHz or more and never given it: something in the GPUEB holds the stacks back; its status page says what */
+	static bool said;
+	if (!said && at[3] + at[4] > all / 4U && top_khz < 1400000U && gpufreq_shared_va != NULL) {
+		const volatile uint32_t *st = (const volatile uint32_t *)gpufreq_shared_va;
+
+		said = true;
+		for (unsigned i = 0; i < 96U; i += 12U) {
+			hakios_say("mali: gpueb status +%#x: %d %d %d %d %d %d %d %d %d %d %d %d\n", i * 4U, st[i], st[i + 1U], st[i + 2U],
+			    st[i + 3U], st[i + 4U], st[i + 5U], st[i + 6U], st[i + 7U], st[i + 8U], st[i + 9U], st[i + 10U], st[i + 11U]);
+		}
+	}
+	bzero(at, sizeof(at));
+	held = 0;
+	top_khz = longest = wakes = 0;
+	began = now;
+}
+
+/*
+ * A look at the clock, every 100 ms: util_pct of that time the GPU had work, the longest piece of which took longest_us.
+ * woken: a frame came while the clock was at the idle floor, and does not wait for the next look (at 364 MHz it takes three
+ * times as long, and so did the first dozen of every touch). True: the clock is at the idle floor.
+ */
+bool
+hakios_mali_dvfs_tick(uint32_t util_pct, uint32_t longest_us, bool woken)
 {
 	static uint32_t ticked;
 
@@ -504,11 +563,15 @@ hakios_mali_dvfs_tick(uint32_t util_pct)
 
 	if (mali_dvfs_disabled || mali_gpueb_magic_cached == 0U ||
 	    mali_cur_gpu_opp == MALI_OPP_OFF) {
-		return;
+		return false;
 	}
-	if (util_pct < 15U) {
+	hakios_mali_gpufreq_status(&fgpu, &fstack, &temp_raw, NULL, NULL);
+	if (woken) {
+		mali_dvfs_idle_streak = 5U;     /* (one frame alone: back at the floor after three quiet looks) */
+		want_opp = mali_cur_gpu_opp < 20U ? mali_cur_gpu_opp : 20U;
+	} else if (util_pct < 15U && longest_us <= MALI_FRAME_GOAL_US) {
 		if (++mali_dvfs_idle_streak >= 8U) {
-			want_opp = 48U;         /* idle floor: 572/364 MHz */
+			want_opp = MALI_DVFS_FLOOR;
 		} else {
 			want_opp = mali_cur_gpu_opp < 20U ? mali_cur_gpu_opp : 20U;
 		}
@@ -521,9 +584,29 @@ hakios_mali_dvfs_tick(uint32_t util_pct)
 		} else {
 			want_opp = 0U;          /* 1612 peak burst */
 		}
+		/* frames that would miss 120 Hz at this clock, however much of the time between them is free */
+		if (longest_us > MALI_FRAME_GOAL_US) {
+			uint32_t mhz = fstack != 0U ? fstack / 1000U : MALI_OPP_TOP_MHZ - MALI_OPP_STEP_MHZ * mali_cur_stack_opp;
+			uint64_t need = (uint64_t)mhz * longest_us / MALI_FRAME_GOAL_US;
+
+			if (need > 1430U) {
+				want_opp = 0U;
+			} else if (need > 1092U && want_opp > 7U) {
+				want_opp = 7U;
+			}
+		}
+	}
+	/* faster at once; slower when three looks in a row ask for it (the idle floor counted its own) */
+	if (want_opp > mali_cur_gpu_opp && want_opp != MALI_DVFS_FLOOR) {
+		if (++mali_dvfs_slower < 3U) {
+			want_opp = mali_cur_gpu_opp;
+		} else {
+			mali_dvfs_slower = 0U;
+		}
+	} else {
+		mali_dvfs_slower = 0U;
 	}
 
-	hakios_mali_gpufreq_status(&fgpu, &fstack, &temp_raw, NULL, NULL);
 	if (temp_raw > 0) {
 		int32_t temp_mc = (temp_raw < 200) ? temp_raw * 1000 : temp_raw;
 		if (temp_mc >= 95000) min_opp = 43U;
@@ -541,10 +624,12 @@ hakios_mali_dvfs_tick(uint32_t util_pct)
 		}
 	}
 
+	mali_dvfs_account(fstack, temp_raw, longest_us, woken, want_opp < min_opp);
 	if (want_opp < min_opp) {
 		want_opp = min_opp;
 	}
 	(void)hakios_mali_set_opp(want_opp, want_opp);
+	return mali_cur_stack_opp >= MALI_DVFS_FLOOR;
 }
 
 /* a PLL's CON1 as its frequency in kHz: PCW * 26 MHz / 2^14, then 2^post */

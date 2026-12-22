@@ -14,8 +14,8 @@
  * is the CCI's target: it is never written here.
  *
  * Measurement: the actual clock of every processor that is up, by a chain of dependent adds (one per cycle), each on its own
- * core (hakios_bind_core in osfmk/arm64/psci_smp.c): before the change, ~50 ms after it, and again at 30 s and 60 s (for
- * throttling). Bounded throughout: no loop waits on the hardware longer than its count.
+ * core (hakios_bind_core in osfmk/arm64/psci_smp.c): before the change, ~50 ms after it, and again every 30 s of the first
+ * 150 (for throttling), with what the firmware says it limits (log_limits). Bounded throughout: no loop waits on the hardware longer than its count.
  */
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
@@ -54,7 +54,7 @@ extern void hakios_lvts_read(uint32_t *cpu_raw, uint32_t *gpu_raw, uint32_t *soc
 #define CPUFREQ_MTK_SETTLE_US   50000U
 #define CPUFREQ_MTK_LATER_US    30000000U
 #define CPUFREQ_MTK_CHAIN_ADDS  200000U
-#define CPUFREQ_MTK_RUNS        3U
+#define CPUFREQ_MTK_RUNS        8U
 #define CPUFREQ_MTK_GOV_MS      100U
 
 struct cpufreq_mtk_domain {
@@ -146,22 +146,19 @@ chain_ns(void)
 	return ns;
 }
 
-/* The clock of the core the thread is bound to, in MHz: the mean of the runs (0 if none could be timed) */
+/* The clock of the core the thread is bound to, in MHz: the best run (an interrupt in a run only makes it look slower) */
 static uint32_t
 core_mhz(void)
 {
-	uint64_t sum = 0;
-	uint32_t runs = 0;
+	uint64_t best = 0;
 
 	for (unsigned i = 0; i < CPUFREQ_MTK_RUNS; i++) {
 		uint64_t ns = chain_ns();
+		uint64_t mhz = ns != 0 ? (uint64_t)CPUFREQ_MTK_CHAIN_ADDS * 1000ULL / ns : 0;  /* adds per microsecond */
 
-		if (ns != 0) {
-			sum += (uint64_t)CPUFREQ_MTK_CHAIN_ADDS * 1000ULL / ns;     /* adds per microsecond: MHz */
-			runs++;
-		}
+		best = mhz > best ? mhz : best;
 	}
-	return runs != 0U ? (uint32_t)(sum / runs) : 0U;
+	return (uint32_t)best;
 }
 
 /* The clock of every processor that is up (mhz[cpu], present[cpu]); the thread is unbound at the end */
@@ -270,6 +267,89 @@ eval_thermal_tier(unsigned cur_tier, uint32_t raw_min)
 	return 0U;
 }
 
+/*
+ * What the firmware (MCUPM) limits the clusters to. In every run so far the cores were at about half of what was asked by 30 s
+ * and the X925 at its lowest clock by 60 s. The stock thermal_interface.ko (disassembled) shares two memories with it,
+ * phone.dts's therm-intf: SRAM at 0x114000 and the MCUPM's own at 0x0c2cd450, which it reads where SRAM +0xc8 is 1.
+ *   SRAM  +0x100 the CPU's temperature target in mC (+0x104 GPU, +0x108 APU), +0x110 CPU's power budget in mW (+0x114, +0x118),
+ *         +0x14c lowest clock of a throttled cluster (3), +0x184 GPU's limit, +0x200 a cluster's highest clock now (3), +0x260 a cpu's (8)
+ *   MCUPM +0x20 a cpu's headroom to the target in degrees (8), +0xa0 target, +0xa4 budget, +0xd4 highest clock now (3), +0x124 a cpu's (8)
+ * mtk_peak_power_budget.ko's part is SRAM 0x117700, 0x100 bytes; its words that are not 0 are said once.
+ */
+#define MTK_SRAM_PA             0x00114000ULL
+#define MTK_SRAM_SIZE           0x4000U
+#define MTK_SRAM_PPB            0x3700U
+#define MTK_TCM_PA              0x0c2cc000ULL
+#define MTK_TCM_THERM           0x1450U
+#define MTK_TTJ_STOCK           95000U          /* the stock driver's own default */
+
+static vm_offset_t mtk_sram, mtk_tcm;
+
+static unsigned
+put_words(char *line, unsigned len, unsigned size, const char *name, vm_offset_t at, unsigned n)
+{
+	for (unsigned i = 0; i < n && len + 14U < size; i++) {
+		len += (unsigned)snprintf(line + len, size - len, "%s%d", i ? "/" : name, (int)rd(at + 4U * i));
+	}
+	return len;
+}
+
+static void
+log_limits(void)
+{
+	static bool ppb_said;
+	vm_offset_t t = mtk_tcm + MTK_TCM_THERM;
+	char line[340];
+	unsigned len = 0;
+
+	len = put_words(line, len, sizeof(line), " ttj=", mtk_sram + 0x100U, 3);
+	len = put_words(line, len, sizeof(line), " budget=", mtk_sram + 0x110U, 3);
+	len = put_words(line, len, sizeof(line), " least=", mtk_sram + 0x14cU, 3);
+	len = put_words(line, len, sizeof(line), " gpu=", mtk_sram + 0x184U, 1);
+	len = put_words(line, len, sizeof(line), " most=", mtk_sram + 0x200U, 3);
+	len = put_words(line, len, sizeof(line), " cpu=", mtk_sram + 0x260U, 8);
+	hakios_say("mtk limits: sram, mcupm's own %d:%s\n", (int)rd(mtk_sram + 0xc8U), line);
+	len = put_words(line, 0, sizeof(line), " ttj,budget=", t + 0xa0U, 2);
+	len = put_words(line, len, sizeof(line), " least=", t + 0xc0U, 3);
+	len = put_words(line, len, sizeof(line), " most=", t + 0xd4U, 3);
+	len = put_words(line, len, sizeof(line), " cpu=", t + 0x124U, 8);
+	len = put_words(line, len, sizeof(line), " headroom=", t + 0x20U, 8);
+	hakios_say("mtk limits: mcupm:%s\n", line);
+	if (!ppb_said) {
+		ppb_said = true;
+		len = 0;
+		line[0] = 0;
+		for (unsigned i = 0; i < 0x100U && len + 20U < sizeof(line); i += 4U) {
+			uint32_t v = rd(mtk_sram + MTK_SRAM_PPB + i);
+
+			if (v != 0U) {
+				len += (unsigned)snprintf(line + len, sizeof(line) - len, " %x:%u", i, v);
+			}
+		}
+		hakios_say("mtk limits: power budget:%s\n", len ? line : " all 0");
+	}
+}
+
+/* A temperature target lower than the stock default is set to that default, never higher. True: one was changed */
+static bool
+raise_ttj(void)
+{
+	vm_offset_t at[2] = { mtk_sram + 0x100U, mtk_tcm + MTK_TCM_THERM + 0xa0U };
+	bool changed = false;
+
+	for (unsigned i = 0; i < 2U; i++) {
+		uint32_t was = rd(at[i]);
+
+		if (was < MTK_TTJ_STOCK) {
+			wr(at[i], MTK_TTJ_STOCK);
+			hakios_say("mtk limits: %s's temperature target %u -> %u mC (the stock default)\n", i ? "mcupm" : "sram", was,
+			    rd(at[i]));
+			changed = true;
+		}
+	}
+	return changed;
+}
+
 static void
 cpufreq_mtk_thread(__unused void *parameter, __unused wait_result_t result)
 {
@@ -354,7 +434,11 @@ cpufreq_mtk_thread(__unused void *parameter, __unused wait_result_t result)
 
 	unsigned tier = 0U;
 	uint32_t ticks = 0U;
-	bool logged30 = false, logged60 = false;
+
+	mtk_sram = ml_io_map((vm_offset_t)MTK_SRAM_PA, MTK_SRAM_SIZE);
+	mtk_tcm = ml_io_map((vm_offset_t)MTK_TCM_PA, 0x4000U);
+	unsigned logged = 0;
+	char label[24];
 
 	for (;;) {
 		uint32_t cpu_raw = 0U, soc_raw = 0U, hottest_raw = 0U;
@@ -385,15 +469,19 @@ cpufreq_mtk_thread(__unused void *parameter, __unused wait_result_t result)
 			    tier, domains[0].target_mhz, domains[1].target_mhz, domains[2].target_mhz,
 			    cpu_raw, soc_raw);
 		}
-		if (!logged30 && ticks * CPUFREQ_MTK_GOV_MS >= 30000U) {
-			logged30 = true;
+		if (logged < 5U && ticks * CPUFREQ_MTK_GOV_MS >= 30000U * (logged + 1U)) {
+			logged++;
+			snprintf(label, sizeof(label), "MHz at %u s", 30U * logged);
 			measure_all(mhz_after, present);
-			log_measure("MHz at 30 s", mhz_after, present, false);
-		}
-		if (!logged60 && ticks * CPUFREQ_MTK_GOV_MS >= 60000U) {
-			logged60 = true;
-			measure_all(mhz_after, present);
-			log_measure("MHz at 60 s", mhz_after, present, false);
+			log_measure(label, mhz_after, present, false);
+			if (mtk_sram != 0 && mtk_tcm != 0) {
+				log_limits();
+				if (logged == 1U && raise_ttj()) {
+					sleep_ms(1000U);
+					measure_all(mhz_after, present);
+					log_measure("MHz 1 s after that", mhz_after, present, false);
+				}
+			}
 		}
 	}
 	thread_terminate(current_thread());
