@@ -207,6 +207,10 @@ test_scaler(NSMutableString *all)
 		}
 	}
 	CVPixelBufferUnlockBaseAddress(from, 0);
+	/* (a mark, so that a scaler that writes nothing is told from one that writes zeros) */
+	CVPixelBufferLockBaseAddress(to, 0);
+	memset_pattern4(CVPixelBufferGetBaseAddress(to), &(uint32_t){ 0x11223344 }, CVPixelBufferGetBytesPerRow(to) * 1386);
+	CVPixelBufferUnlockBaseAddress(to, 0);
 	status = VTPixelTransferSessionTransferImage(session, from, to);
 	CVPixelBufferLockBaseAddress(to, kCVPixelBufferLock_ReadOnly);
 	for (unsigned k = 0; k < 4; k++) {
