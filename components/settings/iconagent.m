@@ -327,6 +327,116 @@ my_symbol(id self, SEL sel, CGSize size, CGFloat scale)
 	return image;
 }
 
+/* ---- the fix, for a graphic icon whose definition the type database does not give ----
+ * A row's icon names a type and no more (its configuration has ISTypeIdentifier, "com.apple.graphic-icon.wifi"), and
+ * -[ISGraphicIconConfigurationParser aliasedConfigurationDictionary] asks LaunchServices for that type's definition: the
+ * symbol and the colours. Without an answer the symbol is questionmark.app.dashed on blue, and every row had that one
+ * (fetch87). The definitions are in the system's own list of types, which LaunchServices reads as well: what is missing
+ * is taken from there. The first ones are said, with what the database had. */
+#define TYPES "/System/Library/CoreServices/MobileCoreTypes.bundle/Info.plist"
+
+static NSDictionary *
+graphic_configuration(NSString *type)
+{
+	static NSDictionary *all;
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:@TYPES];
+		NSMutableDictionary *found = [NSMutableDictionary dictionary];
+
+		for (NSString *list in @[ @"UTImportedTypeDeclarations", @"UTExportedTypeDeclarations" ]) {
+			for (NSDictionary *one in info[list]) {
+				NSString *name = one[@"UTTypeIdentifier"];
+				NSDictionary *icons = one[@"UTTypeIcons"];
+				NSDictionary *own = [icons isKindOfClass:[NSDictionary class]] ? icons[@"ISGraphicIconConfiguration"] : nil;
+
+				if ([name isKindOfClass:[NSString class]] && [own isKindOfClass:[NSDictionary class]] &&
+				    own[@"ISSymbolName"] != nil) {
+					found[name] = own;
+				}
+			}
+		}
+		say("%lu graphic icons in the system's list of types", (unsigned long)found.count);
+		all = found;
+	});
+	return [type isKindOfClass:[NSString class]] ? all[type] : nil;
+}
+
+static IMP orig_icons;           /* -[UTTypeRecord iconDictionary] */
+
+/* what the type database says about TYPE, for the log */
+static NSString *
+database_says(NSString *type)
+{
+	Class records = objc_getClass("UTTypeRecord");
+	SEL with = sel_registerName("typeRecordWithIdentifier:"), declared = sel_registerName("isDeclared");
+
+	if (records == Nil || ![records respondsToSelector:with]) {
+		return @"no UTTypeRecord";
+	}
+	id record = ((id (*)(id, SEL, id))objc_msgSend)(records, with, type);
+	if (record == nil) {
+		return @"no record";
+	}
+	BOOL is = [record respondsToSelector:declared] && ((BOOL (*)(id, SEL))objc_msgSend)(record, declared);
+	id icons = orig_icons != NULL ? ((id (*)(id, SEL))orig_icons)(record, sel_registerName("iconDictionary")) :
+	    call_id(record, "iconDictionary");
+	return [NSString stringWithFormat:@"a record, %s, icon keys %@", is ? "declared" : "NOT declared",
+	    [icons isKindOfClass:[NSDictionary class]] ? [[icons allKeys] componentsJoinedByString:@" "] : icons == nil ? @"none" :
+	    NSStringFromClass([icons class])];
+}
+
+static IMP orig_aliased, orig_name;
+
+/* -[UTTypeRecord iconDictionary], for those who ask the type itself and not by a row's configuration */
+static id
+my_icons(id self, SEL sel)
+{
+	id got = ((id (*)(id, SEL))orig_icons)(self, sel);
+	NSString *type = call_id(self, "identifier");
+
+	if (![type isKindOfClass:[NSString class]] || ![type hasPrefix:@"com.apple.graphic-icon"] ||
+	    ([got isKindOfClass:[NSDictionary class]] && got[@"ISGraphicIconConfiguration"] != nil)) {
+		return got;
+	}
+	NSDictionary *mine = graphic_configuration(type);
+	return mine != nil ? @{ @"ISGraphicIconConfiguration" : mine } : got;
+}
+
+static id
+my_aliased(id self, SEL sel)
+{
+	static int said;
+	NSDictionary *got = ((id (*)(id, SEL))orig_aliased)(self, sel);
+	NSDictionary *own = call_id(self, "configDict");
+	NSString *type = [own isKindOfClass:[NSDictionary class]] ? own[@"ISTypeIdentifier"] : nil;
+
+	if (type == nil || ([got isKindOfClass:[NSDictionary class]] && got[@"ISSymbolName"] != nil)) {
+		return got;
+	}
+	NSDictionary *mine = graphic_configuration(type);
+	if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 6) {
+		say("%s: the database has %s; %s", type.UTF8String, database_says(type).UTF8String,
+		    mine != nil ? "taken from the system's list" : "NOT in the system's list either");
+	}
+	return mine != nil ? mine : got;
+}
+
+static id
+my_name(id self, SEL sel)
+{
+	static int said;
+	NSString *name = ((id (*)(id, SEL))orig_name)(self, sel);
+
+	if ([name isEqual:@"questionmark.app.dashed"] && __atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 6) {
+		NSString *own = [[call_id(self, "configDict") description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+
+		say("a graphic icon still without a symbol: %.240s", own != nil ? own.UTF8String : "no configuration");
+	}
+	return name;
+}
+
 /*
  * The icons drawn before the fix are kept: iconservicesagent's store is on the storage (var_flash=ufs keeps /private/var
  * from boot to boot), and a request it has answered once is answered from there -- with the empty picture of an
@@ -334,7 +444,7 @@ my_symbol(id self, SEL sel, CGSize size, CGFloat scale)
  * store is emptied; every icon is then drawn again, the graphic ones through the fix. (11-24: this boot's Settings got
  * its empty Wi-Fi, Battery ... icons in 0 ms, from the store.)
  */
-#define ICON_FIX 1
+#define ICON_FIX 2
 #define ICON_STORE "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache"
 /* (beside the store, where the agent writes: in its own Caches directory the stamp was never written, 11-24, and the
  * store was emptied at every start of the agent) */
@@ -389,5 +499,14 @@ hakios_iconagent_init(void)
 	}
 	BOOL hooked = replace(objc_getClass("ISGraphicSymbolResource"), sel_registerName("imageForSize:scale:"), (IMP)my_symbol,
 	    &orig_symbol, NO);
-	say("empty graphic symbols drawn again: %s", hooked ? "yes" : "NOT FOUND");
+	Class parser = objc_getClass("ISGraphicIconConfigurationParser");
+	BOOL aliased = replace(parser, sel_registerName("aliasedConfigurationDictionary"), (IMP)my_aliased, &orig_aliased, NO);
+	BOOL named = replace(parser, sel_registerName("symbolName"), (IMP)my_name, &orig_name, NO);
+	Class record = objc_getClass("UTTypeRecord");
+	SEL icons = sel_registerName("iconDictionary");
+	/* (its own method only: an inherited one is every record's) */
+	BOOL typed = record != Nil && class_getInstanceMethod(record, icons) != class_getInstanceMethod(class_getSuperclass(record), icons)
+	    && replace(record, icons, (IMP)my_icons, &orig_icons, NO);
+	say("empty graphic symbols drawn again: %s; missing definitions from the system's list: %s, for the types themselves: %s",
+	    hooked ? "yes" : "NOT FOUND", aliased && named ? "yes" : "NOT FOUND", typed ? "yes" : "NOT FOUND");
 }

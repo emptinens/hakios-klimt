@@ -1,0 +1,364 @@
+/*
+ * The instructions of FEAT_CSSC in the dyld shared cache, replaced where they stand.
+ *
+ * iOS 27's shared cache has 664 thousand of them and this processor none: each one executed was an undefined instruction
+ * trap, 1550 million in the first 170 s of a boot, at a kernel entry each even with the vector doing them by itself
+ * (a64emu_fast.h). Here one that trapped is overwritten with a branch to a few instructions that do the same
+ * (a64emu_isle.h), and never traps again.
+ *
+ * Those stand in the gaps the cache leaves between its files' mappings, of which there is one within a branch's reach of
+ * any code: ISLE_BYTES of each gap are an island, memory of ours that is mapped there, for reading and executing, in every
+ * shared region that is made (hakios_isles_map). A region in which that cannot be done keeps its code as it is.
+ *
+ * The code's page is the file's own, seen by every process with the region: it is written through the kernel's view of
+ * physical memory, with a compare and exchange that takes nothing but the very instruction that trapped. The page is not
+ * marked as changed, so one that is thrown out comes back from the file with the instruction in it, traps, and gets
+ * the branch again.
+ *
+ * boot-arg cssc_isles=0: off, everything as before.
+ */
+#include <mach/mach_types.h>
+#include <mach/shared_region.h>
+#include <kern/kalloc.h>
+#include <kern/locks.h>
+#include <kern/startup.h>
+#include <kern/task.h>
+#include <kern/thread.h>
+#include <machine/atomic.h>
+#include <vm/pmap.h>
+#include <vm/vm_kern_xnu.h>
+#include <vm/vm_map_internal.h>
+#include <vm/vm_object_internal.h>
+#include <vm/vm_page_internal.h>
+#include <vm/vm_shared_region.h>
+#include <vm/vm_shared_region_internal.h>
+#include <arm/caches_internal.h>
+#include <arm/misc_protos.h>
+#include <arm64/a64emu_isle.h>
+
+#define ISLE_BYTES      (256UL << 10)
+#define ISLE_ALIGN      16384UL                         /* a page of the region's, whatever the kernel's is */
+#define ISLES           64
+#define ISLE_REACH      ((128LL << 20) - 65536)         /* a B's, less a little */
+#define SITES           131072u                         /* places remembered; three quarters of them are used at most */
+#define MAPPINGS        256
+
+struct isle {
+	uint64_t        at;             /* from the region's base, without the slide */
+	uint32_t       *words;          /* the kernel's own mapping, written */
+	uint32_t        used;           /* words */
+	vm_object_t     object;
+};
+struct isle_site {
+	uint32_t        place;          /* the instruction's, in words from the region's base, plus 1; 0: free */
+	uint32_t        instr;          /* what stood there */
+	uint32_t        where;          /* what stands in for it: the island << 16 | its word */
+};
+
+static TUNABLE(uint32_t, hakios_isles_on, "cssc_isles", 1);
+static LCK_GRP_DECLARE(isles_grp, "hakios_isles");
+static LCK_MTX_DECLARE(isles_lock, &isles_grp);         /* all of these */
+static struct isle isles[ISLES];
+static unsigned isle_count;
+static struct isle_site *isle_sites;
+static uint32_t isle_site_count;
+uint64_t hakios_isles_stat[4];                          /* places, written again, words, places left as they are */
+
+void hakios_isles_map(vm_shared_region_t region, vm_map_t map, int count, struct _sr_file_mappings *files);
+bool hakios_isles_put(uint64_t pc, uint32_t instr);
+bool hakios_isles_was(uint64_t pc, uint32_t *instr);
+
+/* one island: its memory, wired, and the kernel's mapping of it */
+static bool
+isle_make(struct isle *isle, uint64_t at)
+{
+	vm_map_kernel_flags_t flags = VM_MAP_KERNEL_FLAGS_ANYWHERE();
+	vm_object_t object = vm_object_allocate(ISLE_BYTES, kernel_map->serial_id);
+	vm_map_offset_t address = 0;
+
+	if (object == VM_OBJECT_NULL) {
+		return false;
+	}
+	flags.vmkf_no_copy_on_read = 1;
+	flags.vmkf_range_id = KMEM_RANGE_ID_DATA_SHARED;
+	if (vm_map_enter(kernel_map, &address, ISLE_BYTES, 0, flags, object, 0, FALSE, VM_PROT_READ | VM_PROT_WRITE,
+	    VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_NONE) != KERN_SUCCESS) {
+		vm_object_deallocate(object);
+		return false;
+	}
+	vm_object_reference(object);                    /* (the mapping took the one it was made with; this one is ours) */
+	if (vm_map_wire_kernel(kernel_map, address, address + ISLE_BYTES, VM_PROT_READ | VM_PROT_WRITE, VM_KERN_MEMORY_OSFMK,
+	    FALSE) != KERN_SUCCESS) {
+		vm_map_remove(kernel_map, address, address + ISLE_BYTES);
+		vm_object_deallocate(object);
+		return false;
+	}
+	bzero((void *)address, ISLE_BYTES);             /* (0 is an undefined instruction) */
+	/* a process that asks for signed code gets these pages too: they pass for checked, and as never written to */
+	vm_object_lock(object);
+	for (vm_object_offset_t offset = 0; offset < ISLE_BYTES; offset += PAGE_SIZE) {
+		vm_page_t page = vm_page_lookup(object, offset);
+
+		if (page != VM_PAGE_NULL) {
+			page->vmp_cs_validated = VMP_CS_ALL_TRUE;
+			page->vmp_wpmapped = FALSE;
+		}
+	}
+	vm_object_unlock(object);
+	isle->at = at;
+	isle->words = (uint32_t *)address;
+	isle->used = 0;
+	isle->object = object;
+	return true;
+}
+
+/* the islands, one at the end of each gap between the files' mappings that has room for it. The lock is held. */
+static void
+isles_make(vm_shared_region_t region, int count, struct _sr_file_mappings *files)
+{
+	const uint64_t base = region->sr_base_address + region->sr_slide;
+	struct { uint64_t from, to; } *map = kalloc_data(MAPPINGS * sizeof(*map), Z_WAITOK);
+	unsigned mappings = 0;
+
+	isle_sites = kalloc_data(SITES * sizeof(*isle_sites), Z_WAITOK | Z_ZERO);
+	if (map == NULL || isle_sites == NULL) {
+		goto out;
+	}
+	for (int f = 0; f < count; f++) {
+		for (uint32_t m = 0; m < files[f].mappings_count; m++) {
+			const struct shared_file_mapping_slide_np *one = &files[f].mappings[m];
+
+			if (mappings == MAPPINGS) {
+				printf("a64emu: islands: too many mappings: none\n");
+				goto out;
+			}
+			if (one->sms_address + one->sms_size <= base) {
+				continue;               /* (one that is not slid, below the others) */
+			}
+			map[mappings].from = one->sms_address > base ? (one->sms_address - base) & ~(ISLE_ALIGN - 1) : 0;
+			map[mappings++].to = (one->sms_address + one->sms_size - base + ISLE_ALIGN - 1) & ~(ISLE_ALIGN - 1);
+		}
+	}
+	for (unsigned m = 0; m < mappings && isle_count < ISLES; m++) {
+		uint64_t end = map[m].to, next = UINT64_MAX;
+
+		for (unsigned n = 0; n < mappings; n++) {
+			if (map[n].to > end) {
+				next = MIN(next, MAX(map[n].from, end));
+			}
+		}
+		if (next == UINT64_MAX || next - end < ISLE_BYTES + 2 * ISLE_ALIGN) {
+			continue;
+		}
+		bool there = false;                     /* (two mappings may end at one place) */
+		for (unsigned i = 0; i < isle_count; i++) {
+			there |= isles[i].at == next - ISLE_ALIGN - ISLE_BYTES;
+		}
+		if (!there && isle_make(&isles[isle_count], next - ISLE_ALIGN - ISLE_BYTES)) {
+			isle_count++;
+		}
+	}
+	printf("a64emu: islands: %u of %lu KB in the gaps of %u mappings, slide %#x\n", isle_count, ISLE_BYTES >> 10, mappings,
+	    region->sr_slide);
+out:
+	if (map != NULL) {
+		kfree_data(map, MAPPINGS * sizeof(*map));
+	}
+}
+
+/*
+ * From vm_shared_region_map_file(): region's files are mapped into map and nobody runs with it yet. The first one's gaps
+ * say where the islands are; every later one of the same cache has the same.
+ */
+void
+hakios_isles_map(vm_shared_region_t region, vm_map_t map, int count, struct _sr_file_mappings *files)
+{
+	unsigned bad = 0;
+
+	if (!hakios_isles_on || region->sr_driverkit || !region->sr_64bit || region->sr_cpu_type != CPU_TYPE_ARM64) {
+		return;
+	}
+	lck_mtx_lock(&isles_lock);
+	if (isle_count == 0 && isle_sites == NULL) {
+		isles_make(region, count, files);
+	}
+	for (unsigned i = 0; i < isle_count; i++) {
+		vm_map_offset_t address = isles[i].at + region->sr_slide;       /* (the map begins at the region's base) */
+		vm_map_kernel_flags_t flags = VM_MAP_KERNEL_FLAGS_FIXED();
+		kern_return_t kr;
+
+		flags.vmkf_no_copy_on_read = 1;
+		flags.vmf_permanent = true;
+		vm_object_reference(isles[i].object);
+		kr = vm_map_enter(map, &address, ISLE_BYTES, 0, flags, isles[i].object, 0, FALSE, VM_PROT_READ | VM_PROT_EXECUTE,
+		    VM_PROT_READ | VM_PROT_EXECUTE, VM_INHERIT_DEFAULT);
+		if (kr != KERN_SUCCESS) {
+			vm_object_deallocate(isles[i].object);
+			if (bad++ == 0) {
+				printf("a64emu: islands: no room at %#llx in a shared region (%d)\n", (unsigned long long)isles[i].at, kr);
+			}
+		}
+	}
+	region->sr_hakios_isles = isle_count != 0 && bad == 0;
+	if (isle_count != 0) {
+		printf("a64emu: islands: a shared region %s them (slide %#x)\n", bad == 0 ? "has" : "is WITHOUT", region->sr_slide);
+	}
+	lck_mtx_unlock(&isles_lock);
+}
+
+/* the caller's shared region with islands that pc is in, and pc's place in it */
+static vm_shared_region_t
+isle_region(uint64_t pc, uint64_t *start)
+{
+	vm_shared_region_t region = current_task()->shared_region;
+
+	if (region == NULL || !region->sr_hakios_isles) {
+		return NULL;
+	}
+	*start = region->sr_base_address + region->sr_slide;
+	return pc >= *start && pc - *start < region->sr_size ? region : NULL;
+}
+
+/* the place's entry, or the free one where it would go. The lock is held. */
+static struct isle_site *
+isle_find(uint64_t offset)
+{
+	const uint32_t place = (uint32_t)(offset >> 2) + 1;
+	uint32_t i = (uint32_t)((place * 0x9e3779b97f4a7c15ULL) >> 40) & (SITES - 1);
+
+	while (isle_sites[i].place != 0 && isle_sites[i].place != place) {
+		i = (i + 1) & (SITES - 1);
+	}
+	return &isle_sites[i];
+}
+
+static bool
+isle_read(__unused void *context, uint64_t pc, uint32_t *instr)
+{
+	return copyin((user_addr_t)pc, instr, sizeof(*instr)) == 0;
+}
+
+static uint32_t
+isle_branch(uint64_t from, uint64_t to)
+{
+	return 0x14000000U | ((uint32_t)((int64_t)(to - from) >> 2) & 0x3ffffffU);
+}
+
+/* what stands in for instr at offset, made and put on the nearest island with room. The lock is held. */
+static bool
+isle_place(struct isle_site *site, uint64_t offset, uint32_t instr, bool dead)
+{
+	uint32_t words[A64EMU_ISLE_WORDS + 1];
+	unsigned count = isle_build(instr, dead, words), best = ISLES;
+	int64_t nearest = ISLE_REACH;
+
+	if (count == 0 || isle_site_count >= SITES / 4 * 3) {
+		return false;
+	}
+	for (unsigned i = 0; i < isle_count; i++) {
+		int64_t away = (int64_t)(isles[i].at + isles[i].used * 4 - offset);
+
+		away = away < 0 ? -away : away;
+		if (isles[i].used + count + 1 <= ISLE_BYTES / 4 && away < nearest) {
+			nearest = away;
+			best = i;
+		}
+	}
+	if (best == ISLES) {
+		return false;
+	}
+	struct isle *isle = &isles[best];
+	uint32_t *to = isle->words + isle->used;
+
+	words[count] = isle_branch(isle->at + (isle->used + count) * 4, offset + 4);
+	for (unsigned k = 0; k <= count; k++) {
+		to[k] = words[k];
+	}
+	InvalidatePoU_IcacheRegion((vm_offset_t)to, (count + 1) * 4);
+	site->instr = instr;
+	site->where = best << 16 | isle->used;
+	site->place = (uint32_t)(offset >> 2) + 1;
+	isle->used += count + 1;
+	isle_site_count++;
+	hakios_isles_stat[0]++;
+	hakios_isles_stat[2] += count + 1;
+	return true;
+}
+
+/* the instruction at pc, in the page of the caller's memory that holds it, exchanged */
+static bool
+isle_exchange(uint64_t pc, uint32_t instr, uint32_t branch)
+{
+	bool done = false;
+
+	disable_preemption();
+	pmap_paddr_t physical = pmap_find_pa(vm_map_pmap(current_map()), pc);
+	if (physical != 0 && isphysmem(physical)) {
+		uint32_t *word = (uint32_t *)phystokv(physical);
+
+		/* (should the page have become another one meanwhile, it does not have this instruction at this place) */
+		if (mmu_kvtop_wpreflight((vm_offset_t)word) != 0 && os_atomic_cmpxchg(word, instr, branch, release)) {
+			InvalidatePoU_IcacheRegion((vm_offset_t)word, sizeof(*word));
+			done = true;
+		}
+	}
+	enable_preemption();
+	return done;
+}
+
+/*
+ * From hakios_a64emu(), which has just done instr, of the shared region, for the caller: from now on it is done without
+ * the kernel. False when it stays as it is.
+ */
+bool
+hakios_isles_put(uint64_t pc, uint32_t instr)
+{
+	unsigned left = A64EMU_ISLE_LOOK;
+	uint64_t start;
+	bool done = false;
+
+	if (isle_region(pc, &start) == NULL) {
+		return false;
+	}
+	const uint64_t offset = pc - start;
+	const bool dead = isle_flags_dead(isle_read, NULL, pc, 2, &left);
+
+	lck_mtx_lock(&isles_lock);
+	struct isle_site *site = isle_find(offset);
+	const bool known = site->place != 0;
+
+	if (known ? site->instr == instr : isle_place(site, offset, instr, dead)) {
+		const struct isle *isle = &isles[site->where >> 16];
+		const uint64_t to = isle->at + (site->where & 0xffffU) * 4;
+		uint32_t first = 0;
+
+		/* (the branch goes nowhere the caller cannot follow it) */
+		if (copyin((user_addr_t)(start + to), &first, sizeof(first)) == 0 && first == isle->words[site->where & 0xffffU]) {
+			done = isle_exchange(pc, instr, isle_branch(offset, to));
+		}
+		hakios_isles_stat[1] += known && done;
+	}
+	hakios_isles_stat[3] += !done;
+	lck_mtx_unlock(&isles_lock);
+	return done;
+}
+
+/* An undefined instruction trap at pc, where a branch of ours is by now: another processor put it there meanwhile. What stood there. */
+bool
+hakios_isles_was(uint64_t pc, uint32_t *instr)
+{
+	uint64_t start;
+	bool found = false;
+
+	if ((*instr & 0xfc000000U) != 0x14000000U || isle_region(pc, &start) == NULL) {
+		return false;
+	}
+	lck_mtx_lock(&isles_lock);
+	const struct isle_site *site = isle_find(pc - start);
+	if (site->place != 0) {
+		*instr = site->instr;
+		found = true;
+	}
+	lck_mtx_unlock(&isles_lock);
+	return found;
+}

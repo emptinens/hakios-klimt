@@ -33,6 +33,11 @@
 
 bool hakios_a64emu(arm_context_t *context);
 
+/* a64emu_isles.c: FEAT_CSSC's instructions in the shared cache overwritten with a branch to what does the same */
+extern bool hakios_isles_put(uint64_t pc, uint32_t instr);
+extern bool hakios_isles_was(uint64_t pc, uint32_t *instr);
+extern uint64_t hakios_isles_stat[4];
+
 /*
  * What the exception vector does by itself (a64emu_fast.h, locore.s): the instructions entered here, by their address,
  * and how many it did, a line for each CPU (its number modulo A64EMU_FAST_CPUS).
@@ -374,6 +379,18 @@ fast_enter(uint64_t pc, uint32_t instr)
 	os_atomic_store(&a64emu_fast_table[at & (A64EMU_FAST_ENTRIES - 1)], 1ULL << 63 | at << 32 | instr, relaxed);
 }
 
+/* the instruction at pc traps no more: its place in the vector's table is for another */
+static void
+fast_leave(uint64_t pc)
+{
+	uint64_t at = (pc - SHARED_REGION_BASE_ARM64) >> 2;
+	uint64_t *entry = &a64emu_fast_table[at & (A64EMU_FAST_ENTRIES - 1)];
+
+	if ((os_atomic_load(entry, relaxed) >> 32) == (1ULL << 31 | at)) {
+		os_atomic_store(entry, 0, relaxed);
+	}
+}
+
 /* every ten seconds in which something still came here: how many the vector did and how many came here */
 static void
 fast_report(void)
@@ -394,7 +411,10 @@ fast_report(void)
 	for (unsigned k = 0; k < EMU_KINDS; k++) {
 		slow += os_atomic_load(&emu_count[k], relaxed);
 	}
-	printf("a64emu: stat %llu in the vector, %llu the long way\n", (unsigned long long)fast, (unsigned long long)slow);
+	printf("a64emu: stat %llu in the vector, %llu the long way; %llu places branch to an island (%llu words), %llu of them "
+	    "again after their page came back; %llu times left as it is\n", (unsigned long long)fast, (unsigned long long)slow,
+	    (unsigned long long)hakios_isles_stat[0], (unsigned long long)hakios_isles_stat[2],
+	    (unsigned long long)hakios_isles_stat[1], (unsigned long long)hakios_isles_stat[3]);
 }
 
 bool
@@ -409,11 +429,20 @@ hakios_a64emu(arm_context_t *context)
 		return false;
 	}
 	pc = get_saved_state_pc(ss);
-	if (copyin((user_addr_t)pc, &instr, sizeof(instr)) != 0 || !emulate(context, instr, &kind)) {
+	if (copyin((user_addr_t)pc, &instr, sizeof(instr)) != 0) {
 		return false;
 	}
-	if (kind == EMU_CSSC) {
-		fast_enter(pc, instr);
+	bool gone = hakios_isles_was(pc, &instr);       /* (trapped before its branch was there: done here once more) */
+
+	if (!emulate(context, instr, &kind)) {
+		return false;
+	}
+	if (kind == EMU_CSSC && !gone) {
+		if (fast_kind(instr) && hakios_isles_put(pc, instr)) {
+			fast_leave(pc);
+		} else {
+			fast_enter(pc, instr);
+		}
 	}
 	fast_report();
 	if (kind < EMU_KINDS) {
