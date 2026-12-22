@@ -2105,12 +2105,31 @@ hakios_mali_vm_map(unsigned c, uint64_t va, uint64_t pa, uint32_t flags)
 	return mali_vm_map_page(&mali_api.c[c].vm, va, pa, leaf) ? 0 : -1;
 }
 
+/* The ranges last taken out of each client's VM, for the fault lines: an address in one of them was used after its end */
+#define MALI_UNMAPS             64U
+static struct mali_unmap { uint64_t va, end, at_us; } mali_unmaps[MALI_CLIENTS][MALI_UNMAPS];
+static uint32_t mali_unmap_n[MALI_CLIENTS];
+
+static void
+mali_unmap_note(unsigned c, uint64_t va)
+{
+	struct mali_unmap *u = &mali_unmaps[c][(mali_unmap_n[c] - 1U) % MALI_UNMAPS];
+
+	if (mali_unmap_n[c] == 0 || u->end != va) {
+		u = &mali_unmaps[c][mali_unmap_n[c]++ % MALI_UNMAPS];
+		u->va = va;
+	}
+	u->end = va + 0x1000ULL;
+	u->at_us = now_us();
+}
+
 int
 hakios_mali_vm_unmap(unsigned c, uint64_t va)
 {
 	if (!mali_api.c[c].vm_live) {
 		return -1;
 	}
+	mali_unmap_note(c, va);
 	uint64_t *tbl = mali_api.c[c].vm.pgd;
 	for (int lvl = 0; lvl < 3; lvl++) {
 		uint64_t pte = tbl[(va >> (39 - lvl * 9)) & 0x1ffU];
@@ -2188,6 +2207,64 @@ mali_heap_chunk_of(unsigned c, uint64_t va, uint64_t *off_out)
 	return (int)(rel / mali_api.c[c].heap_chunk_size);
 }
 
+/* The leaf entry of va in client c's VM, 0 when a level of it is not there */
+static uint64_t
+mali_vm_leaf(unsigned c, uint64_t va)
+{
+	uint64_t *tbl = mali_api.c[c].vm.pgd;
+
+	for (int lvl = 0; lvl < 3; lvl++) {
+		uint64_t pte = tbl[(va >> (39 - lvl * 9)) & 0x1ffU];
+		if ((pte & 3ULL) == 0ULL) {
+			return 0;
+		}
+		tbl = (uint64_t *)phystokv((addr64_t)(pte & 0x0000fffffffff000ULL));
+	}
+	return tbl[(va >> 12) & 0x1ffU];
+}
+
+/*
+ * Where a faulting address may have come from: a range unmapped lately (used after its end), or a mapped address with
+ * the same low 32 bits (a pointer whose upper half was lost, as 0x17502400, 0x601a800 and 0x1ed92ca0 look). Read only.
+ */
+static void
+mali_fault_neighbours(unsigned c, uint64_t addr)
+{
+	const uint64_t low = addr & 0xffffffffULL;
+	unsigned said = 0;
+
+	if (c >= MALI_CLIENTS || !mali_api.c[c].vm_live) {
+		return;
+	}
+	hakios_say("mali: as1 fault: its own leaf %#llx, %u ranges unmapped so far\n",
+	    (unsigned long long)mali_vm_leaf(c, addr), mali_unmap_n[c]);
+	for (unsigned i = 0; i < MALI_UNMAPS && i < mali_unmap_n[c] && said < 4U; i++) {
+		const struct mali_unmap *u = &mali_unmaps[c][(mali_unmap_n[c] - 1U - i) % MALI_UNMAPS];
+		if ((addr >= u->va && addr < u->end) || (low >= (u->va & 0xffffffffULL) && low - (u->va & 0xffffffffULL) < u->end - u->va)) {
+			said++;
+			hakios_say("mali: as1 fault: in %#llx..%#llx, unmapped %llu ms ago\n", (unsigned long long)u->va,
+			    (unsigned long long)u->end, (unsigned long long)((now_us() - u->at_us) / 1000ULL));
+		}
+	}
+	said = 0;
+	for (uint64_t l0 = 0; l0 < 512U && said < 4U; l0++) {
+		if ((mali_api.c[c].vm.pgd[l0] & 3ULL) == 0ULL) {
+			continue;
+		}
+		for (uint64_t hi = l0 << 39; hi < (l0 + 1U) << 39 && said < 4U; hi += 1ULL << 32) {
+			uint64_t leaf = mali_vm_leaf(c, hi | low);
+			if ((leaf & 3ULL) != 0ULL && (hi | low) != addr) {
+				said++;
+				hakios_say("mali: as1 fault: %#llx is mapped (leaf %#llx)\n", (unsigned long long)(hi | low),
+				    (unsigned long long)leaf);
+			}
+		}
+	}
+	if (said == 0) {
+		hakios_say("mali: as1 fault: no mapped address has these low 32 bits\n");
+	}
+}
+
 /* AS1 fault decoder: reads the faulting VA both as a heap address and as one biased by 0x50000000 */
 static void
 mali_as1_fault_decode(unsigned c, uint64_t addr)
@@ -2197,6 +2274,7 @@ mali_as1_fault_decode(unsigned c, uint64_t addr)
 	int cb = addr >= MALI_HEAP_TAIL_BIAS ? mali_heap_chunk_of(c, addr - MALI_HEAP_TAIL_BIAS, &off_b) : -1;
 	hakios_say("mali: as1 fault addr=%#llx; minus chunk base: chunk=%d off=%#llx; minus 0x50000000: chunk=%d off=%#llx\n",
 	    (unsigned long long)addr, ca, (unsigned long long)off_a, cb, (unsigned long long)off_b);
+	mali_fault_neighbours(c, addr);
 }
 
 /*

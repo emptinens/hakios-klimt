@@ -524,6 +524,60 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  				/* secondary can only run realtime thread */
  				if (select_outcome == IDLE_NONE) {
  					select_outcome = IDLE_SMT_PAIR_REALTIME;
+@@ -5085,6 +5123,38 @@ choose_processor_smt(
+ 	return PROCESSOR_NULL;
+ }
+ #else /* !CONFIG_SCHED_SMT */
++/*
++ * hakios: a phone whose firmware numbers all its cores in one MPIDR cluster (MT6991: three Cortex-A720, three X4 and an
++ * X925) gives one pset in which every core looks the same, and the first idle one was the lowest numbered: the slowest.
++ * Boot-arg fast_cpus=MASK names the faster cores by cpu_id (0, the default: all alike, as before). A thread at or over
++ * fast_pri (default BASEPRI_USER_INITIATED, 37: the frontmost application, the window server) takes an idle fast core,
++ * the highest numbered first; one under it takes an idle other core. With none of its kind idle the search is as before.
++ */
++static TUNABLE(uint64_t, hakios_fast_cpus, "fast_cpus", 0);
++static TUNABLE(uint32_t, hakios_fast_pri, "fast_pri", BASEPRI_USER_INITIATED);
++
++/* The idle core of pset the thread is to have by its kind, or PROCESSOR_NULL. The pset is locked. */
++static processor_t
++hakios_choose_by_kind(processor_set_t pset, processor_t last, thread_t thread)
++{
++	uint64_t idle;
++	bool high;
++
++	if (hakios_fast_cpus == 0 || thread->sched_pri >= BASEPRI_RTQUEUES) {
++		return PROCESSOR_NULL;
++	}
++	high = (uint32_t)thread->sched_pri >= hakios_fast_pri;
++	idle = pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask & ~pset->pending_AST_URGENT_cpu_mask &
++	    ~pset->perfcontrol_cpu_migration_bitmask & (high ? hakios_fast_cpus : ~hakios_fast_cpus);
++	if (idle == 0) {
++		return PROCESSOR_NULL;
++	}
++	if (last != PROCESSOR_NULL && last->processor_set == pset && bit_test(idle, last->cpu_id)) {
++		return last;            /* its last core, its caches still warm */
++	}
++	return processor_array[high ? bit_first(idle) : lsb_first(idle)];
++}
++
+ /*
+  *	choose_processor:
+  *
+@@ -5109,6 +5179,14 @@ choose_processor(
+ 
+ 	assert3u(thread->sched_pri, <=, MAXPRI);
+ 
++	{
++		processor_t kind = hakios_choose_by_kind(pset, processor, thread);
++
++		if (kind != PROCESSOR_NULL) {
++			return kind;
++		}
++	}
++
+ 	/*
+ 	 * At this point, we may have a processor hint, and we may have
+ 	 * an initial starting pset. If the hint is not in the pset, or
 diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
 --- a/osfmk/kern/startup.c
 +++ b/osfmk/kern/startup.c

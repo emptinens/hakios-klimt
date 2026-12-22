@@ -57,6 +57,14 @@ SMALL = 4 << 20
 SKIP_EXT = ('.weights', '.weights_nonane', '.metallib', '.mov', '.pcm', '.scnz', '.espresso.net',
             '.espresso.shape', '.caf', '.m4a', '.aiff', '.mp4', '.heic', '.wav', '.art', '.scube',
             '.ds', '.dat', '.bin')
+# ... and whole, models included. Spotlight ranks what is typed with -[L3ModelManager init], which makes an NSURL of the path
+# of spotlight_l3_ios.mlmodelc: left out, the path is nil and Spotlight aborts at the first letters (klimt, fetch83; the
+# same was found by ios-hyper, whose rule this is). Notes' handwritingd reads CoreHandwriting's decoders: without their
+# weights it aborts at every stroke ("index 1 beyond bounds for empty array"). Mail's categorization has a fatal error.
+WHOLE_MODELS = ('System/Library/PrivateFrameworks/SpotlightResources.framework/RequiredAssets_root.bundle/',
+                'System/Library/PrivateFrameworks/SpotlightResources.framework/RequiredAssets_en.bundle/',
+                'System/Library/PrivateFrameworks/CoreHandwriting.framework/',
+                'System/Library/PrivateFrameworks/MCCKitCategorization.framework/BlackPearlAssets/')
 # ... but '.dat' and '.bin' are also what these keep the tables in that the user interface is made with:
 # the layouts of the on-screen keyboard, the emoji, the list of public domain suffixes
 DATA_FRAMEWORKS = tuple(f'System/Library/{name}.framework/' for name in (
@@ -81,7 +89,12 @@ STAGED_APPS = 'private/var/staged_system_apps/'
 # frameworks whose pictures are wanted whatever their size
 ALL_PICTURES = ('System/Library/PrivateFrameworks/ProgressUI.framework/',)
 # ... and asset catalogs: the SF Symbols (UIKit crashes on the first system image without them)
-BIG_CATALOGS = ('System/Library/PrivateFrameworks/SFSymbols.framework/',)
+# (and the catalogs over 4 MB with the icons of Settings' rows, the sign-in, Siri's and the share sheet's pictures: without
+# them those rows had no icon; not every catalog, for the 4 GiB partition of klimt has no room for all)
+BIG_CATALOGS = ('System/Library/PrivateFrameworks/SFSymbols.framework/',) + tuple(
+    f'System/Library/PrivateFrameworks/{name}.framework/' for name in (
+        'Settings/DisplayAndBrightnessSettings', 'SiriSetup', 'AuthKitUI', 'VoiceTriggerUI', 'ShareSheet',
+        'UnifiedMessagingKit'))
 # taken whole in principle, but not these: big and of no use until much later
 # (/Library is the wallpapers and a few tables of regional settings, apart from the sounds)
 HEALTH = 'System/Library/Health/'
@@ -157,6 +170,8 @@ def wanted_file(path, size):
     if path.startswith(('Applications/', HEALTH)):
         return not path.lower().endswith(SKIP_APP_EXT) and '.mlmodelc/' not in path
     if path.startswith(FRAMEWORKS):
+        if path.startswith(WHOLE_MODELS):
+            return True
         if re.search(r'/(XPCServices|Support|Helpers)/', path):
             return size <= 32 << 20 and not path.lower().endswith(('.png', '.car', '.loctable', '.caml'))
         if path.endswith('.car'):
