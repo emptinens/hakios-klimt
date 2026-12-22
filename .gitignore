@@ -72,3 +72,9 @@ qemu-kernel.log
 # nested repositories that are not submodules of this tree (UEFI-Dali, UniXNU-klimt): clone them beside it
 /hakios-klimt/UEFI-Dali/
 /hakios-klimt/UniXNU-klimt/
+
+# the iOSOnAnd tracker: its key, its command line tool and its offline queue stay out of the repository
+.env
+.env.*
+cli.mjs
+TRACKER_QUEUE.md
