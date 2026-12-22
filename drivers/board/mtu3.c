@@ -884,7 +884,8 @@ usb_thread(void *parameter, __unused wait_result_t result)
 	};
 	const uint32_t after = (uint32_t)(uintptr_t)parameter;
 	unsigned way = 0, quiet = 0;
-	uint64_t next = 0, minute;
+	uint64_t next = 0, second = 0, minute;
+	uint32_t last_frame = 0, still = 0, alive = 0, restarts = 0;
 	bool heard = false;
 
 	for (uint32_t i = 0; i < after; i++) {
@@ -919,9 +920,43 @@ usb_thread(void *parameter, __unused wait_result_t result)
 		controller_on(true, false);
 	}
 	clock_interval_to_deadline(20, NSEC_PER_SEC, &next);
+	clock_interval_to_deadline(1, NSEC_PER_SEC, &second);
 	for (;;) {
 		quiet = look() ? 0 : quiet + 1;
 		minute = mach_absolute_time();
+		/*
+		 * A bus in use counts 8000 frames a second. One that has stood still for four seconds has no computer on it, or the link
+		 * is lost: after 128 s of use the computer saw the phone leave and come back at full speed, and no more (perf28). What
+		 * the registers hold is said then, and everything is set up again, the first times soon and later once a minute.
+		 */
+		if (minute >= second) {
+			const uint32_t frame = rd(MAC(FRAME_NUM));
+
+			clock_interval_to_deadline(1, NSEC_PER_SEC, &second);
+			still = frame == last_frame ? still + 1 : 0;
+			last_frame = frame;
+			if (still == 0) {
+				alive++;
+				if (alive == 30) {
+					restarts = 0;
+				}
+			} else if (still >= (restarts < 5 ? 4U : 60U)) {
+				if (restarts++ < 8) {
+					hakios_say("usb: no frame from the computer for %u s, after %u s of them: set up again (%u)\n", still, alive, restarts);
+					say_controller("lost");
+					say_phy("lost");
+					say_repeater("lost");
+				}
+				alive = still = 0;
+				if (configured) {
+					endpoints_off();
+				}
+				configuration = alternate = 0;
+				disconnect();
+				delay_for_interval(300, NSEC_PER_MSEC);
+				controller_on(true, false);
+			}
+		}
 		if (minute >= next) {
 			clock_interval_to_deadline(30, NSEC_PER_SEC, &next);
 			hakios_say("usb: speed %u, configuration %u, %s; resets %u, setups %u, stalls %u, suspends %u; to the computer %llu frames "

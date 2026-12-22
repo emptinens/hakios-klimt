@@ -513,6 +513,8 @@ fi
 # The image is what somebody would be handed to run this on a second phone, and two of the things put in it
 # are secrets: the Wi-Fi network's name and passphrase, and this machine's ssh keys. One small file each in
 # an image of megabytes: said here, and the image is then readable by its owner alone.
+# (dropbear takes no key from a file below a directory that others than its owner can write: with a umask of 002 all are)
+find "$T" \( -type f -o -type d \) -perm /022 -exec chmod go-w {} +
 secrets=
 [ -f "$T/fw/network" ] && secrets="$secrets fw/network (the name and passphrase of your Wi-Fi)"
 [ -f "$T/etc/ssh/dropbear_ed25519_host_key" ] && secrets="$secrets /etc/ssh/dropbear_ed25519_host_key (a private key)"
