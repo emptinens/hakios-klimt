@@ -53,7 +53,7 @@ def main():
             continue
         t = line[i + 9:].strip()
         if m := re.match(r'(\S+): shared cache slide (\S+),', t):
-            slide[m[1]] = int(m[2], 16); code[m[1]] = {}
+            slide[m[1]] = int(m[2], 16)        # (its code is kept: a log without repeated lines names it once)
         elif m := re.match(r'(\S+): code at (\S+), (\S+) bytes', t):
             code[m[1]][int(m[2], 16)] = int(m[3], 16)
         elif m := re.match(r'(\S+): (\d+) samples, (\d+) of them in the kernel', t):
