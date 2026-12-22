@@ -52,7 +52,7 @@ static int fail_at = -1;
 static struct task *current_task(void) { return &me; }
 static vm_map_t current_map(void) { return &user_space; }
 static bool there(u64 a) { for (unsigned i = 0; i < mapped_count; i++) if (a >= mapped[i].from && a < mapped[i].to) return true; return false; }
-static int copyin(user_addr_t a, void *to, u64 n) { if (n != 4 || (a & 3) || !there(a)) return 14; *(u32 *)to = *(volatile u32 *)a; return 0; }
+static int copyin(user_addr_t a, void *to, u64 n) { if (!there(a) || !there(a + n - 1)) return 14; if (n == 4) { if (a & 3) return 14; *(u32 *)to = *(volatile u32 *)a; } else for (u64 i = 0; i < n; i++) ((char *)to)[i] = ((volatile char *)a)[i]; return 0; }
 static u64 pmap_find_pa(__unused vm_map_t m, u64 a) { return there(a) ? a : 0; }
 static void InvalidatePoU_IcacheRegion(vm_offset_t a, unsigned n) { sync((void *)a, n); }
 static void printf(const char *f, ...) { put("  says: "); put(f); }
@@ -149,6 +149,21 @@ static void try_it(vm_shared_region_t r, u64 at, u32 instr, bool reads) {
 	for (int k = 0; k < 8; k++) if (g[k] != w[k]) { wrong("a register", at, g[k], w[k]); break; }
 	if (reads && got != flags) wrong("the flags", at, got, flags);
 }
+/* the cache's header and its list of libraries: three of them hash their code, one only looks like it */
+static u64 own_from[3], own_to[3];
+static bool own(u64 at) { for (int i = 0; i < 3; i++) if (at >= own_from[i] && at < own_to[i]) return true; return false; }
+static void list_libraries(void) {
+	static const char *const names[] = { "/usr/lib/libobjc.A.dylib", "/usr/lib/system/libcorecrypto.dylib", "/usr/lib/system/libcorecryptic", "/usr/lib/system/libcorecrypto_noasm.dylib",
+	    "/System/Library/Frameworks/AVeryLongNameOfAFrameworkThatHasNoEndInSight.framework/It", "/usr/lib/system/libcorecrypto_trace.dylib", "/usr/lib/libcorecrypt.dylib" };
+	const int file[] = { 1, 2, 3, 5, 6, 8, 7 }; char *c = (char *)AT(&one); int k = 0;
+	*(u64 *)(c + 0x88) = 0x2000; *(u64 *)(c + 0x90) = 7;
+	for (int i = 0; i < 7; i++) {
+		u64 *e = (u64 *)(c + 0x2000 + i * 32); u64 from = code_at[file[i]] + 0x700000; u32 size = 0x2000000 + (u32)i * 0x14c0; char *p = c + 0x3000 + i * 128;
+		e[2] = one.sr_base_address + from; ((u32 *)e)[6] = size; ((u32 *)e)[7] = (u32)(p - c);
+		for (int j = 0; (p[j] = names[i][j]) != 0; j++) { }
+		if (i == 1 || i == 3 || i == 5) { own_from[k] = from; own_to[k++] = from + size; }
+	}
+}
 #define PLACES 30000
 int test_main(void) {
 	static u64 place[PLACES]; static u32 instr[PLACES]; u64 left_alone = 0; int fd = new_memory(0x60000000UL);
@@ -174,6 +189,20 @@ int test_main(void) {
 		if (near > (120 << 20)) wrong("no island near", a, (u64)near, 0);
 	}
 	me.shared_region = &one;
+	{       /* no list, or one without corecrypto: no code is changed; after some tries it is not asked for again */
+		u64 at = code_at[1] + 0x40; volatile u32 *here = (u32 *)(AT(&one) + at); here[0] = 0x5ac02000;
+		for (int i = 0; i < 12; i++) if (hakios_isles_put(AT(&one) + at, 0x5ac02000) || here[0] != 0x5ac02000) wrong("changed without the list", at, here[0], 0);
+		if (isle_own_state != OWN_NONE) wrong("still asking for the list", 0, isle_own_state, 0);
+		isle_own_state = OWN_UNKNOWN; isle_own_tries = 0; here[0] = 0; list_libraries();
+		if (!isles_read_own(AT(&one), one.sr_base_address) || isle_own_count != 3) wrong("the libraries of the list", 0, isle_own_count, 3);
+		for (unsigned i = 0; i < 3; i++) for (int e = 0; e < 4; e++) {  /* the first and last word of each, and the ones next to them */
+			u64 a = (e < 2 ? own_from[i] : own_to[i]) - (e & 1 ? 0 : 4); bool in = e == 1 || e == 2;
+			volatile u32 *w = (u32 *)(AT(&one) + a); u32 was = w[0]; w[0] = 0x5ac02000;
+			if (hakios_isles_put(AT(&one) + a, 0x5ac02000) == in || (w[0] == 0x5ac02000) != in) wrong("the edge of a library", a, w[0], in);
+			w[0] = was;
+		}
+	}
+	unsigned kept = 0;
 	for (unsigned n = 0; n < PLACES; n++) {
 		int f = (int)(rnd() % FILES); u64 at = code_at[f] + (rnd() % (code_size[f] / 16 - 1024)) * 16; bool reads = rnd() & 1;
 		volatile u32 *here = (u32 *)(AT(&one) + at); u32 w;
@@ -182,6 +211,10 @@ int test_main(void) {
 		here[0] = instr[n]; here[1] = reads ? 0xd53b4209 : 0xd65f03c0; here[2] = 0xd65f03c0;    /* mrs x9, nzcv; ret */
 		sync((void *)here, 16);
 		me.shared_region = n & 1 ? &two : &one;         /* (whichever program traps first) */
+		if (own(at)) {
+			if (hakios_isles_put(AT(me.shared_region) + at, instr[n]) || here[0] != instr[n]) wrong("a library's own code changed", at, here[0], instr[n]);
+			here[0] = 0; place[n] = 0; kept++; continue;
+		}
 		if (!hakios_isles_put(AT(me.shared_region) + at, instr[n])) { wrong("not done", at, instr[n], 0); continue; }
 		w = here[0];
 		if (w >> 26 != 5) wrong("no branch", at, w, 0);
@@ -189,6 +222,7 @@ int test_main(void) {
 		sync((void *)here, 16); sync((void *)(AT(&two) + at), 16);
 		for (int k = 0; k < 3; k++) { try_it(&one, at, instr[n], reads); try_it(&two, at, instr[n], reads); }
 	}
+	if (kept < 1000) wrong("few places in the libraries left alone", 0, kept, 0);
 	/* the pages come back from their file: the same branches again, and nothing new on the islands */
 	u64 places = hakios_isles_stat[0], words = hakios_isles_stat[2];
 	for (unsigned n = 0; n < PLACES; n += 3) if (place[n] != 0) {
@@ -199,10 +233,10 @@ int test_main(void) {
 	}
 	if (hakios_isles_stat[0] != places || hakios_isles_stat[2] != words) wrong("more on the islands", 0, places, words);
 	/* a branch of the program's own, a place outside, a region without islands: hands off */
-	u32 w = 0x14000001; u64 own = AT(&one) + code_at[0] + 4;
-	if (hakios_isles_was(own, &w) || hakios_isles_put(0x1000, instr[0])) wrong("a place not ours", 0, 0, 0);
+	u32 w = 0x14000001; u64 branch = AT(&one) + code_at[0] + 4;
+	if (hakios_isles_was(branch, &w) || hakios_isles_put(0x1000, instr[0])) wrong("a place not ours", 0, 0, 0);
 	me.shared_region = &three;
-	if (hakios_isles_put(AT(&three) + place[1], instr[1])) wrong("a region without islands", 0, 0, 0);
+	if (hakios_isles_put(AT(&three) + code_at[1] + 0x80, instr[1])) wrong("a region without islands", 0, 0, 0);
 	/* room only where a branch does not reach: left alone */
 	me.shared_region = &one;
 	{

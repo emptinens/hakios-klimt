@@ -15,6 +15,9 @@
  * marked as changed, so one that is thrown out comes back from the file with the instruction in it, traps, and gets
  * the branch again.
  *
+ * Code that is hashed by its own library is left as it is (isles_see_own): corecrypto's, whose check at the start of iOS
+ * ends in a panic when one word of it is another.
+ *
  * boot-arg cssc_isles=0: off, everything as before.
  */
 #include <mach/mach_types.h>
@@ -68,6 +71,24 @@ uint64_t hakios_isles_stat[5];                          /* places, written again
 uint64_t hakios_isles_why[6];                           /* why left: enum isle_why */
 uint32_t hakios_isles_last[2];                          /* the last one left: the instruction, its place (words from the base) */
 enum isle_why { WHY_FORM, WHY_FULL, WHY_FAR, WHY_UNSEEN, WHY_PAGE, WHY_OTHER };
+
+/*
+ * The libraries whose code is not touched, from the cache's own list of its images: corecrypto compares its __TEXT with the
+ * HMAC it was built with, and launchd panics when cc_fips_test says it is not the same (fetch91, the first boot in which
+ * branches were written).
+ */
+#define OWN             8
+#define OWN_TRIES       8
+static struct { uint64_t from, to; } isle_own[OWN];     /* from the region's base */
+static unsigned isle_own_count, isle_own_tries;
+static enum { OWN_UNKNOWN, OWN_KNOWN, OWN_NONE } isle_own_state;
+struct cache_image_text {                               /* dyld_cache_image_text_info */
+	uint8_t         uuid[16];
+	uint64_t        address;        /* without the slide */
+	uint32_t        size;           /* of __TEXT */
+	uint32_t        path;           /* from the cache's start */
+};
+#define CACHE_IMAGES_TEXT       0x88                    /* dyld_cache_header: imagesTextOffset, imagesTextCount */
 
 void hakios_isles_map(vm_shared_region_t region, vm_map_t map, int count, struct _sr_file_mappings *files);
 bool hakios_isles_put(uint64_t pc, uint32_t instr);
@@ -276,6 +297,68 @@ isle_read(__unused void *context, uint64_t pc, uint32_t *instr)
 	return copyin((user_addr_t)pc, instr, sizeof(*instr)) == 0;
 }
 
+/* the list read, in the caller's memory: false when it cannot be, or has no corecrypto. The lock is held. */
+static bool
+isles_read_own(uint64_t start, uint64_t base)
+{
+	static const char name[] = "/libcorecrypto";
+	uint64_t list[2];
+
+	isle_own_count = 0;
+	if (copyin((user_addr_t)(start + CACHE_IMAGES_TEXT), list, sizeof(list)) != 0 || list[0] == 0 || list[0] >= (1ULL << 32) ||
+	    list[1] == 0 || list[1] > 65536) {
+		return false;
+	}
+	for (uint64_t i = 0; i < list[1]; i++) {
+		struct cache_image_text image;
+		char path[64];
+
+		if (copyin((user_addr_t)(start + list[0] + i * sizeof(image)), &image, sizeof(image)) != 0 ||
+		    copyin((user_addr_t)(start + image.path), path, sizeof(path)) != 0) {
+			return false;
+		}
+		unsigned at = 0, same = 0;
+		while (at + sizeof(name) - 1 <= sizeof(path) && path[at] != 0 && same != sizeof(name) - 1) {
+			for (same = 0; same < sizeof(name) - 1 && path[at + same] == name[same]; same++) {
+			}
+			at++;
+		}
+		if (same != sizeof(name) - 1) {
+			continue;
+		}
+		if (isle_own_count == OWN || image.address < base || image.size == 0) {
+			return false;
+		}
+		isle_own[isle_own_count].from = image.address - base;
+		isle_own[isle_own_count++].to = image.address - base + image.size;
+	}
+	return isle_own_count != 0;
+}
+
+/* may the code at offset be written to? Not before it is known which may not. The lock is held. */
+static bool
+isle_free(vm_shared_region_t region, uint64_t start, uint64_t offset)
+{
+	if (isle_own_state == OWN_UNKNOWN) {
+		if (isles_read_own(start, region->sr_base_address)) {
+			isle_own_state = OWN_KNOWN;
+			printf("a64emu: islands: %u libraries that hash their own code are left as they are\n", isle_own_count);
+		} else if (++isle_own_tries == OWN_TRIES) {
+			isle_own_state = OWN_NONE;
+			printf("a64emu: islands: the cache's list of libraries cannot be read: no code is changed\n");
+		}
+	}
+	if (isle_own_state != OWN_KNOWN) {
+		return false;
+	}
+	for (unsigned i = 0; i < isle_own_count; i++) {
+		if (offset >= isle_own[i].from && offset < isle_own[i].to) {
+			return false;
+		}
+	}
+	return true;
+}
+
 static uint32_t
 isle_branch(uint64_t from, uint64_t to)
 {
@@ -361,10 +444,17 @@ hakios_isles_put(uint64_t pc, uint32_t instr)
 	uint64_t start;
 	bool done = false;
 
-	if (isle_region(pc, &start) == NULL) {
+	vm_shared_region_t region = isle_region(pc, &start);
+	if (region == NULL) {
 		return false;
 	}
 	const uint64_t offset = pc - start;
+	lck_mtx_lock(&isles_lock);
+	const bool free = isle_free(region, start, offset);
+	lck_mtx_unlock(&isles_lock);
+	if (!free) {
+		return false;
+	}
 	const bool dead = isle_flags_dead(isle_read, NULL, pc, 2, &left);
 
 	lck_mtx_lock(&isles_lock);
