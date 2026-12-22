@@ -35,6 +35,8 @@
  *                         broadcasts from its 5 GHz ones -- where "ssh" from such a computer says "no
  *                         route to host" although the phone is there. It is also something the phone
  *                         sends now and then, for an access point that sends idle stations away.
+ *   usb                   for ever: 192.168.77.2/24 on en2, the network over the cable (drivers/board/mtu3.c)
+ *   stay SECONDS          the run ends so long from now, not when loader_return_after says (1: now)
  *   wrongjoin             ask the radio to join the network it is on with a passphrase that is
  *                         wrong on purpose, through the request wifid uses (Apple80211's
  *                         ASSOCIATE), and say what the kernel answers: Apple80211's result number
@@ -749,6 +751,14 @@ main(int argc, char **argv)
 			} else if (strcmp(step, "announce") == 0 && i + 2 < argc) {
 				announce(argv[i + 1], atof(argv[i + 2]));
 				i += 2;
+			} else if (strcmp(step, "stay") == 0 && i + 1 < argc) {         /* the run ends SECONDS from now */
+				int seconds = atoi(argv[++i]);
+
+				if (sysctlbyname("kern.hakios.return_after", NULL, NULL, &seconds, sizeof(seconds)) != 0) {
+					printf("net_test: stay: %s\n", strerror(errno));
+				} else {
+					printf("net_test: the run ends in %d s\n", seconds);
+				}
 			} else if (strcmp(step, "usb") == 0) {
 				usb_address();
 			} else if (strcmp(step, "wrongjoin") == 0) {

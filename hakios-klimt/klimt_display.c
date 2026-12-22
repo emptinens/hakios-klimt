@@ -469,6 +469,12 @@ void klimt_boot_entry(uint64_t fdt_ptr, uint64_t load_pa) {
         mmio_write32(0x1c010000ULL, (wdt_mode & ~1U) | 0x22000000U);
         dsb_sy();
         ramoops_print_hex("[WDT] mode after: ", mmio_read32(0x1c010000ULL));
+        /* the crash-dump line, GPIO 40 (mrdump_ext_rst): masked, it ended a run by itself (drivers/board/mtk_keys.c) */
+        ramoops_print_hex("[WDT] ext req, req mode before: ", (uint64_t)mmio_read32(0x1c010038ULL) << 32 | mmio_read32(0x1c010030ULL));
+        mmio_write32(0x1c010038ULL, mmio_read32(0x1c010038ULL) & ~1U);
+        mmio_write32(0x1c010030ULL, (mmio_read32(0x1c010030ULL) & 0x00fffffbU) | 0x33000000U);
+        dsb_sy();
+        ramoops_print_hex("[WDT] ext req, req mode after: ", (uint64_t)mmio_read32(0x1c010038ULL) << 32 | mmio_read32(0x1c010030ULL));
     }
 
     // 1. Locate payload via header offset (offset 32 in ARM64 Image header)
@@ -842,7 +848,7 @@ void klimt_boot_entry(uint64_t fdt_ptr, uint64_t load_pa) {
     ba->deviceTreeP = dt_pa - slide; // Virtual address in kernel space
     ba->deviceTreeLength = dt_len;
 
-    static const char args[] = "-v debug=0x14e keepsyms=1 cpus=7 mali=3 touchscreen=1 serial=0 rd=md0 root_apfs=ufs_xnusys cs_enforcement_disable=1 amfi_get_out_of_my_way=1 launchd_unsecure_cache=1 gl=0 camtl=1 fb_hz=120 mali_heap_uncached=1 metal=1 loader_return_after=180 ufs_klimt=1 ufs_write=1 var_store=1 var_store_only=mobile/Library/Caches/hakios-metal-cache touch_spi=1 battery_klimt=1 dram_level=8 dram_after=5 gpu_pass=1 fast_cpus=0x78 cputop=10 fb_direct=1 fb_queue=2 pictures=12 cpuprof=backboardd,SpringBoard,GLTest cpuprof_s=40 cpuprof_n=3";
+    static const char args[] = "-v debug=0x14e keepsyms=1 cpus=7 mali=3 touchscreen=1 serial=0 rd=md0 root_apfs=ufs_xnusys cs_enforcement_disable=1 amfi_get_out_of_my_way=1 launchd_unsecure_cache=1 gl=0 camtl=1 fb_hz=120 mali_heap_uncached=1 metal=1 loader_return_after=240 ufs_klimt=1 ufs_write=1 var_store=1 var_store_only=mobile/Library/Caches/hakios-metal-cache touch_spi=1 battery_klimt=1 dram_level=8 dram_after=5 gpu_pass=1 fast_cpus=0x78 cputop=10 fb_direct=1 fb_queue=2 pictures=12 cpuprof=backboardd,SpringBoard,GLTest cpuprof_s=40 cpuprof_n=3";
     _Static_assert(sizeof(args) <= sizeof(ba->commandLine), "the boot arguments do not fit in boot_args");
     k_memcpy(ba->commandLine, args, k_strlen(args) + 1);
 

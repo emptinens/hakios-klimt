@@ -850,9 +850,32 @@ hk_stack_snapshot_call(__unused thread_call_param_t p0, __unused thread_call_par
 	hk_stack_snapshot();
 }
 
+static thread_call_t loader_return_call, loader_snap_call;
+static uint64_t loader_return_deadline;
+
+/* The end moved: `seconds` from now (sysctl kern.hakios.return_after, a run that is worked with over the cable) */
+bool hakios_loader_return_in(uint32_t seconds);
+bool
+hakios_loader_return_in(uint32_t seconds)
+{
+	uint64_t deadline;
+
+	if (loader_return_call == NULL) {
+		return false;
+	}
+	clock_interval_to_deadline(seconds, NSEC_PER_SEC, &deadline);
+	__atomic_store_n(&loader_return_deadline, deadline, __ATOMIC_RELEASE);
+	thread_call_enter_delayed(loader_return_call, deadline);
+	return true;
+}
+
 static void
 loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 {
+	if (mach_absolute_time() < __atomic_load_n(&loader_return_deadline, __ATOMIC_ACQUIRE)) {
+		thread_call_enter_delayed(loader_return_call, loader_return_deadline);  /* moved while this one was starting */
+		return;
+	}
 	static const char banner[] = "\n--- loader_return_after expired ---\n";
 	uint32_t cpu = 0, as_panic = 0;
 
@@ -909,14 +932,15 @@ loader_return_timer_init(void)
 	if (!PE_parse_boot_argn("loader_return_after", &seconds, sizeof(seconds)) || seconds == 0) {
 		return;
 	}
-	thread_call_t call = thread_call_allocate(loader_return_timer, NULL);
+	loader_return_call = thread_call_allocate(loader_return_timer, NULL);
 	clock_interval_to_deadline(seconds, NSEC_PER_SEC, &deadline);
-	thread_call_enter_delayed(call, deadline);
+	loader_return_deadline = deadline;
+	thread_call_enter_delayed(loader_return_call, deadline);
 	/* the snapshot of the watched processes ten seconds before: the host's last look at the live log has it */
 	if (seconds > 20) {
-		thread_call_t snap = thread_call_allocate(hk_stack_snapshot_call, NULL);
+		loader_snap_call = thread_call_allocate(hk_stack_snapshot_call, NULL);
 		clock_interval_to_deadline(seconds - 10, NSEC_PER_SEC, &deadline);
-		thread_call_enter_delayed(snap, deadline);
+		thread_call_enter_delayed(loader_snap_call, deadline);
 	}
 }
 STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, loader_return_timer_init);

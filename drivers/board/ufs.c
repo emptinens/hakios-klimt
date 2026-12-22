@@ -221,6 +221,27 @@ static bool ufs_write_out, ufs_write_was_native;        /* the list is out for w
 static uint64_t ufs_writes, ufs_write_bytes, ufs_write_errors, ufs_write_refused;
 
 SYSCTL_DECL(_kern_hakios);
+
+/* kern.hakios.return_after=SECONDS: the run ends that long from now (loader_return.c; root only, "net_test stay SECONDS") */
+extern bool hakios_loader_return_in(uint32_t seconds);
+static int
+sysctl_return_after SYSCTL_HANDLER_ARGS
+{
+	int seconds = 0, error;
+
+	(void)oidp, (void)arg1, (void)arg2;
+	error = sysctl_handle_int(NULL, &seconds, 0, req);
+	if (error != 0 || req->newptr == 0) {
+		return error;
+	}
+	if (seconds < 1 || seconds > 6 * 3600) {
+		return EINVAL;
+	}
+	printf("hakios: the run ends in %d s, as asked\n", seconds);
+	return hakios_loader_return_in((uint32_t)seconds) ? 0 : ENOTSUP;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, return_after, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_return_after, "I",
+    "written: the run ends so many seconds from now");
 SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_requests, CTLFLAG_RD | CTLFLAG_LOCKED, &ufs_requests,
     "requests the phone's storage has answered through the loader");
 SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_errors, CTLFLAG_RD | CTLFLAG_LOCKED, &ufs_errors,

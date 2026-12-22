@@ -51,6 +51,10 @@ static struct key {
     volume_up = { .name = "volume up", .record = HAKIOS_BUTTON_VOLUME_UP, .last = true },
     volume_down = { .name = "volume down", .record = HAKIOS_BUTTON_VOLUME_DOWN, .last = true };
 
+/* GPIO 40 low for half a second is phone.dts' mrdump_ext_rst: the watchdog block resets the phone for a crash dump. A run ended so
+ * after 55 s with no key pressed (fetch98); the shim has that line masked, and what it does is said here. */
+#define DUMP_PIN                40U
+
 static vm_offset_t pio;
 static uint32_t changes_said;
 
@@ -85,7 +89,8 @@ key_look(struct key *k, bool pressed)
 static void
 keys_thread(void *unused, wait_result_t result)
 {
-	unsigned unread = 0;
+	unsigned unread = 0, dump_said = 0;
+	bool dump_low = false;
 
 	(void)unused;
 	(void)result;
@@ -103,6 +108,12 @@ keys_thread(void *unused, wait_result_t result)
 			}
 			if (volume_down.down) {
 				key_post(&volume_down, false);
+			}
+		}
+		if (((rd(pio + PIO_DIN(DUMP_PIN)) & (1U << (DUMP_PIN % 32U))) == 0) != dump_low) {
+			dump_low = !dump_low;
+			if (dump_said++ < 20) {
+				hakios_say("keys: the crash-dump line (GPIO 40) is %s\n", dump_low ? "LOW: the phone would reset in 0.5 s" : "high");
 			}
 		}
 		key_look(&volume_up, (rd(pio + PIO_DIN(VOLUME_UP_PIN)) & (1U << (VOLUME_UP_PIN % 32U))) == 0);

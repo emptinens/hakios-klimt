@@ -207,9 +207,11 @@ say_repeater(const char *when)
 {
 	uint8_t a[16] = { 0 }, b[16] = { 0 }, c[16] = { 0 };
 
-	(void)hakios_pmif_read(REPEATER_SLAVE, REPEATER, a, sizeof(a));
-	(void)hakios_pmif_read(REPEATER_SLAVE, REPEATER + 0x10U, b, sizeof(b));
-	(void)hakios_pmif_read(REPEATER_SLAVE, REPEATER + 0x20U, c, sizeof(c));
+	for (uint16_t i = 0; i < 16; i++) {     /* (one by one: sixteen at once all read 0) */
+		a[i] = i < 4 ? pmic(REPEATER + i) : 0;
+		b[i] = i < 12 ? pmic(REPEATER + 0x10U + i) : 0;
+		c[i] = i < 5 ? pmic(REPEATER + 0x20U + i) : 0;
+	}
 	hakios_say("usb: repeater %s: d00 %02x %02x %02x %02x | d10 %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x | "
 	    "d20 %02x %02x %02x %02x %02x | 88 %02x %02x %02x %02x, 92 %02x, 94 %02x, errors %u\n", when, a[0], a[1], a[2], a[3],
 	    b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], c[0], c[1], c[2], c[3], c[4],
@@ -419,7 +421,8 @@ controller_on(bool reset, bool wide)
 	wr(MAC(LV1IESR), 0x37U);
 	set_bits(MAC(EP0CSR), 0x3ffU | ~EP0_KEEP, EP0_MAX);
 	wr(MAC(EPIESR), EP0ISR | SETUPENDISR);
-	set_bits(MAC(POWER_MANAGEMENT), 0, SOFT_CONN | SUSPENDM_ENABLE);
+	/* (without SUSPENDM: a computer that puts the phone to sleep must not stop the clock these registers are read with) */
+	set_bits(MAC(POWER_MANAGEMENT), SUSPENDM_ENABLE, SOFT_CONN);
 }
 
 /* ---- FIFOs ----------------------------------------------------------------------------------------- */
@@ -516,6 +519,8 @@ send_frame(size_t length)
 		}
 		fifo_write(1, tx_frame + at, part);
 		set_bits(MAC(TXCSR0), TX_SENTSTALL, TX_TXPKTRDY);
+		(void)rd(MAC(TXCSR0));
+		delay(1);                       /* (the bit takes its time to be seen, as endpoint 0's does) */
 		at += part;
 	} while (part == EP_MAX);
 	count.in++;
@@ -589,6 +594,8 @@ receive(void)
 		fifo_read(1, rx_frame + rx_length, length);
 		rx_length += length;
 		wr(MAC(RXCSR0), (csr & ~RX_SENTSTALL) | RX_RXPKTRDY);
+		(void)rd(MAC(RXCSR0));
+		delay(1);
 		packets++;
 		if (length < EP_MAX) {
 			if (rx_length != 0) {
@@ -636,9 +643,12 @@ ep0_send(const uint8_t *data, size_t length, size_t asked)
 		if (part != 0) {
 			fifo_write(0, data + at, part);
 		}
+		wr(MAC(EPISR), EP0ISR);
 		wr(MAC(EP0CSR), (rd(MAC(EP0CSR)) & EP0_KEEP) | EP0_TXPKTRDY);
 		at += part;
-		if (!wait_bits(MAC(EP0CSR), EP0_TXPKTRDY, 0, 20000)) {
+		/* Its event says that the packet has gone. TXPKTRDY alone does not: read right after it was set it is still 0, the
+		 * next packet's bytes went into the FIFO beside this one's, and the computer had 64 bytes of 73 (fetch98) */
+		if (!wait_bits(MAC(EPISR), EP0ISR, EP0ISR, 20000) || !wait_bits(MAC(EP0CSR), EP0_TXPKTRDY, 0, 20000)) {
 			event("the computer did not take an answer: ep0csr %#x\n", rd(MAC(EP0CSR)));
 			return;
 		}
@@ -868,9 +878,9 @@ usb_thread(void *parameter, __unused wait_result_t result)
 {
 	/* what is tried, in this order, until the computer asks something */
 	static const struct { const char *name; bool reset, wide; } ways[] = {
+		{ "an 8-bit UTMI bus", true, false },           /* (the one that worked in fetch98) */
 		{ "the stock driver's way", true, true },
 		{ "without the resets", false, true },
-		{ "an 8-bit UTMI bus", true, false },
 	};
 	const uint32_t after = (uint32_t)(uintptr_t)parameter;
 	unsigned way = 0, quiet = 0;
@@ -903,10 +913,10 @@ usb_thread(void *parameter, __unused wait_result_t result)
 		hakios_say("usb: try %u: %s: resets %u, setups %u, suspends %u, stalls %u\n", way + 1,
 		    heard ? "THE COMPUTER TALKS TO THE PHONE" : "nothing", count.resets, count.setups, count.suspends, count.stalls);
 	}
-	if (!heard) {           /* the stock way stays: the cable may come later */
+	if (!heard) {           /* the first way stays: the cable may come later */
 		disconnect();
 		delay_for_interval(300, NSEC_PER_MSEC);
-		controller_on(true, true);
+		controller_on(true, false);
 	}
 	clock_interval_to_deadline(20, NSEC_PER_SEC, &next);
 	for (;;) {
@@ -933,7 +943,7 @@ void hakios_mtu3_init(void);
 void
 hakios_mtu3_init(void)
 {
-	uint32_t enabled = 1, after = 30;
+	uint32_t enabled = 1, after = 12;
 	thread_t thread;
 
 	if (!hakios_board_has(HAKIOS_HAS_GPU_MALI)) {
