@@ -1007,6 +1007,40 @@ mali_vm_map_page(struct mali_vm *vm, uint64_t va, uint64_t pa, uint64_t leaf_fla
 	return true;
 }
 
+/*
+ * Map the physical run [pa, pa + size) at GPU va. The first page of each table goes the long way (it makes the tables
+ * that are missing); the rest of that table is filled at once and its lines are cleaned together, with one barrier:
+ * page by page, a surface of the whole screen was 3500 walks and 3500 barriers (fetch93: about an eighth of the window
+ * server's CPU time went into mapping and unmapping).
+ */
+static bool
+mali_vm_map_run(struct mali_vm *vm, uint64_t va, uint64_t pa, uint64_t size, uint64_t leaf_flags)
+{
+	while (size != 0) {
+		const uint64_t first = (va >> 12) & 0x1ffU;
+		const uint64_t room = 512U - first, want = size >> 12;
+		const uint64_t n = want < room ? want : room;
+		uint64_t *tbl = vm->pgd;
+
+		if (!mali_vm_map_page(vm, va, pa, leaf_flags)) {
+			return false;
+		}
+		for (int lvl = 0; lvl < 3; lvl++) {
+			tbl = (uint64_t *)phystokv((addr64_t)(tbl[(va >> (39 - lvl * 9)) & 0x1ffU] & 0x0000fffffffff000ULL));
+		}
+		for (uint64_t i = 1; i < n; i++) {
+			tbl[first + i] = ((pa + (i << 12)) & 0x0000fffffffff000ULL) | leaf_flags;
+		}
+		if (n > 1) {
+			mali_flush_range(&tbl[first + 1], (n - 1) * sizeof(uint64_t));
+		}
+		va += n << 12;
+		pa += n << 12;
+		size -= n << 12;
+	}
+	return true;
+}
+
 /* Map wired kernel memory [kva, kva + size) at GPU va, 4 KiB at a time */
 static bool
 mali_vm_map_kmem(struct mali_vm *vm, uint64_t va, const void *kva, size_t size, uint64_t leaf_flags)
@@ -2101,13 +2135,15 @@ mali_uout_read64(unsigned c, unsigned q)
 int hakios_mali_ready(void);
 void hakios_mali_info(uint32_t *gpu_id, uint32_t *shader_present, uint32_t *l2_features, uint32_t *mmu_features,
     uint32_t *tiler_present, uint32_t *as_present);
-int hakios_mali_client_open(void);
+int hakios_mali_client_open(int server);
 void hakios_mali_client_close(unsigned c);
 void hakios_mali_heap_destroy(unsigned c);
 int hakios_mali_vm_create(unsigned c);
 void hakios_mali_vm_destroy(unsigned c);
 int hakios_mali_vm_map(unsigned c, uint64_t va, uint64_t pa, uint32_t flags);
+int hakios_mali_vm_map_range(unsigned c, uint64_t va, uint64_t pa, uint64_t size, uint32_t flags);
 int hakios_mali_vm_unmap(unsigned c, uint64_t va);
+void hakios_mali_vm_unmap_range(unsigned c, uint64_t va, uint64_t size);
 int hakios_mali_vm_flush(unsigned c, uint64_t va, uint64_t size);
 int hakios_mali_group_create(unsigned c, unsigned nqueues, uint64_t compute_mask, uint64_t fragment_mask,
     uint32_t max_compute, uint32_t max_fragment);
@@ -2180,9 +2216,10 @@ hakios_mali_vm_destroy(unsigned c)
 
 /* flags: bit 0 read-only, bit 1 no-exec, bit 2 uncached (panthor's VM_BIND map flags) */
 int
-hakios_mali_vm_map(unsigned c, uint64_t va, uint64_t pa, uint32_t flags)
+hakios_mali_vm_map_range(unsigned c, uint64_t va, uint64_t pa, uint64_t size, uint32_t flags)
 {
-	if (!mali_api.c[c].vm_live || (va & 0xfffULL) != 0 || va >= MALI_USER_VA_END) {
+	if (!mali_api.c[c].vm_live || ((va | pa | size) & 0xfffULL) != 0 || size == 0 ||
+	    va >= MALI_USER_VA_END || size > MALI_USER_VA_END - va) {
 		return -1;
 	}
 	uint64_t leaf = 0x65bULL;                                       /* RW, WB, shareable, exec */
@@ -2195,7 +2232,13 @@ hakios_mali_vm_map(unsigned c, uint64_t va, uint64_t pa, uint32_t flags)
 	if (flags & 2U) {
 		leaf |= 1ULL << 54;                                     /* XN */
 	}
-	return mali_vm_map_page(&mali_api.c[c].vm, va, pa, leaf) ? 0 : -1;
+	return mali_vm_map_run(&mali_api.c[c].vm, va, pa, size, leaf) ? 0 : -1;
+}
+
+int
+hakios_mali_vm_map(unsigned c, uint64_t va, uint64_t pa, uint32_t flags)
+{
+	return hakios_mali_vm_map_range(c, va, pa & ~0xfffULL, 0x1000ULL, flags);
 }
 
 /* The ranges last taken out of each client's VM, for the fault lines: an address in one of them was used after its end */
@@ -2204,7 +2247,7 @@ static struct mali_unmap { uint64_t va, end, at_us; } mali_unmaps[MALI_CLIENTS][
 static uint32_t mali_unmap_n[MALI_CLIENTS];
 
 static void
-mali_unmap_note(unsigned c, uint64_t va)
+mali_unmap_note(unsigned c, uint64_t va, uint64_t size)
 {
 	struct mali_unmap *u = &mali_unmaps[c][(mali_unmap_n[c] - 1U) % MALI_UNMAPS];
 
@@ -2212,8 +2255,38 @@ mali_unmap_note(unsigned c, uint64_t va)
 		u = &mali_unmaps[c][mali_unmap_n[c]++ % MALI_UNMAPS];
 		u->va = va;
 	}
-	u->end = va + 0x1000ULL;
+	u->end = va + size;
 	u->at_us = now_us();
+}
+
+/* Take [va, va + size) out of client c's address space: a table at a time, what is not there left out (the caller flushes) */
+void
+hakios_mali_vm_unmap_range(unsigned c, uint64_t va, uint64_t size)
+{
+	if (!mali_api.c[c].vm_live || size == 0) {
+		return;
+	}
+	mali_unmap_note(c, va, size);
+	while (size != 0) {
+		const uint64_t first = (va >> 12) & 0x1ffU;
+		const uint64_t room = 512U - first, want = size >> 12;
+		const uint64_t n = want < room ? want : room;
+		uint64_t *tbl = mali_api.c[c].vm.pgd;
+
+		for (int lvl = 0; lvl < 3 && tbl != NULL; lvl++) {
+			const uint64_t pte = tbl[(va >> (39 - lvl * 9)) & 0x1ffU];
+
+			tbl = (pte & 3ULL) == 0ULL ? NULL : (uint64_t *)phystokv((addr64_t)(pte & 0x0000fffffffff000ULL));
+		}
+		if (tbl != NULL) {
+			for (uint64_t i = 0; i < n; i++) {
+				tbl[first + i] = 0ULL;
+			}
+			mali_flush_range(&tbl[first], n * sizeof(uint64_t));
+		}
+		va += n << 12;
+		size -= n << 12;
+	}
 }
 
 int
@@ -2222,17 +2295,7 @@ hakios_mali_vm_unmap(unsigned c, uint64_t va)
 	if (!mali_api.c[c].vm_live) {
 		return -1;
 	}
-	mali_unmap_note(c, va);
-	uint64_t *tbl = mali_api.c[c].vm.pgd;
-	for (int lvl = 0; lvl < 3; lvl++) {
-		uint64_t pte = tbl[(va >> (39 - lvl * 9)) & 0x1ffU];
-		if ((pte & 3ULL) == 0ULL) {
-			return 0;
-		}
-		tbl = (uint64_t *)phystokv((addr64_t)(pte & 0x0000fffffffff000ULL));
-	}
-	tbl[(va >> 12) & 0x1ffU] = 0ULL;
-	mali_flush_range(&tbl[(va >> 12) & 0x1ffU], sizeof(uint64_t));
+	hakios_mali_vm_unmap_range(c, va, 0x1000ULL);
 	return 0;
 }
 
@@ -2519,13 +2582,14 @@ mali_db_free(unsigned d)
 
 /* The first free client: an open slot the firmware has (CSG slot c and AS c + 1 present). -1 when there is none */
 int
-hakios_mali_client_open(void)
+hakios_mali_client_open(int server)
 {
 	if (!mali_api.ready) {
 		return -1;
 	}
 	uint32_t as_present = rd(mali_base + 0x0018U);
-	for (unsigned c = 0; c < MALI_CLIENTS && c < mali_api.ncsg; c++) {
+	/* (slot 0 is the window server's: however many programs have the GPU, one that starts again finds room) */
+	for (unsigned c = server ? 0 : 1; c < MALI_CLIENTS && c < mali_api.ncsg; c++) {
 		if (mali_api.c[c].open || (as_present & (1U << (c + 1U))) == 0U) {
 			continue;
 		}

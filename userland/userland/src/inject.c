@@ -2184,6 +2184,17 @@ hakios_init(void)
 			setenv("CA_FORCE_TIMER", "1", 1);
 			say("hakios: ca_vbl=1: CoreAnimation is to take the display driver's refresh notifications\n");
 		}
+		/*
+		 * What this process says with syslog() goes nowhere. libEDR (the display's extra brightness range) looks for a
+		 * server that is not there, says so at LOG_ERR and tries again each second for every client it has made, for good,
+		 * and for every line libsystem_trace walks dyld's list of images for the caller's: about 15 % of the window
+		 * server's CPU time (fetch93). Two of libsystem_asl's own switches: lines of the facility "install" are not
+		 * passed on to os_log, and those the mask leaves out are not sent to syslogd. (Its calls cannot be interposed,
+		 * see dyldcount above. What this library and the Metal driver say is written to standard error.)
+		 */
+		openlog("backboardd", 0, LOG_INSTALL);
+		setlogmask(LOG_MASK(LOG_EMERG));
+		say("hakios: backboardd: its syslog() lines are left out\n");
 		dyld_count_start(arguments);
 		wait_stack_start(arguments);
 		/*

@@ -38,12 +38,14 @@ extern "C" {
 int hakios_mali_ready(void);
 uint32_t hakios_mali_reg(uint32_t offset);
 void hakios_mali_clean(const void *va, size_t len);
-int hakios_mali_client_open(void);
+int hakios_mali_client_open(int server);
 void hakios_mali_client_close(unsigned c);
 int hakios_mali_vm_create(unsigned c);
 void hakios_mali_vm_destroy(unsigned c);
 int hakios_mali_vm_map(unsigned c, uint64_t va, uint64_t pa, uint32_t flags);
+int hakios_mali_vm_map_range(unsigned c, uint64_t va, uint64_t pa, uint64_t size, uint32_t flags);
 int hakios_mali_vm_unmap(unsigned c, uint64_t va);
+void hakios_mali_vm_unmap_range(unsigned c, uint64_t va, uint64_t size);
 int hakios_mali_vm_flush(unsigned c, uint64_t va, uint64_t size);
 int hakios_mali_group_create(unsigned c, unsigned nqueues, uint64_t compute_mask, uint64_t fragment_mask,
     uint32_t max_compute, uint32_t max_fragment);
@@ -465,7 +467,7 @@ HakiosMaliUserClient::start(IOService * provider)
 
 	proc_selfname(name, sizeof(name));
 	IOLockLock(gMaliLock);
-	slot = hakios_mali_client_open();
+	slot = hakios_mali_client_open(strcmp(name, "backboardd") == 0);
 	if (slot < 0) {
 		IOLockUnlock(gMaliLock);
 		IOLog("HakiosMali: refused a client, all %u slots in use, proc=%s\n", MALI_CLIENT_SLOTS, name);
@@ -1238,9 +1240,7 @@ HakiosMaliUserClient::vmBind(struct drm_panthor_vm_bind * r)
 		    op->va + op->size > MALI_USER_VA_END) {
 			return kIOReturnBadArgument;
 		} else if (type == DRM_PANTHOR_VM_BIND_OP_TYPE_UNMAP) {
-			for (uint64_t off = 0; off < op->size; off += MALI_PAGE) {
-				(void) hakios_mali_vm_unmap(fClient, op->va + off);
-			}
+			hakios_mali_vm_unmap_range(fClient, op->va, op->size);
 			(void) hakios_mali_vm_flush(fClient, op->va, op->size);
 		} else if (type == DRM_PANTHOR_VM_BIND_OP_TYPE_MAP) {
 			if (op->bo_handle < 1 || op->bo_handle > MALI_BOS || fBos[op->bo_handle - 1].memory == NULL) {
@@ -1251,14 +1251,22 @@ HakiosMaliUserClient::vmBind(struct drm_panthor_vm_bind * r)
 				return kIOReturnBadArgument;
 			}
 			IOMemoryDescriptor * pmem = bo->phys != NULL ? bo->phys : bo->memory;
-			for (uint64_t off = 0; off < op->size; off += MALI_PAGE) {
+			for (uint64_t off = 0, run = 0; off < op->size; off += run) {
 				IOByteCount len = 0;
 				addr64_t pa = pmem->getPhysicalSegment(bo->physOffset + op->bo_offset + off, &len, kIOMemoryMapperNone);
 				uint32_t f = (op->flags & DRM_PANTHOR_VM_BIND_OP_MAP_READONLY ? 1u : 0u) |
 				    (op->flags & DRM_PANTHOR_VM_BIND_OP_MAP_NOEXEC ? 2u : 0u) |
 				    (op->flags & DRM_PANTHOR_VM_BIND_OP_MAP_UNCACHED ? 4u : 0u) |
 					    (userUncached != 0 ? 4u : 0u);
-				if (pa == 0 || hakios_mali_vm_map(fClient, op->va + off, pa & ~(MALI_PAGE - 1), f) != 0) {
+				/* (as much as lies in one piece; what does not end on a page goes page by page, as all of it did) */
+				run = (pa & (MALI_PAGE - 1)) == 0 ? (uint64_t) len & ~((uint64_t) MALI_PAGE - 1) : 0;
+				if (run == 0) {
+					run = MALI_PAGE;
+				}
+				if (run > op->size - off) {
+					run = op->size - off;
+				}
+				if (pa == 0 || hakios_mali_vm_map_range(fClient, op->va + off, pa & ~((addr64_t) MALI_PAGE - 1), run, f) != 0) {
 					return kIOReturnNoMemory;
 				}
 			}
