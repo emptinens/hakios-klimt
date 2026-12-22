@@ -34,6 +34,7 @@ extern void hakios_imu_init(void);              /* bsd/dev/board/imu.c */
 extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */
 extern void hakios_mali_init(void);             /* bsd/dev/board/mali.c */
 extern void hakios_cpufreq_mtk_init(void);      /* bsd/dev/board/cpufreq_mtk.c */
+extern void hakios_dram_mtk_init(void);         /* bsd/dev/board/dram_mtk.c */
 extern void hakios_lvts_init(void);             /* bsd/dev/board/lvts_mtk.c */
 extern void hakios_mt6379_chg_init(void);       /* bsd/dev/board/mt6379_chg.c */
 extern void hakios_pmif_init(void);             /* bsd/dev/board/mtk_pmif.c */
@@ -125,6 +126,7 @@ hakios_drivers_init(void)
 		hakios_mali_init();    /* boot-arg mali=N: Mali Valhall / Immortalis GPU */
 	}
 	hakios_cpufreq_mtk_init();     /* boot-arg cpu_opp=0 keeps it off: the MediaTek clusters' clock (klimt) */
+	hakios_dram_mtk_init();        /* boot-arg dram_level=N: the memory's speed (klimt) */
 	hakios_lvts_init();            /* boot-arg lvts=0 keeps it off: the MT6991 temperature sensors, read only (klimt) */
 	hakios_pmif_init();            /* klimt: maps the PMIF before the PMIC drivers below read through it (mtk_pmif.c) */
 	hakios_mt6379_chg_init();      /* boot-arg charger=0 keeps it off: the MT6379 charger's state, read only (klimt) */

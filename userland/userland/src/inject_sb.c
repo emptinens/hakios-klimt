@@ -522,7 +522,8 @@ plain_vibrancy(void)
  * iPhone with one brings), but an empty one is not seen here: SBSystemApertureCaptureVisibilityShimViewController leaves it
  * out of what it takes for a cloned display, an iPhone's own screen being black there anyway. So a black pill of the island's
  * own size is always there, around the camera's hole: a layer, not a view, at the bottom of the island's window, with
- * hit testing off. It is looked at every second and put back when it is gone (SpringBoard can make the window anew).
+ * hit testing off, and behind everything else in it whatever is put in later (zPosition: at the bottom of the list alone it
+ * came to lie over the island SpringBoard draws, boot_perf8). It is looked at every second and put back when it is gone (SpringBoard can make the window anew).
  * Not by -[SBSystemApertureSettings suppressHidingOnClonedDisplayWhileEmpty]: that shows the shim's portal view, which is as
  * large as the screen and has hit testing on (viewDidLoad). Without an island window the pill goes into the topmost window.
  * Boot-arg island=0 leaves all of this out.
@@ -570,6 +571,48 @@ island_window(bool any)
 	return top;
 }
 
+/* What there is around the island, said when it changes: every shown view of its window up to six deep that is on the pill */
+static void
+island_views(id view, unsigned deep, char *out, size_t size)
+{
+	id layer = ((id (*)(id, SEL))objc_msgSend)(view, sel_registerName("layer"));
+	struct island_rect r = ((struct island_rect (*)(id, SEL))objc_msgSend)(view, sel_registerName("frame"));
+	id views = ((id (*)(id, SEL))objc_msgSend)(view, sel_registerName("subviews"));
+	unsigned long count = views != NULL ? ((unsigned long (*)(id, SEL))objc_msgSend)(views, sel_registerName("count")) : 0;
+	size_t used = strlen(out);
+
+	if (((BOOL (*)(id, SEL))objc_msgSend)(view, sel_registerName("isHidden")) || used + 90 > size) {
+		return;
+	}
+	snprintf(out + used, size - used, "%u:%s %.0f,%.0f %.0fx%.0f a%.1f z%.0f; ", deep, object_getClassName(view), r.x, r.y, r.w,
+	    r.h, ((double (*)(id, SEL))objc_msgSend)(view, sel_registerName("alpha")),
+	    ((double (*)(id, SEL))objc_msgSend)(layer, sel_registerName("zPosition")));
+	for (unsigned long i = 0; deep < 6 && i < count && i < 12; i++) {
+		island_views(((id (*)(id, SEL, unsigned long))objc_msgSend)(views, sel_registerName("objectAtIndex:"), i), deep + 1,
+		    out, size);
+	}
+}
+
+static void
+island_look(id window)
+{
+	static char last[1800];
+	static unsigned said;
+	char seen[1800] = "";
+
+	if (said >= 10) {
+		return;
+	}
+	island_views(window, 0, seen, sizeof(seen));
+	if (strcmp(seen, last) != 0) {
+		said++;
+		strlcpy(last, seen, sizeof(last));
+		for (size_t at = 0; at < strlen(seen); at += 400) {
+			say("hakios: SpringBoard: island %u: %.400s\n", said, seen + at);
+		}
+	}
+}
+
 static void
 island_pill(void)
 {
@@ -589,6 +632,7 @@ island_pill(void)
 		return;
 	}
 	layer = ((id (*)(id, SEL))objc_msgSend)(window, sel_registerName("layer"));
+	island_look(window);
 	if (pill == NULL) {
 		id black = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("UIColor"), sel_registerName("blackColor"));
 
@@ -597,6 +641,7 @@ island_pill(void)
 		    ((void *(*)(id, SEL))objc_msgSend)(black, sel_registerName("CGColor")));
 		((void (*)(id, SEL, double))objc_msgSend)(pill, sel_registerName("setCornerRadius:"), ISLAND_HEIGHT / 2);
 		((void (*)(id, SEL, BOOL))objc_msgSend)(pill, sel_registerName("setAllowsHitTesting:"), NO);
+		((void (*)(id, SEL, double))objc_msgSend)(pill, sel_registerName("setZPosition:"), -1000.0);
 	}
 	if (layer == NULL || ((id (*)(id, SEL))objc_msgSend)(pill, sel_registerName("superlayer")) == layer) {
 		return;

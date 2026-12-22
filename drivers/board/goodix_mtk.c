@@ -20,7 +20,7 @@
 #include "board.h"
 #include "log.h"
 #include "mmio.h"
-#include "thp_position.h"
+#include "thp_track.h"
 #include "time.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -72,26 +72,19 @@ extern void sched_set_kernel_thread_priority(thread_t thread, int new_priority);
 #define GOODIX_STATUS_REQUEST   0x40U
 #define GOODIX_REQUEST_RESET    3U
 
-#define THP_ROWS                18U
-#define THP_COLS                39U
-#define THP_NODES               (THP_ROWS * THP_COLS)
-#define THP_PRESS_THRESH        350	/* a node this far from its baseline is a press (noise seen to 260) */
-#define THP_RELEASE_THRESH      220	/* the release level: a press holds until the peak is under it ... */
-#define THP_RELEASE_FRAMES      2U	/* ... in this many frames in a row */
-#define THP_FAST_DOWN           450	/* a peak this strong is a press on the first frame (noise near the edges reached 373) ... */
-#define THP_FAST_HOT            60U	/* ... if no more nodes than this are hot */
-#define THP_HOT_LIMIT           (THP_NODES / 8U)	/* a real touch covers few nodes */
+#define THP_ROWS                THP_T_ROWS
+#define THP_COLS                THP_T_COLS
+#define THP_NODES               ((uint32_t)THP_T_NODES)
 #define THP_HOT_FRAMES          5U
 #define THP_BASE_DISCARD        2U
-#define THP_BASE_FRAMES         8U
+#define THP_BASE_FRAMES         9U	/* a node's middle reading of these: one bad frame has no say */
 #define THP_BASE_ATTEMPTS       40U
 #define THP_BASE_RETRY_US       1000000ULL
-#define THP_REBASE_US           2000000ULL
+#define THP_REBASE_US           500000ULL
+#define THP_STORM               20U	/* more presses in a second than anyone makes: the baseline is wrong */
 #define THP_LIFT_US             250000ULL	/* as fts.c FTS_LIFT_US */
-#define THP_CONFIRM_SPAN        2U
-#define THP_JUMP_SPAN           14U
-#define THP_JUMP_FRAMES         3U
-#define THP_EVENT_LOG           12U
+#define THP_EVENT_LOG           40U	/* presses and lifts that are logged ... */
+#define THP_EVENT_LOG_WEAK      40U	/* ... and more of presses that were weak */
 #define THP_STAT_LINES          80U
 
 static vm_offset_t pio;
@@ -830,54 +823,58 @@ thp_read_matrix(int16_t out[THP_NODES])
 	return true;
 }
 
-static int16_t thp_base[THP_NODES];
+static struct thp_track thp;		/* the baseline and the fingers (thp_track.h) */
 static bool thp_base_ready;
 static uint64_t thp_base_at_us;		/* when a baseline was last attempted */
 static uint64_t thp_valid_us;		/* when a frame was last read */
-static unsigned thp_hot_streak;
-static uint32_t thp_jump_frames;
-static uint32_t thp_release_frames;
-static bool thp_pend, thp_prev_valid;
-static uint32_t thp_pend_r, thp_pend_c, thp_prev_r, thp_prev_c;
-static int32_t thp_at_row, thp_at_col;	/* the last position, in thp_position.h's units */
-static unsigned thp_down_logged, thp_up_logged;
+static unsigned thp_downs, thp_ups, thp_most;
 static struct {
 	uint64_t at_us;
-	uint32_t lines, frames, fails, hot, r, c;
-	int32_t best_d, cur, base, curmin, curmax;
+	uint32_t lines, frames, fails, spoilt, spoilt_said, storms, storm_downs;
+	uint64_t storm_us;
+	int32_t noise;			/* the loudest since the last line, and the strongest peak that was no press */
+	int32_t weak;
 } thp_st;
 
-static uint32_t
-thp_span(uint32_t a, uint32_t b)
+static unsigned
+thp_fingers(void)
 {
-	return a > b ? a - b : b - a;
+	unsigned count = 0;
+
+	for (unsigned f = 0; f < THP_FINGERS; f++) {
+		count += thp.finger[f].down;
+	}
+	return count;
 }
 
-static void
-thp_contact_down(uint32_t x, uint32_t y)
+static bool
+thp_waiting(void)
 {
-	if (thp_down_logged++ < THP_EVENT_LOG) {
-		hakios_say("goodix-mtk: thp DOWN r=%u c=%u x=%u y=%u d=%d\n",
-		    thp_st.r, thp_st.c, x, y, thp_st.best_d);
+	for (unsigned f = 0; f < THP_FINGERS; f++) {
+		if (thp.finger[f].pending) {
+			return true;
+		}
 	}
-	hakios_touch_post(HAKIOS_TOUCH_DOWN, 0, x, y);
-	contact[0].down = true;
-	contact[0].x = x;
-	contact[0].y = y;
+	return false;
 }
 
+/* What the tracker says, to the window server */
 static void
-thp_contact_lift(void)
+thp_tell(enum thp_event event, unsigned finger, int32_t row, int32_t col, int32_t strength)
 {
-	if (!contact[0].down) {
-		return;
+	uint32_t x = (uint32_t)(((int64_t)row * 65535LL) / (int64_t)(THP_T_ROWS * THP_UNIT));
+	uint32_t y = (uint32_t)(((int64_t)col * 65535LL) / (int64_t)(THP_T_COLS * THP_UNIT));
+
+	if (event != THP_MOVE) {
+		unsigned *count = event == THP_DOWN ? &thp_downs : &thp_ups;
+
+		if (++*count <= THP_EVENT_LOG || (strength < THP_FAR && *count <= THP_EVENT_LOG + THP_EVENT_LOG_WEAK)) {
+			hakios_say("goodix-mtk: thp %s finger=%u x=%u y=%u d=%d noise=%d\n",
+			    event == THP_DOWN ? "DOWN" : "UP", finger, x, y, strength, thp.noise);
+		}
 	}
-	contact[0].down = false;
-	if (thp_up_logged++ < THP_EVENT_LOG) {
-		hakios_say("goodix-mtk: thp UP r=%u c=%u x=%u y=%u d=%d\n",
-		    thp_st.r, thp_st.c, contact[0].x, contact[0].y, thp_st.best_d);
-	}
-	hakios_touch_post(HAKIOS_TOUCH_UP, 0, contact[0].x, contact[0].y);
+	hakios_touch_post(event == THP_DOWN ? HAKIOS_TOUCH_DOWN : event == THP_UP ? HAKIOS_TOUCH_UP : HAKIOS_TOUCH_MOVE,
+	    finger, x, y);
 }
 
 /*
@@ -887,7 +884,7 @@ thp_contact_lift(void)
 static bool
 thp_take_baseline(const char *why)
 {
-	static int32_t acc[THP_NODES];
+	static int16_t frames[THP_BASE_FRAMES][THP_NODES];
 	static int16_t frame[THP_NODES];
 	unsigned reads = 0, attempts = 0;
 	int32_t lo = 0, hi = 0, avg = 0;
@@ -895,7 +892,6 @@ thp_take_baseline(const char *why)
 
 	thp_base_at_us = now_us();
 	thp_base_ready = false;
-	memset(acc, 0, sizeof(acc));
 	while (attempts < THP_BASE_ATTEMPTS && reads < THP_BASE_DISCARD + THP_BASE_FRAMES &&
 	    !__atomic_load_n(&leaving, __ATOMIC_SEQ_CST)) {
 		if (attempts++ > 0) {
@@ -903,9 +899,7 @@ thp_take_baseline(const char *why)
 		}
 		if (thp_read_matrix(frame)) {
 			if (reads >= THP_BASE_DISCARD) {
-				for (uint32_t n = 0; n < THP_NODES; n++) {
-					acc[n] += frame[n];
-				}
+				memcpy(frames[reads - THP_BASE_DISCARD], frame, sizeof(frame));
 			}
 			reads++;
 		}
@@ -915,11 +909,16 @@ thp_take_baseline(const char *why)
 		int64_t sum = 0;
 
 		for (uint32_t n = 0; n < THP_NODES; n++) {
-			thp_base[n] = (int16_t)(acc[n] / (int32_t)THP_BASE_FRAMES);
+			int16_t node[THP_BASE_FRAMES];
+
+			for (uint32_t k = 0; k < THP_BASE_FRAMES; k++) {
+				node[k] = frames[k][n];
+			}
+			thp.base[n] = (int16_t)thp_rank(node, (int)THP_BASE_FRAMES, (int)THP_BASE_FRAMES / 2);
 		}
-		lo = hi = thp_base[0];
+		lo = hi = thp.base[0];
 		for (uint32_t n = 0; n < THP_NODES; n++) {
-			int32_t v = thp_base[n];
+			int32_t v = thp.base[n];
 
 			if (v < lo) {
 				lo = v;
@@ -931,7 +930,7 @@ thp_take_baseline(const char *why)
 		}
 		avg = (int32_t)(sum / (int64_t)THP_NODES);
 		thp_base_ready = true;
-		thp_hot_streak = 0;
+		thp.spoilt = 0;
 	}
 	hakios_say("goodix-mtk: thp baseline %s ok=%d reads=%d/%d min=%d max=%d avg=%d\n",
 	    why, ok ? 1 : 0, (int)reads, (int)attempts, lo, hi, avg);
@@ -941,18 +940,18 @@ thp_take_baseline(const char *why)
 static void
 thp_stat_tick(uint64_t now)
 {
-	if (contact[0].down || thp_st.lines >= THP_STAT_LINES || now - thp_st.at_us < 1000000ULL) {
+	if (thp_fingers() != 0 || thp_st.lines >= THP_STAT_LINES || now - thp_st.at_us < 1000000ULL) {
 		return;
 	}
 	thp_st.at_us = now;
 	thp_st.lines++;
 	uint32_t n = thp_time.polls != 0 ? thp_time.polls : 1U;
-	hakios_say("goodix-mtk: thp stat frames=%u fail=%u hot=%u best_d=%d r=%u c=%u cur=%d base=%d curmin=%d curmax=%d down=%d "
+	hakios_say("goodix-mtk: thp stat frames=%u fail=%u spoilt=%u absorbed=%u storms=%u noise=%d weak=%d downs=%u ups=%u most=%u polls=%u "
 	    "poll_us=%u req_us=%u read_us=%u spi_us=%u\n",
-	    thp_st.frames, thp_st.fails, thp_st.hot, thp_st.best_d, thp_st.r, thp_st.c,
-	    thp_st.cur, thp_st.base, thp_st.curmin, thp_st.curmax, contact[0].down ? 1 : 0,
-	    (uint32_t)(thp_time.poll / n), (uint32_t)(thp_time.req / n), (uint32_t)(thp_time.read / n),
+	    thp_st.frames, thp_st.fails, thp_st.spoilt, thp.absorbed, thp_st.storms, thp_st.noise, thp_st.weak, thp_downs, thp_ups, thp_most,
+	    thp_time.polls, (uint32_t)(thp_time.poll / n), (uint32_t)(thp_time.req / n), (uint32_t)(thp_time.read / n),
 	    (uint32_t)(spi_us_sum / n));
+	thp_st.noise = thp_st.weak = 0;
 	thp_time.poll = thp_time.req = thp_time.read = 0;
 	thp_time.polls = 0;
 	spi_us_sum = 0;
@@ -975,9 +974,8 @@ thp_poll_once(void)
 {
 	static int16_t cur[THP_NODES];
 	uint64_t now = now_us();
-	uint32_t best_r = 0, best_c = 0, hot = 0, peak;
-	int32_t best_d = 0, cur_lo, cur_hi;
-	uint32_t x, y;
+	unsigned down = thp_fingers();
+	bool good;
 
 	thp_stat_tick(now);
 	if (!thp_base_ready) {
@@ -988,138 +986,51 @@ thp_poll_once(void)
 	}
 	if (!thp_read_matrix(cur)) {
 		thp_st.fails++;
-		if (contact[0].down && now - thp_valid_us >= THP_LIFT_US) {
-			thp_contact_lift();
+		if (now - thp_valid_us >= THP_LIFT_US) {
+			thp_lift_all(&thp, thp_tell);
 		}
-		thp_pend = false;
-		thp_prev_valid = false;
-		thp_jump_frames = 0;
 		return;
 	}
 	thp_valid_us = now;
 	thp_st.frames++;
+	good = thp_track_frame(&thp, cur, now, thp_tell);
+	if (!good) {
+		thp_st.spoilt++;
+		if (thp_st.spoilt_said < 24U) {
+			int32_t lo = cur[0], hi = cur[0], sum = 0;
 
-	cur_lo = cur_hi = cur[0];
-	for (uint32_t n = 0; n < THP_NODES; n++) {
-		int32_t d = (int32_t)cur[n] - (int32_t)thp_base[n];
-
-		if (cur[n] < cur_lo) {
-			cur_lo = cur[n];
-		}
-		if (cur[n] > cur_hi) {
-			cur_hi = cur[n];
-		}
-		if (d < 0) {
-			d = -d;
-		}
-		if (d >= THP_PRESS_THRESH) {
-			hot++;
-		}
-		if (d > best_d) {
-			best_d = d;
-			best_r = n / THP_COLS;
-			best_c = n % THP_COLS;
-		}
-	}
-	peak = best_r * THP_COLS + best_c;
-	thp_st.hot = hot;
-	thp_st.best_d = best_d;
-	thp_st.r = best_r;
-	thp_st.c = best_c;
-	thp_st.cur = cur[peak];
-	thp_st.base = thp_base[peak];
-	thp_st.curmin = cur_lo;
-	thp_st.curmax = cur_hi;
-
-	if (hot > THP_HOT_LIMIT) {
-		/* a bad baseline: nothing here is a touch */
-		thp_pend = false;
-		thp_prev_valid = false;
-		thp_jump_frames = 0;
-		if (++thp_hot_streak >= THP_HOT_FRAMES) {
-			thp_contact_lift();
-			if (now - thp_base_at_us >= THP_REBASE_US) {
-				thp_take_baseline("rebase");
-			}
-		}
-		return;
-	}
-	thp_hot_streak = 0;
-
-	if (contact[0].down && best_d < THP_RELEASE_THRESH) {
-		/* a press lets go only when its peak is under the release level in THP_RELEASE_FRAMES frames in a row */
-		if (++thp_release_frames >= THP_RELEASE_FRAMES) {
-			thp_release_frames = 0;
-			thp_contact_lift();
-			thp_pend = false;
-			thp_prev_valid = false;
-			thp_jump_frames = 0;
-		}
-		return;
-	}
-	thp_release_frames = 0;
-	if (!contact[0].down && best_d < THP_PRESS_THRESH) {
-		/* no touch: the baseline follows the panel (frozen while a press is held) */
-		thp_pend = false;
-		thp_prev_valid = false;
-		thp_jump_frames = 0;
-		if (best_d < 200) {
+			thp_st.spoilt_said++;
 			for (uint32_t n = 0; n < THP_NODES; n++) {
-				thp_base[n] = (int16_t)(((int32_t)thp_base[n] * 7 + (int32_t)cur[n]) / 8);
+				lo = cur[n] < lo ? cur[n] : lo;
+				hi = cur[n] > hi ? cur[n] : hi;
+				sum += cur[n];
 			}
+			hakios_say("goodix-mtk: thp not a frame: %u nodes above, %u below, min %d max %d avg %d, first %d %d %d %d\n",
+			    thp.above, thp.below, lo, hi, sum / (int32_t)THP_NODES, cur[0], cur[1], cur[THP_COLS], cur[THP_COLS + 1]);
+		}
+		if (thp.spoilt >= THP_HOT_FRAMES && now - thp_base_at_us >= THP_REBASE_US) {
+			thp_take_baseline("rebase");
 		}
 		return;
 	}
-
-	{
-		int32_t at_row, at_col;
-
-		if (!thp_position(cur, thp_base, THP_ROWS, THP_COLS, (int32_t)best_r, (int32_t)best_c, &at_row, &at_col)) {
-			return;
-		}
-		if (contact[0].down) {
-			at_row = thp_settle(thp_at_row, at_row);
-			at_col = thp_settle(thp_at_col, at_col);
-		}
-		thp_at_row = at_row;
-		thp_at_col = at_col;
-		x = (uint32_t)(((int64_t)at_row * 65535LL) / (int64_t)(THP_ROWS * THP_UNIT));
-		y = (uint32_t)(((int64_t)at_col * 65535LL) / (int64_t)(THP_COLS * THP_UNIT));
+	if (thp.noise > thp_st.noise) {
+		thp_st.noise = thp.noise;
 	}
-
-	/* a MOVE that jumps far from the previous frame's peak is dropped; a jump that persists ends the touch */
-	if (contact[0].down && thp_prev_valid &&
-	    (thp_span(best_r, thp_prev_r) > THP_JUMP_SPAN || thp_span(best_c, thp_prev_c) > THP_JUMP_SPAN)) {
-		thp_prev_r = best_r;
-		thp_prev_c = best_c;
-		if (++thp_jump_frames < THP_JUMP_FRAMES) {
-			return;
-		}
-		thp_contact_lift();
+	if (now - thp_st.storm_us >= 1000000ULL) {
+		thp_st.storm_us = now;
+		thp_st.storm_downs = thp_downs;
+	} else if (thp_downs - thp_st.storm_downs > THP_STORM) {
+		thp_st.storms++;
+		thp_st.storm_downs = thp_downs;
+		thp_lift_all(&thp, thp_tell);
+		thp_take_baseline("storm");
+		return;
 	}
-	thp_jump_frames = 0;
-	thp_prev_r = best_r;
-	thp_prev_c = best_c;
-	thp_prev_valid = true;
-
-	if (contact[0].down) {
-		if (contact[0].x != x || contact[0].y != y) {
-			hakios_touch_post(HAKIOS_TOUCH_MOVE, 0, x, y);
-		}
-		contact[0].x = x;
-		contact[0].y = y;
-	} else if (best_d >= THP_FAST_DOWN && hot <= THP_FAST_HOT) {
-		/* a strong, compact press is one frame's worth of evidence */
-		thp_pend = false;
-		thp_contact_down(x, y);
-	} else if (thp_pend && thp_span(best_r, thp_pend_r) <= THP_CONFIRM_SPAN &&
-	    thp_span(best_c, thp_pend_c) <= THP_CONFIRM_SPAN) {
-		thp_pend = false;
-		thp_contact_down(x, y);
-	} else {
-		thp_pend = true;
-		thp_pend_r = best_r;
-		thp_pend_c = best_c;
+	if (down == 0 && thp_fingers() == 0 && thp.best > thp_st.weak) {
+		thp_st.weak = thp.best;
+	}
+	if (thp_fingers() > thp_most) {
+		thp_most = thp_fingers();
 	}
 }
 
@@ -1196,9 +1107,10 @@ goodix_mtk_thread(__unused void *parameter, __unused wait_result_t result)
 			thp_poll();
 			/* a touch down: poll immediately without 2.5ms beat-frequency sleep */
 			if (spi_active) {
-				sleep_us(contact[0].down ? 200 : (thp_pend ? 2000 : 5000));
+				/* (idle, 2 ms: with 5 a short tap was seen in one frame only) */
+				sleep_us(thp_fingers() != 0 || thp_waiting() ? 200 : 2000);
 			} else {
-				sleep_us(contact[0].down || thp_pend ? 1000 : 2000);   /* a read is 21 ms: idle naps no longer lose taps */
+				sleep_us(thp_fingers() != 0 || thp_waiting() ? 1000 : 2000);   /* a read is 21 ms: idle naps no longer lose taps */
 			}
 		}
 	} else {

@@ -543,7 +543,7 @@ klimt_battery_tick(unsigned *lines)
 		}
 		return;
 	}
-	charging = ic_stat == KLIMT_CHARGE_FAST;
+	charging = plug && ic_stat == KLIMT_CHARGE_FAST;
 	s.magic = LOADER_BATTERY_MAGIC;
 	s.version = LOADER_BATTERY_VERSION;
 	s.size = sizeof(s);
@@ -583,7 +583,16 @@ klimt_battery_thread(__unused void *parameter, __unused wait_result_t result)
 
 	for (;;) {
 		klimt_battery_tick(&lines);
-		delay_for_interval(KLIMT_PERIOD_MS, NSEC_PER_MSEC);
+		/* (the plug is looked at every second: iOS shows a cable at once) */
+		for (unsigned waited = 0; waited < KLIMT_PERIOD_MS; waited += 1000U) {
+			uint8_t ic_stat = 0;
+			int plug = 0;
+
+			delay_for_interval(1000, NSEC_PER_MSEC);
+			if (hakios_mt6379_status(&ic_stat, &plug) == 0 && plug != battery_charger_present) {
+				break;
+			}
+		}
 	}
 }
 

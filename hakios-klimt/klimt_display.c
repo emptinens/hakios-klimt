@@ -392,6 +392,20 @@ static void identity_emit(struct dt_writer *w, const struct identity_section *se
     }
 }
 
+static void identity_emit_one(struct dt_writer *w, const struct identity_section *section, const char *name) {
+    const uint8_t *p = section->props;
+    for (uint32_t i = 0; i < section->count; i++) {
+        uint32_t len = read_le32(p + 32);
+        uint32_t at = 0;
+        while (at < 32 && p[at] == (uint8_t)name[at] && name[at] != 0) at++;
+        if (at < 32 && p[at] == 0 && name[at] == 0) {
+            dt_prop(w, name, p + 36, len);
+            return;
+        }
+        p += 36 + ((len + 3) & ~3U);
+    }
+}
+
 static void dt_begin(struct dt_writer *w, const char *name) {
     if (w->depth > 0) {
         w->counts[w->depth - 1][1]++;
@@ -709,18 +723,6 @@ void klimt_boot_entry(uint64_t fdt_ptr, uint64_t load_pa) {
     dt_prop_u32(&w, "nvram-current-bank", 0);
     dt_prop(&w, "nvram-proxy-data", nvram_buf, sizeof(nvram_buf));
 
-    if (have_identity) {
-        dt_begin(&w, "product");
-        identity_emit(&w, &identity.sections[1]);
-        dt_begin(&w, "haptics");
-        identity_emit(&w, &identity.sections[2]);
-        dt_end(&w);
-        dt_begin(&w, "camera");
-        identity_emit(&w, &identity.sections[3]);
-        dt_end(&w);
-        dt_end(&w);
-    }
-
     dt_begin(&w, "memory-map");
     if (springboard_mode) {
         uint64_t root_param[2] = { system_pa, system_bytes };
@@ -733,6 +735,17 @@ void klimt_boot_entry(uint64_t fdt_ptr, uint64_t load_pa) {
     }
     dt_end(&w);
     dt_end(&w); // chosen
+
+    // MobileGestalt reads IODeviceTree:/product (this was under /chosen, where nobody looks: no Dynamic Island). Only what
+    // the island takes: with all of it iOS also expects the iPhone's exclaves, haptics and cameras, which are not here
+    if (have_identity) {
+        static const char *const wanted[] = { "island-notch-location", "artwork-device-subtype", "artwork-scale-factor" };
+        dt_begin(&w, "product");
+        for (uint32_t i = 0; i < sizeof(wanted) / sizeof(wanted[0]); i++) {
+            identity_emit_one(&w, &identity.sections[1], wanted[i]);
+        }
+        dt_end(&w);
+    }
 
     dt_begin(&w, "defaults");
     dt_prop_u32(&w, "kern.vm_compressor", 2);
@@ -829,7 +842,7 @@ void klimt_boot_entry(uint64_t fdt_ptr, uint64_t load_pa) {
     ba->deviceTreeP = dt_pa - slide; // Virtual address in kernel space
     ba->deviceTreeLength = dt_len;
 
-    const char *args = "-v debug=0x14e keepsyms=1 cpus=7 mali=3 touchscreen=1 serial=0 rd=md0 root_apfs=ufs_xnusys cs_enforcement_disable=1 amfi_get_out_of_my_way=1 launchd_unsecure_cache=1 gl=0 camtl=1 fb_hz=120 mali_heap_uncached=1 metal=1 metal_procs=backboardd,com.apple.WebKit.GPU,MobileNotes,MobileSlideShow,ScreenshotServicesService loader_return_after=180 ufs_klimt=1 ufs_write=1 var_store=1 var_store_only=mobile/Library/Caches/hakios-metal-cache touch_spi=1 battery_klimt=1";
+    const char *args = "-v debug=0x14e keepsyms=1 cpus=7 mali=3 touchscreen=1 serial=0 rd=md0 root_apfs=ufs_xnusys cs_enforcement_disable=1 amfi_get_out_of_my_way=1 launchd_unsecure_cache=1 gl=0 camtl=1 fb_hz=120 mali_heap_uncached=1 metal=1 metal_procs=backboardd,com.apple.WebKit.GPU,MobileNotes,MobileSlideShow,ScreenshotServicesService loader_return_after=180 ufs_klimt=1 ufs_write=1 var_store=1 var_store_only=mobile/Library/Caches/hakios-metal-cache touch_spi=1 battery_klimt=1 dram_level=8 dram_after=5 gpu_pass=1";
     k_memcpy(ba->commandLine, args, k_strlen(args) + 1);
 
     ramoops_print_hex("[HAKIOS-KLIMT] boot_args built at: ", ba_pa);
