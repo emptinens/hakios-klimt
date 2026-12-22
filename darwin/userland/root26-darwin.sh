@@ -48,6 +48,8 @@ done
 # what the default job list asks the network (net_test waitaddr), as the libraries are: arm64e, pacstrip
 $DYN -fobjc-arc -framework Foundation -framework SystemConfiguration -framework Network -o "$OBJ/net_test" "$US/src/net_test.m"
 pac_strip "$OBJ/net_test"
+$DYN -O2 -o "$OBJ/hk" "$US/src/hk.c"         # ls, cat, cp, sysctl, kill, log: what the ssh shell has no program for
+pac_strip "$OBJ/hk"
 # touches, buttons and notifications for job lists (RC_JOBS=...; usage in its source): a swipe up unlocks, as a finger does
 $DYN -o "$OBJ/rwtouch" "$US/src/rwtouch.c"
 pac_strip "$OBJ/rwtouch"
@@ -69,6 +71,7 @@ cp "$OBJ/child" "$T/bin/child"           # (init execs it and collects its exit 
 # job list's first line saves it when the run ends (ufs_write=1 lets it write darwin past the system's volumes)
 cp "$OBJ/var_store" "$T/bin/var_store"
 cp "$OBJ/net_test" "$T/bin/net_test"
+cp "$OBJ/hk" "$T/bin/hk"
 # EXTRA_BIN="FILE ...": more programs of ours for a job list (a probe), into /hakios/bin, through pacstrip as the others
 for f in ${EXTRA_BIN:-}; do
 	pac_strip "$f" "$T/bin/$(basename "$f")"

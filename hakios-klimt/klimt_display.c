@@ -465,6 +465,9 @@ void klimt_boot_entry(uint64_t fdt_ptr, uint64_t load_pa) {
     {
         uint32_t wdt_mode = mmio_read32(0x1c010000ULL);
         ramoops_print_hex("[WDT] mode before: ", wdt_mode);
+        /* why the last run ended, as the watchdog keeps it over the reset: status, NONRST_REG, NONRST_REG2 (0x20: the MCUPM) */
+        ramoops_print_hex("[WDT] status: ", mmio_read32(0x1c01000cULL));
+        ramoops_print_hex("[WDT] kept over the reset: ", (uint64_t)mmio_read32(0x1c010020ULL) << 32 | mmio_read32(0x1c010024ULL));
         mmio_write32(0x1c010008ULL, 0x1971U);
         mmio_write32(0x1c010000ULL, (wdt_mode & ~1U) | 0x22000000U);
         dsb_sy();

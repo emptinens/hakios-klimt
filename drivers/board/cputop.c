@@ -6,6 +6,9 @@
  * A process's time is its task's (recount_task_times: every thread's, the ones that are gone too), taken from each live
  * process in turn (proc_iterate holds a reference to it meanwhile). A process that came and went between two looks is
  * not seen, only counted: what each process had at the last look is kept by pid.
+ *
+ * With it, where the memory is (loader_return.c's line) and the processes with the largest footprints: fetch101 ended with
+ * the kernel killing even backboardd for want of memory, and nothing said who had it.
  */
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -23,11 +26,16 @@
 
 extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 extern task_t proc_task(proc_t);
+extern uint64_t get_task_phys_footprint(task_t);
+extern void hakios_memory_line(char *buf, size_t len);
+
+#define MEMTOP_SHOWN            10
 
 struct cputop_entry {
 	int             pid;
 	uint64_t        total;          /* user and system, absolute time */
 	uint64_t        took;           /* since the last look */
+	uint64_t        bytes;          /* its footprint now */
 	char            name[24];
 };
 
@@ -52,6 +60,7 @@ cputop_one(proc_t p, void *arg __unused)
 	e->pid = pid;
 	e->total = times.rtm_user + times.rtm_system;
 	e->took = e->total;
+	e->bytes = get_task_phys_footprint(task);
 	for (i = 0; i < cputop_was_count; i++) {
 		if (cputop_was[i].pid == pid) {
 			e->took = e->total >= cputop_was[i].total ? e->total - cputop_was[i].total : 0;
@@ -116,6 +125,32 @@ cputop_thread(void *arg __unused, wait_result_t w __unused)
 		absolutetime_to_nanoseconds(all, &ns);
 		hakios_say("cputop: %u s: %llu ms of CPU in %u processes (%u new, %u gone); most, ms:%s\n", cputop_seconds,
 		    ns / NSEC_PER_MSEC, cputop_now_count, cputop_new, gone, line);
+		/* the same for memory */
+		line[0] = 0;
+		at = 0;
+		for (uint32_t shown = 0; shown < MEMTOP_SHOWN && shown < cputop_now_count; shown++) {
+			uint32_t best = shown;
+
+			for (uint32_t i = shown + 1; i < cputop_now_count; i++) {
+				if (cputop_now[i].bytes > cputop_now[best].bytes) {
+					best = i;
+				}
+			}
+			if (best != shown) {
+				struct cputop_entry t = cputop_now[shown];
+
+				cputop_now[shown] = cputop_now[best];
+				cputop_now[best] = t;
+			}
+			at += snprintf(line + at, sizeof(line) - (size_t)at, " %s[%d] %llu", cputop_now[shown].name,
+			    cputop_now[shown].pid, cputop_now[shown].bytes >> 20);
+			if (at >= (int)sizeof(line) - 1) {
+				break;
+			}
+		}
+		hakios_say("memtop: MB:%s\n", line);
+		hakios_memory_line(line, sizeof(line));
+		hakios_say("%s", line);
 		bcopy(cputop_now, cputop_was, sizeof(cputop_now[0]) * cputop_now_count);
 		cputop_was_count = cputop_now_count;
 	}

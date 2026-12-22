@@ -65,15 +65,15 @@ struct cpufreq_mtk_domain {
 
 static struct cpufreq_mtk_domain domains[CPUFREQ_MTK_DOMAINS] = {
 	{ 0x0c2c0f20, 2400, 2400 },     /* cpu0-3 (A720) */
-	{ 0x0c2c1040, 3300, 3200 },     /* cpu4-6 (X4) */
-	{ 0x0c2c1160, 3730, 3600 },     /* cpu7   (X925) */
+	{ 0x0c2c1040, 3300, 3000 },     /* cpu4-6 (X4) */
+	{ 0x0c2c1160, 3730, 3300 },     /* cpu7   (X925) */
 };
 
 static const uint32_t cpu_tier_mhz[4][CPUFREQ_MTK_DOMAINS] = {
-	{ 2400, 3200, 3600 }, /* Cool */
-	{ 2200, 3000, 3300 }, /* Warm */
-	{ 2000, 2600, 2900 }, /* Hot */
-	{ 1500, 1900, 2100 }, /* Critical */
+	{ 2400, 3000, 3300 }, /* cool */
+	{ 2000, 2300, 2600 }, /* 80 C: the sustained clocks */
+	{ 1400, 1700, 1900 }, /* 86 C: what Android's own limits are on this phone when it is warm */
+	{ 1000, 1200, 1300 }, /* 92 C: below the 95 C at which the MCUPM cuts cores to 450 MHz itself (and, fetch101, dies) */
 };
 
 struct cpufreq_mtk_state {
@@ -242,29 +242,33 @@ apply_cpu_targets(struct cpufreq_mtk_state st[CPUFREQ_MTK_DOMAINS], vm_offset_t 
 	}
 }
 
-/* Compute next thermal tier (0=cool .. 3=critical) with 0x60-count LVTS hysteresis. */
+/*
+ * The LVTS code of a temperature: T = 204650 * 16384 / code - 144500 mC (a hotter sensor reads a smaller code). Fitted to the
+ * MCUPM's own per-cpu temperatures in the same second: 0x36c5 is 94.6 C there and here, 0x36bb 95.5 there and 94.8 here.
+ */
+#define LVTS_CODE(c)            ((uint32_t)(204650ULL * 16384ULL / ((c) * 1000ULL + 144500ULL)))
+#define LVTS_C(code)            ((int)(204650ULL * 16384ULL / (code) / 1000ULL) - 144)
+
+/* From these on a warmer tier (1..3) holds, until it is CPU_TIER_BACK degrees cooler again */
+static const uint32_t cpu_tier_c[4] = { 0, 80, 86, 92 };
+#define CPU_TIER_BACK           4U
+
+/* The next thermal tier (0 cool .. 3 critical) from the hottest sensor's code: up at once, down one tier at a time */
 static unsigned
 eval_thermal_tier(unsigned cur_tier, uint32_t raw_min)
 {
 	if (raw_min < 0x1000U) {
 		return cur_tier;
 	}
-	if (raw_min < 0x3500U) {
-		return 3U;
-	}
-	if (raw_min < 0x3640U) {
-		return (cur_tier == 3U && raw_min < 0x3500U + 0x60U) ? 3U : 2U;
-	}
-	if (raw_min < 0x3780U) {
-		if (cur_tier >= 2U && raw_min < 0x3640U + 0x60U) {
-			return 2U;
+	for (unsigned t = 3U; t > cur_tier; t--) {
+		if (raw_min <= LVTS_CODE(cpu_tier_c[t])) {
+			return t;
 		}
-		return 1U;
 	}
-	if (cur_tier >= 1U && raw_min < 0x3780U + 0x60U) {
-		return 1U;
+	if (cur_tier > 0U && raw_min > LVTS_CODE(cpu_tier_c[cur_tier] - CPU_TIER_BACK)) {
+		return cur_tier - 1U;
 	}
-	return 0U;
+	return cur_tier;
 }
 
 /*
@@ -437,7 +441,8 @@ cpufreq_mtk_thread(__unused void *parameter, __unused wait_result_t result)
 
 	mtk_sram = ml_io_map((vm_offset_t)MTK_SRAM_PA, MTK_SRAM_SIZE);
 	mtk_tcm = ml_io_map((vm_offset_t)MTK_TCM_PA, 0x4000U);
-	unsigned logged = 0;
+	unsigned logged = 0, tier_said = 0;
+	uint32_t in_tier[4] = { 0, 0, 0, 0 };
 	char label[24];
 
 	for (;;) {
@@ -458,6 +463,13 @@ cpufreq_mtk_thread(__unused void *parameter, __unused wait_result_t result)
 		} else {
 			hottest_raw = cpu_raw != 0U ? cpu_raw : soc_raw;
 		}
+		in_tier[tier]++;
+		if (ticks % (10000U / CPUFREQ_MTK_GOV_MS) == 0U) {
+			hakios_say("mtk cpufreq: 10 s: cool %u%% sustained %u%% hot %u%% critical %u%%; cpu %d C, soc %d C now\n",
+			    in_tier[0], in_tier[1], in_tier[2], in_tier[3], cpu_raw ? LVTS_C(cpu_raw) : 0,
+			    soc_raw ? LVTS_C(soc_raw) : 0);
+			in_tier[0] = in_tier[1] = in_tier[2] = in_tier[3] = 0U;
+		}
 		next_tier = eval_thermal_tier(tier, hottest_raw);
 		if (next_tier != tier) {
 			tier = next_tier;
@@ -465,9 +477,11 @@ cpufreq_mtk_thread(__unused void *parameter, __unused wait_result_t result)
 				domains[d].target_mhz = cpu_tier_mhz[tier][d];
 			}
 			apply_cpu_targets(st, fdvfs, use_fdvfs);
-			hakios_say("mtk cpufreq: thermal tier %u (%u/%u/%u MHz, lvts cpu=%#x soc=%#x)\n",
-			    tier, domains[0].target_mhz, domains[1].target_mhz, domains[2].target_mhz,
-			    cpu_raw, soc_raw);
+			if (tier_said++ < 40U) {
+				hakios_say("mtk cpufreq: thermal tier %u (%u/%u/%u MHz, cpu %d C, soc %d C)\n",
+				    tier, domains[0].target_mhz, domains[1].target_mhz, domains[2].target_mhz,
+				    cpu_raw ? LVTS_C(cpu_raw) : 0, soc_raw ? LVTS_C(soc_raw) : 0);
+			}
 		}
 		if (logged < 5U && ticks * CPUFREQ_MTK_GOV_MS >= 30000U * (logged + 1U)) {
 			logged++;
