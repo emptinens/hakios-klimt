@@ -2460,7 +2460,7 @@ my_presentRenderbuffer(id self, SEL selector, unsigned long target)
 	picture = image;
 made:
 	/* (3.5, Jetpack's thrown rectangles) one frame's calls, with their arguments, ~45 s into play (900 frames at ~20 a second) */
-	if (e->frames == 900 && getenv("HAKIOS_GL_NO_FRAME_TRACE") == NULL) {
+	if (e->frames == 900 && getenv("HAKIOS_GL_FRAME_TRACE") != NULL) {
 		say("-presentRenderbuffer: frame 900: the next 400 calls are traced\n");
 		trace_left = 400;
 	}

@@ -1,7 +1,7 @@
 /*
- * The PMIF of the MediaTek MT6991 (klimt): the SPMI master the PMICs sit on, read only. One function,
- * hakios_pmif_read(), reads a slave's registers through one of the PMIF's software interfaces (SWINF);
- * the drivers of the PMICs (mt6379_chg.c) call it. Klimt only (HAKIOS_HAS_GPU_MALI, as the charger's);
+ * The PMIF of the MediaTek MT6991 (klimt): the SPMI master the PMICs sit on. hakios_pmif_read() reads a
+ * slave's registers through one of the PMIF's software interfaces (SWINF); the drivers of the PMICs
+ * (mt6379_chg.c, mtk_keys.c) call it. hakios_pmif_write8() writes one, for the USB repeater (mtu3.c). Klimt only (HAKIOS_HAS_GPU_MALI, as the charger's);
  * the block is mapped once at start by hakios_pmif_init(), from the driver list.
  *
  * Where the registers are, from the stock module spmi-mtk-pmif.ko (kernel 6.6, Linux's
@@ -23,7 +23,9 @@
  *
  * One read: wait for idle, write ACC = PMIF_CMD_READ | sid << 24 | (bytes - 1) << 16 | addr, wait for
  * state 6, take the 32-bit RDATA word, write 1 to VLD_CLR, wait for idle. At most 4 bytes come per
- * transfer (one RDATA word); longer reads are split. There is no write path in this file.
+ * transfer (one RDATA word); longer reads are split. A write is the same with WDATA filled first and
+ * bit 29 of ACC set (the form the touch driver has used since the first boots, goodix_mtk.c), and is over
+ * when the channel is idle again.
  *
  * The bus is one master: hakios_spmi_lock() (the lock every SPMI driver takes) is held for each read.
  * Each wait is bounded by a poll count and by PMIF_TIMEOUT_US; a timed-out read returns ETIMEDOUT.
@@ -58,6 +60,7 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 #define PMIF_STATE_IDLE         0x0U
 #define PMIF_STATE_VALID        0xcU            /* state 6: read data valid (from memory) */
 #define PMIF_CMD_READ           0xc0000000U     /* ACC [31:30] = 0b11 as the read path ORs; bit 29 (write) clear */
+#define PMIF_CMD_WRITE          0xe0000000U     /* ... and with the write bit */
 #define PMIF_CHUNK              4U              /* bytes per transfer: one 32-bit RDATA word */
 #define PMIF_BYTES_MAX          16U
 #define PMIF_SLAVES             16U             /* slave IDs 0..15 */
@@ -129,6 +132,27 @@ hakios_pmif_read(uint8_t sid, uint16_t addr, uint8_t *buf, unsigned len)
 		uint32_t count = len - done < PMIF_CHUNK ? len - done : PMIF_CHUNK;
 
 		err = pmif_read_chunk(sid, (uint16_t)(addr + done), buf + done, count);
+	}
+	hakios_spmi_unlock();
+	return err;
+}
+
+/* Writes one byte to register addr of slave sid. Returns 0, or EINVAL, ENXIO or ETIMEDOUT as above. */
+int hakios_pmif_write8(uint8_t sid, uint16_t addr, uint8_t value);
+int
+hakios_pmif_write8(uint8_t sid, uint16_t addr, uint8_t value)
+{
+	int err;
+
+	if (sid >= PMIF_SLAVES) {
+		return EINVAL;
+	}
+	hakios_spmi_lock();
+	err = pmif_base == 0 ? ENXIO : pmif_wait_state(PMIF_AP_SWINF, PMIF_STATE_IDLE);
+	if (err == 0) {
+		wr(CHANNEL(PMIF_AP_SWINF, PMIF_WDATA), value);
+		wr(CHANNEL(PMIF_AP_SWINF, PMIF_ACC), PMIF_CMD_WRITE | (uint32_t)sid << 24 | addr);
+		err = pmif_wait_state(PMIF_AP_SWINF, PMIF_STATE_IDLE);
 	}
 	hakios_spmi_unlock();
 	return err;

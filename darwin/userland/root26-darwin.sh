@@ -103,7 +103,7 @@ if [ -d "$SEED" ] && [ -n "$(ls "$SEED"/*.stage 2> /dev/null)" ]; then
 fi
 cp "$OBJ"/*.dylib "$T/lib/"
 # the test applications (components/testapps/build.sh, run before this): one draws with OpenGL ES, one with Metal; appreg puts
-# them on the Home Screen (rc.jobs, below), libhakios-digits measures where the timer's digits are put
+# them on the Home Screen (rc.jobs, below), libhakios-digits keeps the timer's digits in their place
 if [ -d "$OBJ/testapps" ]; then
 	cp -R "$OBJ/testapps/Applications" "$T/"
 	cp "$OBJ/testapps/bin/"* "$T/bin/"

@@ -69,6 +69,10 @@ gyroscope events of Apple's own gyroscope service, in radians per second on the 
 full, said by Darwin's power source in minutes from the charge and an averaged current (its 0701;
 `drivers/board/battery_core.h`, `drivers/board/battery.c`, `drivers/iokit/BoardBattery.cpp`).
 
+The USB device controller's driver (`drivers/board/mtu3.c`, `mtu3_proto.h`) is written here. Which registers there are, and in
+what order they are written, was learned from Linux's `drivers/usb/mtu3` and `drivers/phy/mediatek/phy-mtk-xsphy.c`, from the
+phone's own kernel modules, and from what the registers hold while Android drives them; none of their code is taken.
+
 ## Excluded from this repository
 
 Firmware and binaries of others are not repository content; `tools/check-publishable.sh` looks for them:

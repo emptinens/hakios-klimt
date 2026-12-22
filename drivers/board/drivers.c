@@ -39,6 +39,7 @@ extern void hakios_lvts_init(void);             /* bsd/dev/board/lvts_mtk.c */
 extern void hakios_mt6379_chg_init(void);       /* bsd/dev/board/mt6379_chg.c */
 extern void hakios_pmif_init(void);             /* bsd/dev/board/mtk_pmif.c */
 extern void hakios_mtk_keys_init(void);         /* bsd/dev/board/mtk_keys.c */
+extern void hakios_mtu3_init(void);             /* bsd/dev/board/mtu3.c */
 extern void hakios_mtk_i2c_init(void);          /* bsd/dev/board/mtk_i2c.c */
 extern void hakios_battery_klimt_init(void);    /* bsd/dev/board/battery.c */
 extern void hakios_panel_init(void);            /* bsd/dev/board/klimt_panel.c */
@@ -131,6 +132,7 @@ hakios_drivers_init(void)
 	hakios_lvts_init();            /* boot-arg lvts=0 keeps it off: the MT6991 temperature sensors, read only (klimt) */
 	hakios_pmif_init();            /* klimt: maps the PMIF before the PMIC drivers below read through it (mtk_pmif.c) */
 	hakios_mtk_keys_init();        /* boot-arg keys=0 keeps it off: the power and volume keys (klimt) */
+	hakios_mtu3_init();            /* boot-arg usbdev=0 keeps it off: the phone as a computer's Ethernet adapter over USB (klimt) */
 	hakios_mt6379_chg_init();      /* boot-arg charger=0 keeps it off: the MT6379 charger's state, read only (klimt) */
 	hakios_mtk_i2c_init();         /* klimt: maps the MediaTek I2C the fuel gauge is on (mtk_i2c.c), read only */
 	hakios_battery_klimt_init();   /* boot-arg battery_klimt=1 (default 0): the battery from the gauge and the charger (klimt) */

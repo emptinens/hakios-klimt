@@ -9,7 +9,7 @@ program with OpenGL ES, and the GPU's slots are shared out by the kernel. From i
 - a frame of an OpenGL ES 3 context is blitted by the GPU into the IOSurface CoreAnimation shows. `gl_blit=0`, an OpenGL ES 2
   context, or a surface the library does not take: read back and turned by the processor.
 
-State: built, not yet run on the phone.
+State: runs on the phone beside Metal (GLTest, the test application, at 110 to 120 frames a second). Not yet tried in a game.
 
 Mesa's `libOSMesa.8.dylib` (`components/metal/tools/mesa/hakios-osmesa`, a front end of Mesa main) is configured with
 `-Dgallium-drivers=panfrost -Dgles2=enabled -Dgles1=disabled -Dopengl=false -Degl=disabled -Dglx=disabled -Dllvm=disabled

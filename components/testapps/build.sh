@@ -1,7 +1,7 @@
 #!/bin/bash
-# components/testapps/build.sh: the two test applications, the OpenGL ES libraries the first one needs, the tool that puts
-# them on the Home Screen, and the library that measures the timer's digits. Into $OBJ/testapps:
-#   Applications/GLTest.app, Applications/MetalTest.app
+# components/testapps/build.sh: the two test applications and Shaders, the OpenGL ES libraries the first one needs, the tool that puts
+# them on the Home Screen, and the library that keeps the timer's digits in their place. Into $OBJ/testapps:
+#   Applications/GLTest.app, Applications/MetalTest.app, Applications/Shaders.app
 #   bin/appreg
 #   lib/libhakios-opengl.dylib, libhakios-openglcore.dylib, libOSMesa.8.dylib, libhakios-digits.dylib
 # darwin/userland/root26-darwin.sh takes them into the small image. Needs: MESA_GL, the build directory with Mesa's
@@ -54,15 +54,19 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-digits.dylib -o "$OUT/lib/l
 for f in vertex fragment; do
 	llvm-as "$A/scene_$f.ll" -o "$W/$f.bc"
 done
+llvm-as "$A/selftest.ll" -o "$W/selftest.bc"
+python3 "$METAL_TOOLS/air/mkmetallib.py" "$W/selftest.metallib" selftest "$W/selftest.bc"
 python3 "$METAL_TOOLS/air/mkmetallib.py" "$W/scene.metallib" scene_vertex=vertex "$W/vertex.bc" scene_fragment=fragment "$W/fragment.bc"
-(cd "$W" && python3 - > scene_metallib.h <<'P'
-b = open('scene.metallib', 'rb').read()
-print('static const unsigned char scene_metallib[] = {')
+for name in scene selftest; do
+	python3 - "$W/$name.metallib" "$name" > "$W/${name}_metallib.h" <<'P'
+import sys
+b, name = open(sys.argv[1], 'rb').read(), sys.argv[2]
+print('static const unsigned char %s_metallib[] = {' % name)
 for i in range(0, len(b), 24):
     print(''.join('%d,' % c for c in b[i:i + 24]))
-print('};\nstatic const unsigned scene_metallib_len = %d;' % len(b))
+print('};\nstatic const unsigned %s_metallib_len = %d;' % (name, len(b)))
 P
-)
+done
 app() {         # NAME SOURCE TITLE FRAMEWORK...
 	local name=$1 source=$2 title=$3 dir=$OUT/Applications/$1.app frameworks=()
 	shift 3
@@ -77,6 +81,7 @@ app() {         # NAME SOURCE TITLE FRAMEWORK...
 }
 app GLTest gltest.m "OpenGL Test" OpenGLES &
 app MetalTest metaltest.m "Metal Test" Metal &
+app Shaders shaders.m "Shaders" Metal IOSurface CoreVideo CoreMedia VideoToolbox CoreFoundation &
 $DYN -fobjc-arc -o "$OUT/bin/appreg" "$A/appreg.m" -framework Foundation -lobjc &
 fail=0
 for job in $(jobs -p); do wait "$job" || fail=1; done

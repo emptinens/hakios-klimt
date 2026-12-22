@@ -664,6 +664,47 @@ nwpath(double seconds_to_watch)
 	nw_path_monitor_cancel(monitor);
 }
 
+/*
+ * iOS's end of the USB cable (drivers/board/mtu3.c, en2): its address, 192.168.77.2, set by hand as soon as the interface
+ * is there and again should anything take it away; the computer's, .1, comes from the driver. For ever.
+ */
+static void
+usb_address(void)
+{
+	struct ifaliasreq request = { .ifra_name = "en2" };
+	struct sockaddr_in *address = (struct sockaddr_in *)&request.ifra_addr, *mask = (struct sockaddr_in *)&request.ifra_mask,
+	    *broadcast = (struct sockaddr_in *)&request.ifra_broadaddr;
+	const int s = socket(AF_INET, SOCK_DGRAM, 0);
+	unsigned said = 0;
+
+	address->sin_len = mask->sin_len = broadcast->sin_len = sizeof(*address);
+	address->sin_family = mask->sin_family = broadcast->sin_family = AF_INET;
+	address->sin_addr.s_addr = htonl(0xc0a84d02);
+	mask->sin_addr.s_addr = htonl(0xffffff00);
+	broadcast->sin_addr.s_addr = htonl(0xc0a84dff);
+	for (;; sleep(2)) {
+		struct ifaddrs *list = NULL;
+		bool there = false, set = false;
+
+		if (if_nametoindex("en2") == 0 || getifaddrs(&list) != 0) {
+			continue;
+		}
+		for (struct ifaddrs *a = list; a != NULL; a = a->ifa_next) {
+			if (strcmp(a->ifa_name, "en2") == 0) {
+				there = true;
+				set |= a->ifa_addr != NULL && a->ifa_addr->sa_family == AF_INET &&
+				    ((struct sockaddr_in *)a->ifa_addr)->sin_addr.s_addr == address->sin_addr.s_addr;
+			}
+		}
+		freeifaddrs(list);
+		if (there && !set && said++ < 20) {
+			const int result = ioctl(s, SIOCAIFADDR, &request);
+
+			printf("net_test: usb: en2 gets 192.168.77.2: %s\n", result == 0 ? "done" : strerror(errno));
+		}
+	}
+}
+
 int
 main(int argc, char **argv)
 {
@@ -708,6 +749,8 @@ main(int argc, char **argv)
 			} else if (strcmp(step, "announce") == 0 && i + 2 < argc) {
 				announce(argv[i + 1], atof(argv[i + 2]));
 				i += 2;
+			} else if (strcmp(step, "usb") == 0) {
+				usb_address();
 			} else if (strcmp(step, "wrongjoin") == 0) {
 				wrongjoin();
 			} else {
