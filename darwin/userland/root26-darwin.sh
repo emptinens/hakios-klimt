@@ -102,6 +102,13 @@ if [ -d "$SEED" ] && [ -n "$(ls "$SEED"/*.stage 2> /dev/null)" ]; then
 	echo "  Metal: $(ls "$SEED"/*.stage | wc -l) compiled stages from an earlier boot ($(du -sh "$SEED" | cut -f1))"
 fi
 cp "$OBJ"/*.dylib "$T/lib/"
+# the test applications (components/testapps/build.sh, run before this): one draws with OpenGL ES, one with Metal; appreg puts
+# them on the Home Screen (rc.jobs, below), libhakios-digits measures where the timer's digits are put
+if [ -d "$OBJ/testapps" ]; then
+	cp -R "$OBJ/testapps/Applications" "$T/"
+	cp "$OBJ/testapps/bin/"* "$T/bin/"
+	cp "$OBJ/testapps/lib/"*.dylib "$T/lib/"
+fi
 # (the test tweak's filter beside it: a scenario copies both into /var/jb/usr/lib/TweakInject, components/tweaks/tweak_test.c)
 cp "$RN/../components/tweaks/tweak_test.plist" "$T/lib/hakios-tweaktest.plist"
 cp "$US/rc.launchd" "$T/etc/rc"
@@ -147,6 +154,10 @@ cat > "$T/etc/inject.conf" <<'CONF'
 CONF
 # (libhakios-tweaks: the package manager's tweaks, in Settings, where a tweak's own pane belongs; SpringBoard's
 # library opens it by itself. libhakios-app: what killed Sileo, the prefix's application. As on 16.5.)
+if [ -d "$OBJ/testapps" ]; then
+	echo "/hakios/lib/libhakios-opengl.dylib GLTest" >> "$T/etc/inject.conf"
+	echo "/hakios/lib/libhakios-digits.dylib ClockAngel" >> "$T/etc/inject.conf"
+fi
 # INJECT_MORE="LIBRARY NAME ...": one more line of etc/inject.conf, as it is (a library of $OBJ under /hakios/lib, for a probe)
 [ -z "${INJECT_MORE:-}" ] || echo "$INJECT_MORE" >> $T/etc/inject.conf
 # LAYERS="NAME ...": these applications write down their layer tree on the notification com.hakios.layers
@@ -498,7 +509,7 @@ cat > $T/etc/rc.jobs <<'EOF'
 EOF
 fi
 # (first: /private/var saved as the run ends, with boot-arg var_store=1; without it var_store ends at once)
-{ echo "/hakios/bin/var_store watch &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+{ echo "/hakios/bin/var_store watch &"; [ ! -f "$T/bin/appreg" ] || echo "/hakios/bin/appreg &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # The image is what somebody would be handed to run this on a second phone, and two of the things put in it
 # are secrets: the Wi-Fi network's name and passphrase, and this machine's ssh keys. One small file each in
 # an image of megabytes: said here, and the image is then readable by its owner alone.

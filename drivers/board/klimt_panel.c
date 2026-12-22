@@ -56,8 +56,8 @@ uint64_t hakios_panel_back_pa(void);
 bool hakios_panel_te_ticks(uint64_t *last_rise_abs, uint64_t *period_us);
 uint8_t * hakios_panel_async_wait_back(uint32_t us_max);
 void hakios_panel_async_commit(void);
-bool hakios_panel_show_direct(uint64_t pa, const void * pixels, size_t bytes, bool force);
-bool hakios_panel_direct_proven(void);
+bool hakios_panel_show_direct(uint64_t pa);
+bool hakios_panel_direct_now(bool always);
 
 #define PANEL_CTL_MAGIC         0x48434c4bU     /* the shim's refresh control word: "KLCH" */
 #define PANEL_CTL_OWNS          4U              /* offsets in it */
@@ -597,99 +597,33 @@ hakios_panel_async_commit(void)
  * nothing changed. An address the register does not read back, or DIRECT_LATE transfers in a row that do not end,
  * switch this off for good.
  *
- * It is proven first, by the panel's own checksum of what it was sent (OVL0_OUTPROC0, the last block of the overlay on the
- * main screen's path): a frame copied into the framebuffer below 4 GB is sent twice, then the same frame from pa. The two
- * copies must have one sum, and it is good when pa has it too, for DIRECT_GOOD_WANTED different frames. Another sum
- * DIRECT_BAD_MOST times, or no sum to go by in DIRECT_TRIES: off, and every frame is copied as before. `force`: no proof asked.
+ * What it would look like if the panel read the wrong memory (black, or an old picture) the phone cannot tell by itself: the
+ * overlay's checksum (OVL0_OUTPROC0 + 0x100) reads 0x7fffffff whatever is sent (perf25, fetch96: 40 tries, four transfers
+ * each, in the first 43 s). So fb_direct=1 is a trial with an end: from DIRECT_FROM_US to DIRECT_UNTIL_US after the kernel's
+ * start the panel reads the frames itself, before and after that they are copied. fb_direct=2 is without an end.
  */
 #define DIRECT_LATE             3U
-#define DIRECT_GOOD_WANTED      3U
-#define DIRECT_BAD_MOST         2U
-#define DIRECT_TRIES            40U
-#define DIRECT_TRY_US           300000ULL       /* between two tries: each takes four transfers */
-#define PANEL_OUTPROC_PA        0x32970000ULL   /* phone.dts: disp-ovl0-outproc0 */
-#define PANEL_OUTPROC_TRIG      0x00CU
-#define PANEL_OUTPROC_CRC       0x100U
-#define PANEL_OUTPROC_CRC_EN    (1U << 8)       /* where the overlay before it has it (DISP_REG_OVL_TRIG); tried only if the sum reads 0 */
-static bool panel_direct_off, panel_direct_good;
+#define DIRECT_FROM_US          60000000ULL
+#define DIRECT_UNTIL_US         80000000ULL
+static bool panel_direct_off;
 
-/* Does the panel read the frames of XNU's memory right, as far as is known? Then nothing needs their pixels on the CPU. */
+/* Is a frame to be read by the panel itself now? Then nothing needs its pixels on the CPU. */
 bool
-hakios_panel_direct_proven(void)
+hakios_panel_direct_now(bool always)
 {
-	return panel_direct_good && !panel_direct_off;
-}
+	static unsigned said;
+	uint64_t now = now_us();
+	bool in = now >= DIRECT_FROM_US && now < DIRECT_UNTIL_US;
 
-/* The frame at pa is sent, and its transfer waited for: what the overlay's end says its sum is (0: not over in time). Lock held. */
-static uint32_t
-panel_direct_sum_locked(vm_offset_t outproc, uint64_t pa)
-{
-	__builtin_arm_dsb(0xF);
-	panel_db_write_locked(pa);
-	panel_present();
-	panel_wait_locked(PANEL_ASYNC_WAIT_US);
-	return P.clear ? rd(outproc + PANEL_OUTPROC_CRC) : 0U;
-}
-
-/* One try of the proof, the panel idle and nothing handed over. The frame is on the panel afterwards, from the framebuffer. Lock held. */
-static void
-panel_direct_try_locked(uint64_t pa, const void * pixels, size_t bytes)
-{
-	static vm_offset_t outproc;
-	static unsigned tries, good, bad, unlike;
-	static uint32_t last;
-	static uint64_t next_us;
-	volatile uint64_t * to = (volatile uint64_t *)(void *)P.db_va[P.db_cur ^ 1];
-	const uint64_t * from = pixels;
-	uint64_t copy = P.db_pa[P.db_cur ^ 1], now = now_us();
-	uint32_t before, one, two, own;
-
-	if (now < next_us) {
-		return;
+	if (!always && !panel_direct_off && (in ? said == 0 : now >= DIRECT_UNTIL_US && said == 1)) {
+		said++;
+		hakios_say("panel-direct: the trial %s\n", in ? "begins: the panel reads the frames itself for 20 s" : "is over, the frames are copied again");
 	}
-	next_us = now + DIRECT_TRY_US;
-	if (outproc == 0) {
-		outproc = ml_io_map((vm_offset_t)PANEL_OUTPROC_PA, 0x1000);
-	}
-	tries++;
-	before = rd(outproc + PANEL_OUTPROC_CRC);
-	for (size_t i = 0; i < bytes / sizeof(*from); i++) {
-		to[i] = from[i];
-	}
-	one = panel_direct_sum_locked(outproc, copy);
-	two = panel_direct_sum_locked(outproc, copy);
-	own = panel_direct_sum_locked(outproc, pa);
-	(void)panel_direct_sum_locked(outproc, copy);
-	P.db_cur ^= 1;
-	if (one == 0 && two == 0) {
-		if (tries == 1) {
-			wr(outproc + PANEL_OUTPROC_TRIG, rd(outproc + PANEL_OUTPROC_TRIG) | PANEL_OUTPROC_CRC_EN);
-		}
-	} else if (one != two) {
-		unlike++;
-	} else if (own != one) {
-		bad++;
-	} else if (one != last) {
-		good++;
-		last = one;
-	}
-	if (tries <= 4 || own != one || good >= DIRECT_GOOD_WANTED) {
-		hakios_say("panel-direct: try %u at %#llx: the sum before %#x, copied %#x and %#x, by itself %#x (good %u, bad %u, unlike %u)\n",
-		    tries, (unsigned long long)pa, before, one, two, own, good, bad, unlike);
-	}
-	if (good >= DIRECT_GOOD_WANTED) {
-		panel_direct_good = true;
-		hakios_say("panel-direct: proven, the panel reads the frames themselves\n");
-	} else if (bad >= DIRECT_BAD_MOST || tries >= DIRECT_TRIES) {
-		panel_direct_off = true;
-		hakios_say("panel-direct: off (%s; outproc trig %#x sta %#x en %#x), the frames are copied\n",
-		    bad >= DIRECT_BAD_MOST ? "the panel reads something else there" : "no checksum to prove it by",
-		    rd(outproc + PANEL_OUTPROC_TRIG), rd(outproc), rd(outproc + 0x20U));
-	}
+	return !panel_direct_off && (always || in);
 }
 
 bool
-hakios_panel_show_direct(uint64_t pa, const void * pixels, size_t bytes, bool force)
+hakios_panel_show_direct(uint64_t pa)
 {
 	static unsigned late, said;
 	bool shown = false;
@@ -701,14 +635,6 @@ hakios_panel_show_direct(uint64_t pa, const void * pixels, size_t bytes, bool fo
 	lck_mtx_lock(&panel_mtx);
 	/* (not before the flips themselves have passed their trial: the first frames are copied) */
 	if (P.db_on && P.db_trial_until_us != 0 && now_us() >= P.db_trial_until_us) {
-		if (!panel_direct_good && !force) {
-			panel_wait_locked(PANEL_ASYNC_WAIT_US);
-			if (P.clear) {
-				panel_direct_try_locked(pa, pixels, bytes);
-			}
-			lck_mtx_unlock(&panel_mtx);
-			return false;
-		}
 		panel_wait_locked(PANEL_ASYNC_WAIT_US);
 		if (P.clear) {
 			late = 0;

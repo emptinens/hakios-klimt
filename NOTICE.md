@@ -36,7 +36,9 @@ from what that driver does, not from its code.
 
 [ios-hyper](https://github.com/melvincarroz/ios-hyper) (iOS 27 on the Xiaomi 17 Pro Max, the same HakiOS tree and licences): the wallpaper gallery's
 own layout and the poster snapshots as PNG -- `components/wallpaper/inject_snapformat.c`, `inject_heicpng.c` and the editor's
-and the gallery's parts of `inject_poster.c` are its files.
+and the gallery's parts of `inject_poster.c` are its files. So is `components/opengl/`, iOS's own OpenGL ES
+calls handed to Mesa (changed here for the Mali: full resolution, frames blitted by the GPU), and `components/testapps/appreg.m`
+asks LaunchServices the way its installer does.
 
 What other ports found about Darwin's own side -- what its daemons ask a driver and what they do with the answer --
 is credited where it is used, in the comment beside the code and in the commit: the OnePlus Nord 2 (MediaTek) port of

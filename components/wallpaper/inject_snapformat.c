@@ -375,7 +375,53 @@ save3(id self, SEL selector, id image, long orientation, id *error)
 	return ok;
 }
 
-static bool format_done, capture_done, snapshotter_done, cache_done, encoder_done;
+/* ---- the planets' picture format (AegirPoster, Astronomy) ----
+ *
+ * CLKUIMetalQuadView takes its layer's format from its colour space: 1 is 80 (BGRA8Unorm), 2, 3 and 4 are 555, 553 and 552
+ * (Apple's ten-bit "extended range" formats), anything else 81 (BGRA8Unorm_sRGB). -[CAMetalLayer setPixelFormat:] raises
+ * "unsupported extended range format" for those three on a device that does not say supportsExtendedXR10Formats, and no Mali
+ * has a format of that encoding: the extension died 19 times in one boot (perf25, fetch96) and the wallpaper never came.
+ * Here it is given the format of the same meaning without the range past white: 81 for the two sRGB ones, 80 for the linear
+ * one. The view's own pipelines are made from its -colorPixelFormat, so they agree. */
+typedef struct { double x, y, width, height; } quad_rect;
+static id (*original_quad_init)(id, SEL, quad_rect, id, unsigned long, long);
+
+static id
+quad_init(id self, SEL selector, quad_rect frame, id identifier, unsigned long options, long space)
+{
+	static unsigned said;
+	long given = space == 2 || space == 3 ? 0 : space == 4 ? 1 : space;
+
+	if (given != space && said++ < 3) {
+		say("a planet view of colour space %ld gets the 8-bit format (no extended range on this GPU)", space);
+	}
+	return original_quad_init(self, selector, frame, identifier, options, given);
+}
+
+static bool format_done, capture_done, snapshotter_done, cache_done, encoder_done, quad_done;
+
+static void
+install_quad(void)
+{
+	Class cls;
+	Method m;
+	char rect[64] = "", space[8] = "";
+
+	if (quad_done || (cls = objc_getClass("CLKUIMetalQuadView")) == Nil) {
+		return;
+	}
+	quad_done = true;
+	m = class_getInstanceMethod(cls, sel_registerName("initWithFrame:identifier:options:colorSpace:"));
+	if (m != NULL && method_getNumberOfArguments(m) == 6) {
+		method_getArgumentType(m, 2, rect, sizeof(rect));
+		method_getArgumentType(m, 5, space, sizeof(space));
+	}
+	if (strncmp(rect, "{CGRect=", 8) != 0 || strchr("qQ", space[0]) == NULL || space[0] == '\0') {
+		say("-[CLKUIMetalQuadView initWithFrame:identifier:options:colorSpace:] not as expected (%s, %s): left as it is", rect, space);
+		return;
+	}
+	original_quad_init = (id (*)(id, SEL, quad_rect, id, unsigned long, long))method_setImplementation(m, (IMP)quad_init);
+}
 
 static void
 install_encoder(void)
@@ -444,6 +490,7 @@ install(void)
 
 	install_encoder();
 	install_cache();
+	install_quad();
 	if (!format_done && (cls = objc_getClass("PUIImageOnDiskFormat")) != Nil) {
 		Class meta = object_getClass((id)cls);
 		Method png = class_getClassMethod(cls, sel_registerName("png"));
@@ -499,7 +546,7 @@ image_added(const struct mach_header *header, intptr_t slide)
 {
 	(void)header, (void)slide;
 	/* (not from dyld's callback itself, under its lock: the runtime's lock may be taken the other way round) */
-	if (!format_done || !capture_done || !encoder_done ||
+	if (!format_done || !capture_done || !encoder_done || (!quad_done && strcmp(getprogname(), "AegirPoster") == 0) ||
 	    (!cache_done && strcmp(getprogname(), "PosterBoard") == 0)) {
 		dispatch_async(dispatch_get_main_queue(), ^{ install(); });
 	}

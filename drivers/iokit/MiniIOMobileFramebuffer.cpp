@@ -321,12 +321,13 @@ extern "C" uint64_t hakios_panel_back_pa(void);
 extern "C" bool hakios_panel_te_ticks(uint64_t *last_rise_abs, uint64_t *period_us);
 extern "C" uint8_t * hakios_panel_async_wait_back(uint32_t us_max);
 extern "C" void hakios_panel_async_commit(void);
-extern "C" bool hakios_panel_show_direct(uint64_t pa, const void * pixels, size_t bytes, bool force);
-extern "C" bool hakios_panel_direct_proven(void);
+extern "C" bool hakios_panel_show_direct(uint64_t pa);
+extern "C" bool hakios_panel_direct_now(bool always);
 /*
  * Boot-arg fb_direct=1 (klimt; after ios-hyper's for its phone): a frame of one whole-panel layer is not copied, the
- * display reads the surface itself (klimt_panel.c hakios_panel_show_direct), once the panel's checksum has shown that it
- * reads there what the copy holds. 2: without that proof. 0, the default: every frame is copied.
+ * display reads the surface itself (klimt_panel.c hakios_panel_show_direct). Only from 60 to 80 s after the kernel's start, a
+ * trial to be watched (the panel's checksum, which was to prove it, reads as a constant here); 2: always. 0, the default:
+ * every frame is copied.
  */
 static TUNABLE(uint32_t, gDirect, "fb_direct", 0);
 extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
@@ -2118,6 +2119,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, const
 	 * SWAP_MALI_US; then it is read as it is), and the CPU's cache lines of it are synced before they are read here.
 	 */
 	MiniIOSurface * unsynced = NULL;
+	const bool directNow = gDirect != 0 && hakios_panel_direct_now(gDirect > 1);
 	{
 		uint64_t synced = mach_absolute_time();
 		bool mali = boardHasMali();
@@ -2135,7 +2137,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, const
 				}
 			}
 			/* (a frame the panel will read by itself is not read here: its lines are synced below if it is after all) */
-			if (layer == 0 && gDirect && surfaces[0] != NULL && surfaces[0]->gpuShared != 0 && hakios_panel_direct_proven()) {
+			if (layer == 0 && directNow && surfaces[0] != NULL && surfaces[0]->gpuShared != 0) {
 				unsynced = surfaces[0];
 			} else {
 				MiniIOSurfaceCPUSync(surfaces[layer]);
@@ -2182,13 +2184,13 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, const
 			    s0->holds((uint64_t) (fPanelHeight - 1) * fRowBytes, (uint64_t) fPanelWidth * 4)) {
 				uint64_t at = mach_absolute_time();
 
-				if (gDirect && fGraphics && s0->gpuShared != 0) {
+				if (directNow && fGraphics && s0->gpuShared != 0) {
 					uint64_t pa = MiniIOSurfacePhysical(s0, (vm_size_t) fPanelHeight * fRowBytes);
 					MiniIOSurface * held = pa != 0 ? MiniIOSurfaceCopy(s0->sid) : NULL;
 
 					if (held == s0) {
 						composed = at;
-						direct = hakios_panel_show_direct(pa, s0->pixels(), (size_t) fPanelHeight * fRowBytes, gDirect > 1);
+						direct = hakios_panel_show_direct(pa);
 					}
 					if (direct) {
 						/* the panel has let go of the one before: its transfer was over before this one's began */
