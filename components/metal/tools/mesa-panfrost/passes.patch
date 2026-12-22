@@ -434,6 +434,7 @@
     fb->zs.discard.z = !reserve && !(batch->resolve & PIPE_CLEAR_DEPTH);
     fb->zs.discard.s = !reserve && !(batch->resolve & PIPE_CLEAR_STENCIL);
  
+diff --git a/src/gallium/drivers/panfrost/pan_bo.c b/src/gallium/drivers/panfrost/pan_bo.c
 --- a/src/gallium/drivers/panfrost/pan_bo.c
 +++ b/src/gallium/drivers/panfrost/pan_bo.c
 @@ -58,6 +58,30 @@
@@ -535,3 +536,40 @@
           panfrost_bo_free(entry);
        }
     }
+@@ -506,6 +543,7 @@
+       bo->ptr.gpu = vm_op.va.start;
+       bo->flags = PAN_BO_SHARED;
+       p_atomic_set(&bo->refcnt, 1);
++      bo_total_add(panfrost_bo_size(bo));
+ 
+       /* mmap imported BOs when PAN_MESA_DEBUG=dump */
+       if ((dev->debug & PAN_DBG_DUMP) && panfrost_bo_mmap(bo))
+diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.h b/src/gallium/drivers/panfrost/pan_cmdstream.h
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.h
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.h
+@@ -119,13 +119,21 @@
+ {
+    const struct panfrost_blend_state *so = ctx->blend;
+ 
++   /* (hakios: the test was texture && !info.enabled, which looked only at the attachments that are not written and took
++    * every other for one where alpha 0 draws nothing and alpha 1 hides what is below: a zero or a mask to be written
++    * was dropped, and what a shape had added to CoreAnimation's coverage mask) */
+    for (unsigned i = 0; i < ctx->pipe_framebuffer.nr_cbufs; ++i) {
+       const struct pan_blend_info info = so->info[i];
+ 
+-      bool enabled = ctx->pipe_framebuffer.cbufs[i].texture && !info.enabled;
+-      bool flag = zero ? info.alpha_zero_nop : info.alpha_one_store;
+-
+-      if (enabled && !flag)
++      if (!ctx->pipe_framebuffer.cbufs[i].texture)
++         continue;
++      if (!info.enabled) {
++         /* left as it is: a draw that hid the ones below would lose what they wrote here */
++         if (!zero)
++            return false;
++         continue;
++      }
++      if (!(zero ? info.alpha_zero_nop : info.alpha_one_store))
+          return false;
+    }
+ 

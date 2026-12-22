@@ -487,9 +487,17 @@ hakios_mali_set_opp(uint32_t gpu_opp, uint32_t stack_opp)
 	return (sent && ret >= 0) ? 0 : -1;
 }
 
+void hakios_cputop_start(void);
+
 void
 hakios_mali_dvfs_tick(uint32_t util_pct)
 {
+	static uint32_t ticked;
+
+	/* (boot-arg cputop=S: BoardGPU.cpp starts it where the GPU is an Adreno) */
+	if (__atomic_exchange_n(&ticked, 1U, __ATOMIC_RELAXED) == 0) {
+		hakios_cputop_start();
+	}
 	uint32_t want_opp, min_opp = 0U, soc_raw = 0U;
 	uint32_t fgpu = 0, fstack = 0;
 	int32_t temp_raw = 0;

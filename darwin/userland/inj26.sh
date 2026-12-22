@@ -85,6 +85,8 @@ $DYN -O2 -DHAKIOS_IOS27 -dynamiclib -install_name /hakios/lib/libhakios-capture.
 $DYN -dynamiclib -install_name /hakios/lib/liblocationd-silo.dylib -lobjc -o "$O/liblocationd-silo.dylib" "$RN/../components/location/inject_locationd.c"
 # the brightness slider and Auto-Brightness to the kernel's hw.backlight (any device: components/brightness/inject_brightness.c)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-brightness.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-brightness.dylib" "$RN/../components/brightness/inject_brightness.c"
+# Settings' row icons that CoreUI leaves empty, drawn again (components/settings/iconagent.m)
+$DYN -fobjc-arc -fno-objc-constant-literals -dynamiclib -install_name /hakios/lib/libhakios-iconagent.dylib -framework Foundation -framework CoreGraphics -lobjc -o "$O/libhakios-iconagent.dylib" "$RN/../components/settings/iconagent.m"
 for f in "$O"/*.dylib "$O/HakiosAudio"; do
 	pac_strip "$f"
 	"$LDID" -S "$f"

@@ -842,7 +842,7 @@ void klimt_boot_entry(uint64_t fdt_ptr, uint64_t load_pa) {
     ba->deviceTreeP = dt_pa - slide; // Virtual address in kernel space
     ba->deviceTreeLength = dt_len;
 
-    const char *args = "-v debug=0x14e keepsyms=1 cpus=7 mali=3 touchscreen=1 serial=0 rd=md0 root_apfs=ufs_xnusys cs_enforcement_disable=1 amfi_get_out_of_my_way=1 launchd_unsecure_cache=1 gl=0 camtl=1 fb_hz=120 mali_heap_uncached=1 metal=1 metal_procs=backboardd,com.apple.WebKit.GPU,MobileNotes,MobileSlideShow,ScreenshotServicesService loader_return_after=180 ufs_klimt=1 ufs_write=1 var_store=1 var_store_only=mobile/Library/Caches/hakios-metal-cache touch_spi=1 battery_klimt=1 dram_level=8 dram_after=5 gpu_pass=1 fast_cpus=0x78 cputop=10 fb_direct=1 fb_queue=2";
+    const char *args = "-v debug=0x14e keepsyms=1 cpus=7 mali=3 touchscreen=1 serial=0 rd=md0 root_apfs=ufs_xnusys cs_enforcement_disable=1 amfi_get_out_of_my_way=1 launchd_unsecure_cache=1 gl=0 camtl=1 fb_hz=120 mali_heap_uncached=1 metal=1 metal_procs=backboardd,com.apple.WebKit.GPU,MobileNotes,MobileSlideShow,ScreenshotServicesService loader_return_after=180 ufs_klimt=1 ufs_write=1 var_store=1 var_store_only=mobile/Library/Caches/hakios-metal-cache touch_spi=1 battery_klimt=1 dram_level=8 dram_after=5 gpu_pass=1 fast_cpus=0x78 cputop=10 fb_direct=0 fb_queue=2";
     k_memcpy(ba->commandLine, args, k_strlen(args) + 1);
 
     ramoops_print_hex("[HAKIOS-KLIMT] boot_args built at: ", ba_pa);
