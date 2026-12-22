@@ -40,7 +40,7 @@
 #include <vm/vm_shared_region.h>
 #include <vm/vm_shared_region_xnu.h>
 
-#define PROF_NAMES      2
+#define PROF_NAMES      4
 #define PROF_FRAMES     26
 #define PROF_SAMPLES    60000u
 #define PROF_SELF       360             /* places said of each kind */

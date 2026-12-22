@@ -26,6 +26,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdbool.h>
@@ -55,10 +56,18 @@ static bool replacing;                  /* Mercury was asked for: its descriptor
 static id mercury_descriptor;           /* the descriptor identifier Mercury came with */
 static id default_wallpaper;            /* what the collections poster shows instead */
 
+/* (2026-11-27) straight to the console: PosterBoard is shown the Metal device (HakiosMetalCA.m HM_SHOWN), and from its
+ * first device on its fd 2 is HakiosMetalCA.m's pipe, which passes only its first 40 lines on -- the editor's lines below,
+ * said later, never reached the log */
 static void
 say(const char *text)
 {
-	write(2, text, strlen(text));
+	static int fd = -2;
+
+	if (fd == -2) {
+		fd = open("/dev/console", O_WRONLY | O_NOCTTY);
+	}
+	write(fd >= 0 ? fd : 2, text, strlen(text));
 }
 
 static bool
@@ -625,9 +634,273 @@ watchdogs_off_later(void *context)
 	render_timeouts_longer();
 }
 
+/*
+ * THE WALLPAPER EDITOR, SAID (2026-11-25, r4-wallpaper: on iOS 27 the editor and gallery come out all black).
+ * PosterBoard draws a poster's pictures for its switcher, gallery and editor in its own process with
+ * PosterUIFoundation's PUICALocalRenderer, a CoreAnimation renderer on Metal: -[PUICALocalRenderer
+ * initWithColorSpace:] (24A437 0x1b3fd11c4) asks MTLCreateSystemDefaultDevice() and answers nil without a
+ * device, which PosterBoard is not shown unless the boot line names it (metal_procs=...,PosterBoard;
+ * HakiosMetalCA.m hm_shown()). Nothing is changed here: each renderer made or not, each local rendering
+ * that failed, whether the XPC renderer is taken instead, and the editor's, gallery's and switcher's view
+ * controllers as they come on screen, are said, so that one run shows which of them the black screen is.
+ */
+#define EDITOR_SAID_MAX 40
+
+static unsigned editor_said, renderers_made, renderers_refused, renders_failed;
+
+static void
+editor_say(const char *text)
+{
+	if (editor_said++ < EDITOR_SAID_MAX) {
+		say(text);
+	}
+}
+
+typedef id (*renderer_init_fn)(id, SEL, void *);
+typedef id (*render_request_fn)(id, SEL, id, id *);
+typedef bool (*answer_fn)(id, SEL);
+static renderer_init_fn original_renderer_init;
+static render_request_fn original_render_request;
+static answer_fn original_use_xpc;
+
+/* -[PUICALocalRenderer initWithColorSpace:] */
+static id
+renderer_init(id self, SEL selector, void *space)
+{
+	id made = original_renderer_init(self, selector, space);
+
+	if (made != nil) {
+		renderers_made++;
+		editor_say("hakios: PosterBoard: local renderer made (PosterBoard has a Metal device)\n");
+	} else {
+		renderers_refused++;
+		editor_say("hakios: PosterBoard: local renderer NOT made: no Metal device in PosterBoard "
+		    "(poster pictures of the switcher/gallery/editor stay empty; boot-arg metal_procs=...,PosterBoard)\n");
+	}
+	return made;
+}
+
+/* -[PUICALocalRenderer renderRequest:error:]: what a failed rendering said */
+static id
+render_request(id self, SEL selector, id request, id *error)
+{
+	id result = original_render_request(self, selector, request, error);
+
+	if (result == nil) {
+		char line[400], what[300] = "no error";
+		CFStringRef d = (error != NULL && *error != nil) ? CFCopyDescription((CFTypeRef)*error) : NULL;
+
+		if (d != NULL) {
+			CFStringGetCString(d, what, sizeof(what), kCFStringEncodingUTF8);
+			CFRelease(d);
+		}
+		renders_failed++;
+		snprintf(line, sizeof(line), "hakios: PosterBoard: a local rendering failed (%u so far): %s\n", renders_failed, what);
+		editor_say(line);
+	}
+	return result;
+}
+
+/* +[PUICARemoteRenderer shouldUseXPCServiceForRendering]: said when the answer changes */
+static bool
+use_xpc(id self, SEL selector)
+{
+	static int last = -1;
+	bool use = original_use_xpc(self, selector);
+
+	if ((int)use != last) {
+		last = use;
+		editor_say(use ? "hakios: PosterBoard: posters rendered by the XPC renderer\n" :
+		    "hakios: PosterBoard: posters rendered here (local renderer)\n");
+	}
+	return use;
+}
+
+/* VIEW_CLASS's -viewDidAppear: says so, then does what it did: its own method wrapped, or, where it has
+ * none, one added that calls its superclass's (looked up from VIEW_CLASS, not from the object: a subclass
+ * calling super would otherwise come back here for good) */
+static void
+say_when_shown(const char *view_class)
+{
+	Class cls = objc_getClass(view_class);
+	SEL sel = sel_registerName("viewDidAppear:");
+	Method m = cls != NULL ? class_getInstanceMethod(cls, sel) : NULL;
+	char types[48] = "?", line[200];
+	unsigned n = 0;
+	bool own = false;
+
+	if (m == NULL || !types_of(m, types, sizeof(types)) || strcmp(types, "v@:B") != 0) {
+		snprintf(line, sizeof(line), "hakios: PosterBoard: %s -viewDidAppear: %s, not watched\n", view_class,
+		    m == NULL ? "not found" : types);
+		say(line);
+		return;
+	}
+	Method *own_methods = class_copyMethodList(cls, &n);
+	for (unsigned k = 0; k < n; k++) {
+		own |= method_getName(own_methods[k]) == sel;
+	}
+	free(own_methods);
+
+	void (*was)(id, SEL, bool) = own ? (void (*)(id, SEL, bool))method_getImplementation(m) : NULL;
+	Class super_class = class_getSuperclass(cls);
+	void (^shown)(id, bool) = ^(id me, bool animated) {
+		char said[400];
+		/* (2026-11-27) the window it is in: its context is what the host (SpringBoard's or Settings' layer host) shows,
+		 * libhakios-posterhost.dylib says the context ids there */
+		SEL view_sel = sel_registerName("viewIfLoaded"), window_sel = sel_registerName("window");
+		SEL context_sel = sel_registerName("_contextId"), hidden_sel = sel_registerName("isHidden");
+		id view = class_respondsToSelector(object_getClass(me), view_sel) ? ((id (*)(id, SEL))objc_msgSend)(me, view_sel) : nil;
+		id window = view != nil ? ((id (*)(id, SEL))objc_msgSend)(view, window_sel) : nil;
+		unsigned context = window != nil && class_respondsToSelector(object_getClass(window), context_sel) ?
+		    ((unsigned (*)(id, SEL))objc_msgSend)(window, context_sel) : 0;
+		int hidden = window != nil ? ((bool (*)(id, SEL))objc_msgSend)(window, hidden_sel) : -1;
+
+		snprintf(said, sizeof(said), "hakios: PosterBoard: %s on screen (local renderers made %u, refused %u; "
+		    "renderings failed %u); window %s context %u hidden %d\n", object_getClassName(me), renderers_made,
+		    renderers_refused, renders_failed, window != nil ? object_getClassName(window) : "none", context, hidden);
+		editor_say(said);
+		if (was != NULL) {
+			was(me, sel, animated);
+		} else {
+			((void (*)(id, SEL, bool))class_getMethodImplementation(super_class, sel))(me, sel, animated);
+		}
+	};
+	IMP ours = imp_implementationWithBlock((id)(void *)shown);
+
+	if (own) {
+		method_setImplementation(m, ours);
+	} else if (!class_addMethod(cls, sel, ours, method_getTypeEncoding(m))) {
+		snprintf(line, sizeof(line), "hakios: PosterBoard: %s -viewDidAppear: could not be added, not watched\n", view_class);
+		say(line);
+	}
+}
+
+static void
+editor_watch(void)
+{
+	static const char *const shown[] = {
+		"PREditingSceneViewController", "PBFPosterGalleryViewController", "PBFPosterGalleryPreviewViewController",
+		"PBFPosterRackCollectionViewController", "PBFModalRootViewController",
+	};
+	Method m;
+	unsigned watched = 0;
+
+	m = class_getInstanceMethod(objc_getClass("PUICALocalRenderer"), sel_registerName("initWithColorSpace:"));
+	{
+		char types[48] = "?";
+		if (m != NULL && types_of(m, types, sizeof(types)) && strncmp(types, "@@:^", 4) == 0) {
+			original_renderer_init = (renderer_init_fn)method_setImplementation(m, (IMP)renderer_init);
+			watched++;
+		}
+	}
+	m = method_of("PUICALocalRenderer", false, "renderRequest:error:", "@@:@^@");
+	if (m != NULL) {
+		original_render_request = (render_request_fn)method_setImplementation(m, (IMP)render_request);
+		watched++;
+	}
+	m = method_of("PUICARemoteRenderer", true, "shouldUseXPCServiceForRendering", "B@:");
+	if (m != NULL) {
+		original_use_xpc = (answer_fn)method_setImplementation(m, (IMP)use_xpc);
+		watched++;
+	}
+	for (unsigned i = 0; i < sizeof(shown) / sizeof(shown[0]); i++) {
+		say_when_shown(shown[i]);
+	}
+	{
+		char line[160];
+		snprintf(line, sizeof(line), "hakios: PosterBoard: the editor watched (%u of 3 renderer methods)\n", watched);
+		say(line);
+	}
+}
+
+/*
+ * THE GALLERY (2026-11-28: "Add New Wallpaper" black with a spinner). -[PBFGalleryController
+ * initWithGalleryCacheURL:posterRole:runtimeAssertionProvider:] always makes a PBFProactivePosterGalleryLayoutProvider
+ * (24A437 0x21fa1aef4), whose -fetchGalleryLayoutWithCompletion: asks ATXFaceSuggestionClient, i.e. duetexpertd -- a
+ * job this image does not have (mkjobs.py DENY: it crash-looped on 16.5) -- so the gallery's layout never comes.
+ * PosterBoard has its own, PBFBasicPosterGalleryLayoutProvider, which lays the gallery out from the posters' own
+ * descriptors (handlePosterDescriptorsDidChange:, sorted by localized name) with no daemon: that one is given to
+ * the four-argument initializer instead. Boot-arg poster_gallery=apple leaves Apple's.
+ */
+typedef id (*gallery_init3_fn)(id, SEL, id, id, id);
+typedef id (*gallery_init4_fn)(id, SEL, id, id, id, id);
+typedef void (*descriptors_fn)(id, SEL, id, id);
+static gallery_init3_fn original_gallery_init3;
+static descriptors_fn original_descriptors_changed;
+
+static id
+gallery_init(id self, SEL selector, id cache_url, id role, id assertions)
+{
+	SEL four = sel_registerName("initWithGalleryCacheURL:posterRole:galleryLayoutProvider:runtimeAssertionProvider:");
+	Class basic_class = objc_getClass("PBFBasicPosterGalleryLayoutProvider");
+	id basic = basic_class ? ((id (*)(id, SEL))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)((id)basic_class,
+	    sel_registerName("alloc")), sel_registerName("init")) : nil;
+	id made;
+	char line[200];
+
+	if (basic == nil || !class_respondsToSelector(object_getClass(self), four)) {
+		say("hakios: PosterBoard: gallery: no basic layout provider here; Apple's (Proactive) kept\n");
+		return original_gallery_init3(self, selector, cache_url, role, assertions);
+	}
+	if (class_respondsToSelector(object_getClass(basic), sel_registerName("setLocale:"))) {
+		id locale = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("NSLocale"), sel_registerName("currentLocale"));
+		((void (*)(id, SEL, id))objc_msgSend)(basic, sel_registerName("setLocale:"), locale);
+	}
+	made = ((gallery_init4_fn)objc_msgSend)(self, four, cache_url, role, basic, assertions);
+	CFRelease((CFTypeRef)basic);            /* (the controller holds it now) */
+	snprintf(line, sizeof(line), "hakios: PosterBoard: gallery: laid out by PosterBoard itself (basic provider), not duetexpertd: "
+	    "controller %s\n", made != nil ? "made" : "NOT made");
+	say(line);
+	return made;
+}
+
+/* -[PBFBasicPosterGalleryLayoutProvider handlePosterDescriptorsDidChange:withCompletion:]: how many posters' descriptors came */
+static void
+descriptors_changed(id self, SEL selector, id descriptors, id completion)
+{
+	static unsigned said_count;
+	char line[160];
+
+	if (said_count++ < 12) {
+		long n = descriptors != nil && CFGetTypeID((CFTypeRef)descriptors) == CFDictionaryGetTypeID() ?
+		    (long)CFDictionaryGetCount((CFDictionaryRef)descriptors) : -1;
+		snprintf(line, sizeof(line), "hakios: PosterBoard: gallery: descriptors of %ld poster extension(s) given to the layout\n", n);
+		say(line);
+	}
+	original_descriptors_changed(self, selector, descriptors, completion);
+}
+
+static void
+gallery_watch(void)
+{
+	char args[1024] = "";
+	size_t size = sizeof(args) - 1;
+	Method m;
+
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "poster_gallery=apple") != NULL) {
+		say("hakios: PosterBoard: gallery: Apple's (Proactive) layout provider kept (poster_gallery=apple)\n");
+		return;
+	}
+	m = method_of("PBFGalleryController", false, "initWithGalleryCacheURL:posterRole:runtimeAssertionProvider:", "@@:@@@");
+	if (m == NULL || method_of("PBFGalleryController", false,
+	    "initWithGalleryCacheURL:posterRole:galleryLayoutProvider:runtimeAssertionProvider:", "@@:@@@@") == NULL) {
+		say("hakios: PosterBoard: gallery: initializers not as expected; Apple's layout provider kept\n");
+		return;
+	}
+	original_gallery_init3 = (gallery_init3_fn)method_setImplementation(m, (IMP)gallery_init);
+	m = method_of("PBFBasicPosterGalleryLayoutProvider", false, "handlePosterDescriptorsDidChange:withCompletion:", "v@:@@?");
+	if (m != NULL) {
+		original_descriptors_changed = (descriptors_fn)method_setImplementation(m, (IMP)descriptors_changed);
+	}
+	say("hakios: PosterBoard: gallery: the basic layout provider replaces Proactive's (duetexpertd)\n");
+}
+
 __attribute__((constructor)) static void
 poster_init(void)
 {
+	editor_watch();
+	gallery_watch();
+
 	if (software_metal()) {
 		watchdogs_off();
 		snapshot_timeouts_longer();

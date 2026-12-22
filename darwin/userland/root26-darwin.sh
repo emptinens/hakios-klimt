@@ -350,6 +350,24 @@ for f in $T/var/preferences/FeatureFlags/Domain/*.plist; do
 done
 # PosterBoard: a first wallpaper that draws without Metal, the collections poster (src: components/wallpaper/inject_poster.c)
 echo "/hakios/lib/libhakios-poster.dylib PosterBoard" >> $T/etc/inject.conf
+# poster snapshots as PNG, not ATX (compressed on the processor for longer than a snapshot is given), in every process that
+# writes or reads them (src: components/wallpaper/inject_snapformat.c, from ios-hyper; boot-arg poster_atx=1: Apple's)
+echo "/hakios/lib/libhakios-snapformat.dylib PosterBoard Preferences SpringBoard CollectionsPoster EmojiPosterExtension GradientPosterExtension MercuryPosterExtension PhotosPosterProvider AegirPoster ClockPosterExtension InfographPoster AmbientPhotoFramePosterProvider AvatarPosterExtension" >> $T/etc/inject.conf
+# a wallpaper made from a photo: its HEIC images written as PNG, there being no HEVC encoder (inject_heicpng.c, from ios-hyper)
+echo "/hakios/lib/libhakios-heicpng.dylib PosterBoard PhotosPosterProvider" >> $T/etc/inject.conf
+# jobs launchd keeps starting again that cannot do their work here (no Bluetooth driver, no network account): off, by
+# launchd's own list. disabled.migrated says the list needs no taking over from an older system.
+mkdir -p "$T/var/db/com.apple.xpc.launchd"
+python3 - "$T/var/db/com.apple.xpc.launchd" <<'PY'
+import pathlib, plistlib, sys
+at = pathlib.Path(sys.argv[1])
+off = ('com.apple.ap.promotedcontentd', 'com.apple.bluetoothd', 'com.apple.fileindexerd', 'com.apple.SafariBookmarksSyncAgent')
+(at / 'disabled.plist').write_bytes(plistlib.dumps({name: True for name in off}))
+(at / 'disabled.migrated').write_bytes(b'')
+PY
+for f in disabled.plist disabled.migrated; do
+	printf 'f\t644\t0\t0\t/private/var/db/com.apple.xpc.launchd/%s\t/var/db/com.apple.xpc.launchd/%s\n' "$f" "$f" >> $T/etc/var.skel
+done
 # CollectionsPoster, the WallpaperKit extension that draws the collections poster (src: components/wallpaper/inject_wallpaper.m)
 echo "/hakios/lib/libhakios-wallpaper.dylib CollectionsPoster" >> $T/etc/inject.conf
 # SpringBoard: display mode changes that complete, there being no display driver to say so (src:
