@@ -853,7 +853,7 @@ hk_stack_snapshot_call(__unused thread_call_param_t p0, __unused thread_call_par
 static thread_call_t loader_return_call, loader_snap_call;
 static uint64_t loader_return_deadline;
 
-/* The end moved: `seconds` from now (sysctl kern.hakios.return_after, a run that is worked with over the cable) */
+/* The end moved: `seconds` from now, 0: no end (sysctl kern.hakios.return_after, a run that is worked with over the cable) */
 bool hakios_loader_return_in(uint32_t seconds);
 bool
 hakios_loader_return_in(uint32_t seconds)
@@ -862,6 +862,11 @@ hakios_loader_return_in(uint32_t seconds)
 
 	if (loader_return_call == NULL) {
 		return false;
+	}
+	if (seconds == 0) {
+		__atomic_store_n(&loader_return_deadline, UINT64_MAX, __ATOMIC_RELEASE);        /* (one that is starting looks at it) */
+		(void)thread_call_cancel(loader_return_call);
+		return true;
 	}
 	clock_interval_to_deadline(seconds, NSEC_PER_SEC, &deadline);
 	__atomic_store_n(&loader_return_deadline, deadline, __ATOMIC_RELEASE);

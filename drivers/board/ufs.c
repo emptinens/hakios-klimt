@@ -222,7 +222,7 @@ static uint64_t ufs_writes, ufs_write_bytes, ufs_write_errors, ufs_write_refused
 
 SYSCTL_DECL(_kern_hakios);
 
-/* kern.hakios.return_after=SECONDS: the run ends that long from now (loader_return.c; root only, "net_test stay SECONDS") */
+/* kern.hakios.return_after=SECONDS: the run ends that long from now, 0: not by itself (loader_return.c; root only, "net_test stay SECONDS") */
 extern bool hakios_loader_return_in(uint32_t seconds);
 static int
 sysctl_return_after SYSCTL_HANDLER_ARGS
@@ -234,10 +234,14 @@ sysctl_return_after SYSCTL_HANDLER_ARGS
 	if (error != 0 || req->newptr == 0) {
 		return error;
 	}
-	if (seconds < 1 || seconds > 6 * 3600) {
+	if (seconds < 0 || seconds > 6 * 3600) {
 		return EINVAL;
 	}
-	printf("hakios: the run ends in %d s, as asked\n", seconds);
+	if (seconds == 0) {
+		printf("hakios: the run has no end now, as asked\n");
+	} else {
+		printf("hakios: the run ends in %d s, as asked\n", seconds);
+	}
 	return hakios_loader_return_in((uint32_t)seconds) ? 0 : ENOTSUP;
 }
 SYSCTL_PROC(_kern_hakios, OID_AUTO, return_after, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_return_after, "I",

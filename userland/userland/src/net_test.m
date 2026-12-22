@@ -36,7 +36,7 @@
  *                         route to host" although the phone is there. It is also something the phone
  *                         sends now and then, for an access point that sends idle stations away.
  *   usb                   for ever: 192.168.77.2/24 on en2, the network over the cable (drivers/board/mtu3.c)
- *   stay SECONDS          the run ends so long from now, not when loader_return_after says (1: now)
+ *   stay SECONDS          the run ends so long from now, not when loader_return_after says (1: now, 0: never by itself)
  *   wrongjoin             ask the radio to join the network it is on with a passphrase that is
  *                         wrong on purpose, through the request wifid uses (Apple80211's
  *                         ASSOCIATE), and say what the kernel answers: Apple80211's result number

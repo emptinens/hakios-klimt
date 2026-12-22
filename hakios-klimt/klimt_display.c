@@ -848,7 +848,7 @@ void klimt_boot_entry(uint64_t fdt_ptr, uint64_t load_pa) {
     ba->deviceTreeP = dt_pa - slide; // Virtual address in kernel space
     ba->deviceTreeLength = dt_len;
 
-    static const char args[] = "-v debug=0x14e keepsyms=1 cpus=7 mali=3 touchscreen=1 serial=0 rd=md0 root_apfs=ufs_xnusys cs_enforcement_disable=1 amfi_get_out_of_my_way=1 launchd_unsecure_cache=1 gl=0 camtl=1 fb_hz=120 mali_heap_uncached=1 metal=1 loader_return_after=240 ufs_klimt=1 ufs_write=1 var_store=1 var_store_only=mobile/Library/Caches/hakios-metal-cache touch_spi=1 battery_klimt=1 dram_level=8 dram_after=5 gpu_pass=1 fast_cpus=0x78 cputop=10 fb_direct=1 fb_queue=2 pictures=12 cpuprof=backboardd,SpringBoard,GLTest cpuprof_s=40 cpuprof_n=3";
+    static const char args[] = "-v debug=0x14e keepsyms=1 cpus=7 mali=3 touchscreen=1 serial=0 rd=md0 root_apfs=ufs_xnusys cs_enforcement_disable=1 amfi_get_out_of_my_way=1 launchd_unsecure_cache=1 gl=0 camtl=1 fb_hz=120 mali_heap_uncached=1 metal=1 loader_return_after=600 ufs_klimt=1 ufs_write=1 var_store=1 var_store_only=mobile/Library/Caches/hakios-metal-cache touch_spi=1 battery_klimt=1 dram_level=8 dram_after=5 gpu_pass=1 fast_cpus=0x78 cputop=10 fb_direct=1 fb_queue=2 pictures=12 cpuprof=backboardd,SpringBoard,GLTest cpuprof_s=40 cpuprof_n=3";
     _Static_assert(sizeof(args) <= sizeof(ba->commandLine), "the boot arguments do not fit in boot_args");
     k_memcpy(ba->commandLine, args, k_strlen(args) + 1);
 
