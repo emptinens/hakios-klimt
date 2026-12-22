@@ -36,7 +36,7 @@ bool hakios_a64emu(arm_context_t *context);
 /* a64emu_isles.c: FEAT_CSSC's instructions in the shared cache overwritten with a branch to what does the same */
 extern bool hakios_isles_put(uint64_t pc, uint32_t instr);
 extern bool hakios_isles_was(uint64_t pc, uint32_t *instr);
-extern uint64_t hakios_isles_stat[4], hakios_isles_why[6];
+extern uint64_t hakios_isles_stat[5], hakios_isles_why[6];
 extern uint32_t hakios_isles_last[2];
 
 /*
@@ -360,7 +360,7 @@ emulate(arm_context_t *context, uint32_t instr, unsigned *kind)
 	return false;
 }
 
-/* one of those the vector can do (CNT is not: it would need the vector registers, and is rare) */
+/* one of those the vector can do (CNT is not: it would need the vector registers. The islands do it) */
 static bool
 fast_kind(uint32_t instr)
 {
@@ -416,8 +416,8 @@ fast_report(void)
 	    "again after their page came back; %llu times left as it is\n", (unsigned long long)fast, (unsigned long long)slow,
 	    (unsigned long long)hakios_isles_stat[0], (unsigned long long)hakios_isles_stat[2],
 	    (unsigned long long)hakios_isles_stat[1], (unsigned long long)hakios_isles_stat[3]);
-	printf("a64emu: left: %llu of a form not made, %llu table full, %llu no island near, %llu island not seen, %llu page not "
-	    "writable, %llu another word there; last %#x at word %#x\n", (unsigned long long)hakios_isles_why[0],
+	printf("a64emu: %llu branches written; left: %llu of a form not made, %llu table full, %llu no island near, %llu island not seen, %llu page not "
+	    "writable, %llu another word there; last %#x at word %#x\n", (unsigned long long)hakios_isles_stat[4], (unsigned long long)hakios_isles_why[0],
 	    (unsigned long long)hakios_isles_why[1], (unsigned long long)hakios_isles_why[2], (unsigned long long)hakios_isles_why[3],
 	    (unsigned long long)hakios_isles_why[4], (unsigned long long)hakios_isles_why[5], hakios_isles_last[0], hakios_isles_last[1]);
 }
@@ -443,7 +443,7 @@ hakios_a64emu(arm_context_t *context)
 		return false;
 	}
 	if (kind == EMU_CSSC && !gone) {
-		if (fast_kind(instr) && hakios_isles_put(pc, instr)) {
+		if (hakios_isles_put(pc, instr)) {
 			fast_leave(pc);
 		} else {
 			fast_enter(pc, instr);

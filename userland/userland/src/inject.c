@@ -1158,8 +1158,9 @@ input_thread(__unused void *arg)
 	}
 	sleep(3);                       /* let backboardd get as far as starting its event server */
 	/*
-	 * Until it is made: on a boot busier than the others the server was not ready yet and answered neither type of client
-	 * (fetch88), and a phone asked for once and no more stayed without touches for the whole run.
+	 * Until it is made: asked for once and no more, a phone that is refused stays without touches for the whole run. (The
+	 * server refuses a client without the entitlement com.apple.private.hid.client.event-dispatch, and a process that lost
+	 * CS_VALID has none: fetch88 and fetch89, arm64/a64emu_isles.c.)
 	 */
 	for (unsigned i = 0; screen == NULL; i++) {
 		const int type = types[i % (sizeof(types) / sizeof(types[0]))];

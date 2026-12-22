@@ -75,6 +75,15 @@ static kern_return_t vm_map_enter(vm_map_t m, vm_map_offset_t *at, u64 size, __u
 	return map_memory(m->base + *at, size, prot, 0x11, o->fd, from) == m->base + *at ? 0 : 3;
 }
 
+/* the entry of a mapping: hakios marks it as one the check of signed pages passes by */
+typedef struct entry { bool vme_resilient_codesign; } *vm_map_entry_t; static struct entry entries[256]; static int ilk, entry_locks; static bool entry_busy;
+#define VM_MAP_ENTRY_NULL ((vm_map_entry_t)0)
+static void vm_map_ilk_lock(__unused vm_map_t m) { ilk++; }
+static void vm_map_ilk_unlock(__unused vm_map_t m) { ilk--; }
+static vm_map_entry_t vm_map_lookup(vm_map_t m, u64 a) { for (unsigned i = 0; i < mapped_count; i++) if (m->base + a >= mapped[i].from && m->base + a < mapped[i].to) return &entries[i]; return 0; }
+static bool vm_entry_try_lock_exclusive(__unused vm_map_entry_t e) { if (entry_busy) return false; entry_locks++; return true; }
+static void vm_entry_unlock_exclusive(__unused vm_map_t m, __unused vm_map_entry_t e) { entry_locks--; }
+
 #include "../kernel/a64emu_isles.c"
 
 /* ---- the region: FILES files of code, data and links each, MB apart as the shared cache's ---- */
@@ -112,7 +121,7 @@ static u64 call(u64 *r, u64 code) {
 static u32 some_instruction(void) {
 	u64 p = rnd(); u32 i = (u32)((p & 1) << 31) | (u32)((p >> 1) & 0xe7);   /* (registers 0 to 7) */
 	switch ((p >> 12) & 7) {
-	case 0: return i | 0x5ac01800;
+	case 0: return i | ((p >> 20) & 1 ? 0x5ac01800 : 0x5ac01c00);
 	case 1: return i | 0x5ac02000;
 	case 2: case 3: case 4: return i | 0x11c00000 | (u32)((p >> 20) & 0x3ff) << 10;
 	default: return i | 0x1ac06000 | (u32)((p >> 20) & 3) << 10 | (u32)((p >> 24) & 7) << 16;
@@ -135,6 +144,19 @@ int test_main(void) {
 	fail_at = 3; lay_out(&three, fd, false); fail_at = -1;
 	if (!one.sr_hakios_isles || !two.sr_hakios_isles || three.sr_hakios_isles) wrong("the regions with islands", 0, one.sr_hakios_isles, two.sr_hakios_isles);
 	num(isle_count, 10); put(" islands\n");
+	{       /* the islands' mappings and no other are out of the check; one that could not be marked is not used */
+		static struct region four = { 0x500000000UL, 0x60000000, 0, false, true, false, CPU_TYPE_ARM64 }; unsigned marked = 0;
+		for (unsigned i = 0; i < mapped_count; i++) {
+			bool isle = false;
+			for (unsigned k = 0; k < isle_count; k++) isle |= mapped[i].from == AT(&one) + isles[k].at || mapped[i].from == AT(&two) + isles[k].at || mapped[i].from == AT(&three) + isles[k].at;
+			if (isle != entries[i].vme_resilient_codesign) wrong("the mark on a mapping", mapped[i].from, isle, entries[i].vme_resilient_codesign);
+			marked += entries[i].vme_resilient_codesign;
+		}
+		if (marked < 2 * isle_count) wrong("islands without the mark", 0, marked, isle_count);
+		entry_busy = true; lay_out(&four, fd, false); entry_busy = false;
+		if (four.sr_hakios_isles) wrong("a region used though not marked", 0, 0, 0);
+		if (ilk != 0 || entry_locks != 0) wrong("a map lock is held", 0, (u64)ilk, (u64)entry_locks);
+	}
 	for (int i = 0; i < FILES; i++) for (u64 a = code_at[i]; a < code_at[i] + code_size[i]; a += 1 << 20) {
 		s64 near = 1L << 40; for (unsigned k = 0; k < isle_count; k++) { s64 d = (s64)(isles[k].at - a); d = d < 0 ? -d : d; near = d < near ? d : near; }
 		if (near > (120 << 20)) wrong("no island near", a, (u64)near, 0);

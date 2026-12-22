@@ -16,6 +16,7 @@ static void num(u64 v, unsigned base) { char b[24]; int i = 23; b[i] = 0; do { b
 static u64 want(u32 i, const u64 *r) {
 	int sf = i >> 31; u64 a = ((i >> 5) & 31) == 31 ? 0 : r[(i >> 5) & 31], b, x; unsigned op;
 	if ((i & 0x7ffffc00) == 0x5ac01800) { unsigned n = 0, w = sf ? 64 : 32; while (n < w && !((a >> n) & 1)) n++; return n; }
+	if ((i & 0x7ffffc00) == 0x5ac01c00) { unsigned n = 0; for (b = sf ? a : (u32)a; b != 0; b &= b - 1) n++; return n; }
 	if ((i & 0x7ffffc00) == 0x5ac02000) return sf ? ((s64)a < 0 ? 0 - a : a) : ((s32)a < 0 ? (u32)(0 - (u32)a) : (u32)a);
 	if ((i & 0x7fe0f000) == 0x1ac06000) { op = (i >> 10) & 3; b = ((i >> 16) & 31) == 31 ? 0 : r[(i >> 16) & 31]; }
 	else { op = (i >> 18) & 3; b = (i >> 10) & 255; if (!(op & 1)) b = (u64)(s64)(signed char)b; }
@@ -73,7 +74,7 @@ int test_main(void) {
 		u64 p = rnd(); u32 i = (u32)((p & 1) << 31) | (u32)((p >> 1) & 0x3ff), out[A64EMU_ISLE_WORDS];
 		if ((p >> 60) == 0) i = (i & ~31U) | ((i >> 5) & 31);   /* more of Rd = Rn */
 		switch ((p >> 12) & 7) {
-		case 0: i |= 0x5ac01800; break;
+		case 0: i |= (p >> 20) & 1 ? 0x5ac01800 : 0x5ac01c00; break;
 		case 1: i |= 0x5ac02000; break;
 		case 2: case 3: case 4: i |= 0x11c00000 | (u32)((p >> 20) & 0x3ff) << 10; break;
 		default: i |= 0x1ac06000 | (u32)((p >> 20) & 3) << 10 | (u32)((p >> 24) & 31) << 16; break;
@@ -98,9 +99,13 @@ int test_main(void) {
 		for (unsigned k = 0; k < n; k++) isle[k] = out[k];
 		isle[n] = branch(isle + n, back);
 		sync(isle_code, 64); sync(isle, 64);
+		u64 q[2] = { rnd(), rnd() }, q_after[2];                /* v31 whole: the function may have something in it */
+		__asm__ volatile(".arch_extension fp\n.arch_extension simd\nldr q31, [%0]" :: "r"(q) : "memory");
 		isle_run(r, isle_code); ran++;
+		__asm__ volatile(".arch_extension fp\n.arch_extension simd\nstr q31, [%0]" :: "r"(q_after) : "memory");
 		o[rd] = want(i, o);
-		int wrong = r[32] != o[32] || (!dead && r[31] != o[31]);
+		int wrong = r[32] != o[32] || (!dead && r[31] != o[31]) || q[0] != q_after[0] || q[1] != q_after[1];
+		if ((i & 0x7ffffc00) == 0x5ac01c00) wrong |= r[31] != o[31];    /* (it never touches the flags) */
 		for (int k = 0; k < 31; k++) wrong |= r[k] != o[k];
 		for (int k = 64 - 16; k < 128; k++) if (k != 64 + 16 && k != 62 && k != 63) wrong |= stack[k] != mark + (u64)k;     /* the 128 bytes below the stack pointer, and above it (62, 63: the test's own) */
 		if (wrong && bad++ < 10) { put("WRONG "); num(i, 16); put(dead ? " (flags free) got " : " (flags kept) got "); num(r[rd], 16); put(" want "); num(o[rd], 16);

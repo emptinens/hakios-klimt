@@ -27,7 +27,9 @@
 #include <machine/atomic.h>
 #include <vm/pmap.h>
 #include <vm/vm_kern_xnu.h>
+#include <vm/vm_entry_lock_internal.h>
 #include <vm/vm_map_internal.h>
+#include <vm/vm_map_lock_internal.h>
 #include <vm/vm_object_internal.h>
 #include <vm/vm_page_internal.h>
 #include <vm/vm_shared_region.h>
@@ -62,7 +64,7 @@ static struct isle isles[ISLES];
 static unsigned isle_count;
 static struct isle_site *isle_sites;
 static uint32_t isle_site_count;
-uint64_t hakios_isles_stat[4];                          /* places, written again, words, places left as they are */
+uint64_t hakios_isles_stat[5];                          /* places, written again, words, places left as they are, branches written */
 uint64_t hakios_isles_why[6];                           /* why left: enum isle_why */
 uint32_t hakios_isles_last[2];                          /* the last one left: the instruction, its place (words from the base) */
 enum isle_why { WHY_FORM, WHY_FULL, WHY_FAR, WHY_UNSEEN, WHY_PAGE, WHY_OTHER };
@@ -97,17 +99,6 @@ isle_make(struct isle *isle, uint64_t at)
 		return false;
 	}
 	bzero((void *)address, ISLE_BYTES);             /* (0 is an undefined instruction) */
-	/* a process that asks for signed code gets these pages too: they pass for checked, and as never written to */
-	vm_object_lock(object);
-	for (vm_object_offset_t offset = 0; offset < ISLE_BYTES; offset += PAGE_SIZE) {
-		vm_page_t page = vm_page_lookup(object, offset);
-
-		if (page != VM_PAGE_NULL) {
-			page->vmp_cs_validated = VMP_CS_ALL_TRUE;
-			page->vmp_wpmapped = FALSE;
-		}
-	}
-	vm_object_unlock(object);
 	isle->at = at;
 	isle->words = (uint32_t *)address;
 	isle->used = 0;
@@ -170,6 +161,28 @@ out:
 }
 
 /*
+ * The mapping of an island in a shared region that nobody runs with yet: the check of signed pages passes it by, as it
+ * does code made at run time. Checked, the islands (memory that is written to and run) cost each process that touched one
+ * its CS_VALID, and with that its entitlements: backboardd was refused its touch screen (fetch88, fetch89), and a process
+ * with CS_HARD did not get the page at all. vm_map_enter() takes the flag for this only for what is not run.
+ */
+static bool
+isle_unchecked(vm_map_t map, vm_map_offset_t address)
+{
+	bool done = false;
+
+	vm_map_ilk_lock(map);
+	vm_map_entry_t entry = vm_map_lookup(map, address);
+	if (entry != VM_MAP_ENTRY_NULL && vm_entry_try_lock_exclusive(entry)) {
+		entry->vme_resilient_codesign = TRUE;
+		vm_entry_unlock_exclusive(map, entry);
+		done = true;
+	}
+	vm_map_ilk_unlock(map);
+	return done;
+}
+
+/*
  * From vm_shared_region_map_file(): region's files are mapped into map and nobody runs with it yet. The first one's gaps
  * say where the islands are; every later one of the same cache has the same.
  */
@@ -199,6 +212,11 @@ hakios_isles_map(vm_shared_region_t region, vm_map_t map, int count, struct _sr_
 			vm_object_deallocate(isles[i].object);
 			if (bad++ == 0) {
 				printf("a64emu: islands: no room at %#llx in a shared region (%d)\n", (unsigned long long)isles[i].at, kr);
+			}
+		} else if (!isle_unchecked(map, address)) {
+			if (bad++ == 0) {
+				printf("a64emu: islands: the one at %#llx stays under the check of signed pages: not used\n",
+				    (unsigned long long)isles[i].at);
 			}
 		}
 	}
@@ -348,6 +366,7 @@ hakios_isles_put(uint64_t pc, uint32_t instr)
 			hakios_isles_why[WHY_UNSEEN]++;
 		}
 		hakios_isles_stat[1] += known && done;
+		hakios_isles_stat[4] += done;
 	}
 	if (!done) {
 		hakios_isles_stat[3]++;

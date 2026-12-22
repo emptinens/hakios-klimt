@@ -1,5 +1,5 @@
 /*
- * What stands in for an instruction of FEAT_CSSC (SMAX, UMAX, SMIN, UMIN, ABS, CTZ) on a processor without it: a few of
+ * What stands in for an instruction of FEAT_CSSC (SMAX, UMAX, SMIN, UMIN, ABS, CTZ, CNT) on a processor without it: a few of
  * its own, made here, and whether the flags are needed behind it. Plain C, without the kernel: a64emu.c places what this
  * makes, and arch/arm64/tests/a64emu_isle_test.sh runs it on an arm64 machine against C written from the Arm ARM.
  */
@@ -108,6 +108,15 @@ isle_build(uint32_t instr, bool dead, uint32_t out[A64EMU_ISLE_WORDS])
 	if ((instr & 0x7ffffc00U) == 0x5ac01800U) {             /* CTZ: RBIT, CLZ */
 		*at++ = sf | 0x5ac00000U | rn << 5 | rd;
 		*at++ = sf | 0x5ac01000U | rd << 5 | rd;
+		return (unsigned)(at - out);
+	}
+	if ((instr & 0x7ffffc00U) == 0x5ac01c00U) {             /* CNT: the vector unit's, in a register of its that is kept whole */
+		*at++ = 0x3c800c00U | ((uint32_t)-160 & 0x1ffU) << 12 | 31U << 5 | 31U; /* STR Q31, [SP, #-160]! */
+		*at++ = (sf ? 0x9e670000U : 0x1e270000U) | rn << 5 | 31U;               /* FMOV D31, Xn; FMOV S31, Wn */
+		*at++ = 0x0e205800U | 31U << 5 | 31U;                                   /* CNT V31.8B, V31.8B */
+		*at++ = 0x0e31b800U | 31U << 5 | 31U;                                   /* ADDV B31, V31.8B */
+		*at++ = 0x1e260000U | 31U << 5 | rd;                                    /* FMOV Wd, S31 */
+		*at++ = 0x3cc00400U | 160U << 12 | 31U << 5 | 31U;                      /* LDR Q31, [SP], #160 */
 		return (unsigned)(at - out);
 	}
 	if ((instr & 0x7ffffc00U) == 0x5ac02000U && rd != rn) { /* ABS: (x ^ sign) - sign */
