@@ -1676,6 +1676,34 @@ display_link_rates(void)
 	    dl_max ? "; " DL_FULL_FOR "'s at the panel's rate (dl_max=1)" : "");
 }
 
+/*
+ * The Clock's icon: its second hand glides, moved 10 times a second by a display link, and each move had the window
+ * server put the whole home screen together again: 28 pieces of GPU work a second and 600 to 660 mA from the battery on
+ * a home screen nobody touched, 179 mA with the hand ticking once a second (measured on klimt, boot_perf32). SpringBoard
+ * has both ways (-sweepsSecondHand); it is told to tick. clock_sweep=1 leaves it gliding.
+ */
+static bool
+no_sweep(__unused id self, __unused SEL selector)
+{
+	return false;
+}
+
+static void
+clock_icon_ticks(void)
+{
+	char arguments[1024] = "";
+	size_t size = sizeof(arguments) - 1;
+	Method sweeps = class_getInstanceMethod(objc_getClass("SBHClockApplicationIconImageView"), sel_registerName("sweepsSecondHand"));
+
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 && boot_arg(arguments, "clock_sweep=1")) {
+		return;
+	}
+	if (sweeps != NULL) {
+		method_setImplementation(sweeps, (IMP)no_sweep);
+	}
+	say("hakios: the Clock icon's second hand: %s\n", sweeps != NULL ? "one tick a second" : "NOT found, left gliding");
+}
+
 __attribute__((constructor))
 static void
 hakios_springboard_init(void)
@@ -1711,6 +1739,7 @@ hakios_springboard_init(void)
 	 * this one opens it, the way a jailbreak's own hook does.
 	 */
 	load_tweaks();
+	clock_icon_ticks();
 	/* (the rates SpringBoard's display links and animations ask the window server for: dl_max, anim_max) */
 	display_link_rates();
 	/*
